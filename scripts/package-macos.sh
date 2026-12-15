@@ -3,6 +3,9 @@
 # with NativeAOT, one bundle, ad-hoc signed. macOS only.
 #
 #   scripts/package-macos.sh [output dir]      (default: dist/)
+#   NEXA_UNIVERSAL=1 scripts/package-macos.sh
+#       one bundle for Apple silicon and Intel: every binary is built for arm64 and
+#       x86_64 and joined with lipo. Without it, only this Mac's architecture.
 #   NEXA_NOTARY_PROFILE=<profile> scripts/package-macos.sh
 #       a release: adds the updater with Velopack (vpk, the same version as the Velopack
 #       package), notarizes, and writes <output dir>/macos/ (NexaDesk-macOS.dmg,
@@ -35,11 +38,21 @@ VERSION="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' "$ROOT/ui/NexaDesk.App/
 REPO="https://github.com/dollarkillerx/NexaDesk"
 BUNDLE_ID="app.nexadesk.NexaDesk"
 
-case "$(uname -m)" in
-  arm64) RID="osx-arm64" ;;
-  x86_64) RID="osx-x64" ;;
-  *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
-esac
+if [ "${NEXA_UNIVERSAL:-0}" = 1 ]; then
+  ARCHS=(arm64 x86_64)
+else
+  case "$(uname -m)" in
+    arm64|x86_64) ARCHS=("$(uname -m)") ;;
+    *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+  esac
+fi
+rust_target() { case "$1" in arm64) echo aarch64-apple-darwin ;; x86_64) echo x86_64-apple-darwin ;; esac; }
+dotnet_rid() { case "$1" in arm64) echo osx-arm64 ;; x86_64) echo osx-x64 ;; esac; }
+
+# The same floor as LSMinimumSystemVersion below. Left to Rust's default (10.12 on x86_64),
+# the linker reaches Swift's CoreMedia overlay through @rpath/libswiftCoreMedia.dylib, which
+# nothing provides at run time: nexa-agent and nexa-mcp would not start on an Intel Mac.
+export MACOSX_DEPLOYMENT_TARGET=14.0
 
 if command -v brew >/dev/null 2>&1 && [ -d "$(brew --prefix rustup 2>/dev/null)/bin" ]; then
   export PATH="$(brew --prefix rustup)/bin:$PATH"
@@ -48,19 +61,65 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 step() { printf '\n==> %s\n' "$*"; }
 
-step "Rust: nexa-agent, libnexa_client and nexa-mcp (release)"
-cargo build --release --manifest-path "$ROOT/Cargo.toml" -p nexa-agent -p nexa-client -p nexa-mcp
-AGENT="$ROOT/target/release/nexa-agent"
-MCP="$ROOT/target/release/nexa-mcp"
-CLIENT="$ROOT/target/release/libnexa_client.dylib"
+# lipo_join <output> <input>...: one file holding every input's architecture.
+lipo_join() {
+  local out="$1"; shift
+  if [ "$#" = 1 ]; then cp "$1" "$out"; else lipo -create "$@" -output "$out"; fi
+}
+
+RUST_BINS=(nexa-agent nexa-mcp libnexa_client.dylib)
+step "Rust: nexa-agent, libnexa_client and nexa-mcp (release, ${ARCHS[*]})"
+if [ "${#ARCHS[@]}" = 1 ] && [ "${ARCHS[0]}" = "$(uname -m)" ]; then
+  cargo build --release --manifest-path "$ROOT/Cargo.toml" -p nexa-agent -p nexa-client -p nexa-mcp
+  RUST_OUT="$ROOT/target/release"
+else
+  RUST_OUT="$ROOT/target/universal-apple-darwin/release"
+  mkdir -p "$RUST_OUT"
+  for arch in "${ARCHS[@]}"; do
+    rustup target add "$(rust_target "$arch")" >/dev/null
+    cargo build --release --manifest-path "$ROOT/Cargo.toml" --target "$(rust_target "$arch")" \
+      -p nexa-agent -p nexa-client -p nexa-mcp
+  done
+  for bin in "${RUST_BINS[@]}"; do
+    inputs=()
+    for arch in "${ARCHS[@]}"; do inputs+=("$ROOT/target/$(rust_target "$arch")/release/$bin"); done
+    lipo_join "$RUST_OUT/$bin" "${inputs[@]}"
+  done
+fi
+AGENT="$RUST_OUT/nexa-agent"
+MCP="$RUST_OUT/nexa-mcp"
+CLIENT="$RUST_OUT/libnexa_client.dylib"
 [ -x "$AGENT" ] || { echo "missing $AGENT" >&2; exit 1; }
 [ -x "$MCP" ] || { echo "missing $MCP" >&2; exit 1; }
 [ -f "$CLIENT" ] || { echo "missing $CLIENT" >&2; exit 1; }
 
-step "UI: NativeAOT publish ($RID)"
-rm -rf "$PUBLISH"
-dotnet publish "$ROOT/ui/NexaDesk.App/NexaDesk.App.csproj" -c Release -r "$RID" \
-  -p:PublishAot=true -p:StripSymbols=true -o "$PUBLISH" -nologo
+# One NativeAOT publish per architecture, then the executable and each native library
+# joined. Avalonia's own dylibs already come universal; lipo keeps one slice of each.
+rm -rf "$PUBLISH" "$PUBLISH"-osx-*
+for arch in "${ARCHS[@]}"; do
+  step "UI: NativeAOT publish ($(dotnet_rid "$arch"))"
+  dotnet publish "$ROOT/ui/NexaDesk.App/NexaDesk.App.csproj" -c Release -r "$(dotnet_rid "$arch")" \
+    -p:PublishAot=true -p:StripSymbols=true -o "$PUBLISH-$(dotnet_rid "$arch")" -nologo
+done
+FIRST="$PUBLISH-$(dotnet_rid "${ARCHS[0]}")"
+mkdir -p "$PUBLISH"
+for file in "$FIRST/NexaDesk" "$FIRST"/*.dylib; do
+  name="$(basename "$file")"
+  [ "$name" = "libnexa_client.dylib" ] && continue
+  inputs=()
+  for arch in "${ARCHS[@]}"; do
+    slice="$PUBLISH-$(dotnet_rid "$arch")/$name"
+    [ -f "$slice" ] || { echo "missing $slice" >&2; exit 1; }
+    # A universal input contributes only the slice for this architecture.
+    if [ "${#ARCHS[@]}" -gt 1 ] && lipo -archs "$slice" | grep -q ' '; then
+      lipo "$slice" -thin "$arch" -output "$slice.$arch"
+      slice="$slice.$arch"
+    fi
+    inputs+=("$slice")
+  done
+  lipo_join "$PUBLISH/$name" "${inputs[@]}"
+done
+rm -rf "$PUBLISH"-osx-*
 
 step "Bundle: $APP"
 rm -rf "$APP"
