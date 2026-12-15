@@ -172,6 +172,7 @@ git clone https://github.com/dollarkillerx/NexaDesk.git
 cd NexaDesk
 
 scripts/package-macos.sh                              # the app: dist/NexaDesk.app
+NEXA_UNIVERSAL=1 scripts/package-macos.sh             # one app for Apple silicon and Intel
 cargo build --release -p nexa-agent -p nexa-client    # Rust only
 ```
 
