@@ -111,6 +111,23 @@ impl WebHost for AgentWeb {
         self.platform.encoder(config)
     }
 
+    fn supports_hevc(&self) -> bool {
+        self.shared.upgrade().is_some_and(|s| {
+            s.host
+                .caps
+                .encode
+                .iter()
+                .any(|c| c.codec == nexa_wire::control::Codec::Hevc as i32)
+        })
+    }
+
+    fn audio_capture(&self) -> nexa_media::Result<Box<dyn nexa_media::AudioCapture>> {
+        let display = self.platform.screen().map(|s| s.display_id).unwrap_or(0);
+        self.platform
+            .audio_capture(display)
+            .map_err(nexa_media::MediaError::Other)
+    }
+
     fn input_available(&self) -> bool {
         self.platform.input_available()
     }
@@ -155,16 +172,19 @@ impl WebHost for AgentWeb {
         }
         // A secret (the fixed password, the one-time code) lets the browser in: nobody
         // has to click Allow. The banner still shows the session.
-        let code_asks = self
-            .shared
-            .upgrade()
-            .is_some_and(|s| s.host.policy.code_asks);
+        let (code_asks, allow_terminal) = self.shared.upgrade().map_or((false, false), |s| {
+            (
+                s.host.policy.code_asks,
+                s.allow_browser_terminal
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+        });
         if r.auth == BrowserAuth::Password || (r.auth == BrowserAuth::Code && !code_asks) {
             return BrowserAnswer {
                 allow: true,
                 input: r.input_available,
                 clipboard: true,
-                terminal: true,
+                terminal: allow_terminal,
             };
         }
         let request = ConsentRequest {

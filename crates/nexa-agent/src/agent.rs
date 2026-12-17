@@ -121,6 +121,9 @@ pub(crate) struct Shared {
     /// Whether AI agents may connect (docs/MCP.md §4.2): off until the UI or
     /// `--allow-agents` says otherwise.
     allow_agents: Arc<AtomicBool>,
+    /// Whether password/code browser logins automatically grant shell access. On by
+    /// default; `--consent unattended` disables it unless explicitly opted in.
+    pub(crate) allow_browser_terminal: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -305,6 +308,17 @@ impl Agent {
     /// Sessions already running are not ended by turning it off.
     pub fn set_allow_agents(&self, allow: bool) {
         self.shared.allow_agents.store(allow, Relaxed);
+    }
+
+    pub fn set_allow_browser_terminal(&self, allow: bool) {
+        self.shared.allow_browser_terminal.store(allow, Relaxed);
+    }
+
+    /// Constrains direct browser WebRTC ICE-lite UDP sockets to an inclusive port range.
+    pub fn set_web_udp_range(&self, range: Option<(u16, u16)>) {
+        if let Some(web) = self.shared.web.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            web.set_udp_port_range(range);
+        }
     }
 
     pub fn allow_agents(&self) -> bool {
@@ -555,6 +569,7 @@ pub async fn start(
     let (focus_tx, focus_rx) = watch::channel(None);
     let code = OneTimeCode::generate();
     let allow_agents = Arc::new(AtomicBool::new(false));
+    let allow_browser_terminal = Arc::new(AtomicBool::new(true));
     let (shutdown, _) = watch::channel(false);
     let env = Arc::new(SessionEnv {
         platform: platform.clone(),
@@ -611,6 +626,7 @@ pub async fn start(
         lan: Mutex::new(None),
         web: Mutex::new(None),
         allow_agents,
+        allow_browser_terminal,
     });
 
     ui.event(AgentEvent::Listening(local));
