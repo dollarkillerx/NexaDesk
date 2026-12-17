@@ -1,9 +1,9 @@
 //! `nexa-agent`: shares this computer's screen with the viewers it lets in (macOS and
 //! Windows; what differs between them is in `os` and `real`).
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 fn main() {
-    eprintln!("nexa-agent runs on macOS and Windows only");
+    eprintln!("nexa-agent runs on macOS, Windows, and Linux only");
     std::process::exit(2);
 }
 
@@ -15,17 +15,23 @@ mod os;
 #[cfg(windows)]
 #[path = "os_windows.rs"]
 mod os;
+#[cfg(target_os = "linux")]
+#[path = "os_linux.rs"]
+mod os;
 #[cfg(target_os = "macos")]
 mod real;
 #[cfg(windows)]
 #[path = "real_windows.rs"]
 mod real;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "linux")]
+#[path = "real_linux.rs"]
+mod real;
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod terminal;
 #[cfg(windows)]
 mod win_view;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn main() {
     // The fixed password is set and cleared by these, which the app runs; they do not
     // start a host.
@@ -109,7 +115,7 @@ fn run_in_session() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn finish(r: Result<(), String>) {
     if let Err(message) = r {
         eprintln!("nexa-agent: {message}");
@@ -118,14 +124,14 @@ fn finish(r: Result<(), String>) {
 }
 
 /// Where the fixed password's Argon2id verifier is kept: never the password itself.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn password_store() -> Box<dyn nexa_auth::KeyStore> {
     os::password_store()
 }
 
 /// The password must be one a person can type, and must not look like a one-time code:
 /// what someone types is a code if it can be one.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn check_password(p: &str) -> Result<(), String> {
     let n = p.chars().count();
     if n < 8 {
@@ -144,7 +150,7 @@ fn check_password(p: &str) -> Result<(), String> {
 }
 
 /// `nexa-agent set-password`: reads one line from standard input.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn set_password() -> Result<(), String> {
     let mut line = zeroize::Zeroizing::new(String::new());
     std::io::stdin()
@@ -159,7 +165,7 @@ fn set_password() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn clear_password() -> Result<(), String> {
     password_store()
         .delete()
@@ -168,17 +174,17 @@ fn clear_password() -> Result<(), String> {
 
 /// Mixed into the device ID the signaling server derives from this Mac's key: a new
 /// seed is a new ID. Kept beside the pairings; without it the ID is the key's own.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 const ID_SEED_FILE: &str = "device-id-seed";
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn default_data_dir() -> Result<std::path::PathBuf, String> {
     os::default_data_dir()
 }
 
 /// `reset-device-id [--data-dir <dir>]`: the next start registers under a new device ID,
 /// and the old one stops working.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn reset_device_id() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(2).collect();
     let dir = match args.as_slice() {
@@ -195,7 +201,7 @@ fn reset_device_id() -> Result<(), String> {
 }
 
 /// The seed saved by `reset-device-id`, or none.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn load_id_seed(dir: &std::path::Path) -> Vec<u8> {
     let Ok(text) = std::fs::read_to_string(dir.join(ID_SEED_FILE)) else {
         return Vec::new();
@@ -211,7 +217,7 @@ fn load_id_seed(dir: &std::path::Path) -> Vec<u8> {
 }
 
 /// The fixed password, if one was set.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn load_password() -> Result<Option<std::sync::Arc<nexa_auth::HostPassword>>, String> {
     let Some(bytes) = password_store()
         .load()
@@ -226,7 +232,7 @@ fn load_password() -> Result<Option<std::sync::Arc<nexa_auth::HostPassword>>, St
 
 /// The page's certificate: the person's own in the data directory, else one this Mac
 /// makes for its addresses, its Tailscale name and its `.local` name.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn web_certificate(data_dir: &std::path::Path) -> std::io::Result<nexa_web::WebTls> {
     let mut names = nexa_web::certificate_names();
     names.extend(os::local_names());
@@ -236,44 +242,32 @@ fn web_certificate(data_dir: &std::path::Path) -> std::io::Result<nexa_web::WebT
 /// Where the agent finds the access password of a signaling server that asks for one.
 const SIGNAL_SECRET_ENV: &str = "NEXA_SIGNAL_SECRET";
 
-#[cfg(any(target_os = "macos", windows))]
-const USAGE: &str = "usage: nexa-agent --listen <ip:port> [--name <device name>] [--data-dir <dir>] [--consent terminal|ui]\n\
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+const USAGE: &str = "usage: nexa-agent --listen <ip:port> [--name <device name>] [--data-dir <dir>] [--consent terminal|ui|unattended]\n\
                  [--signal <wss://server[:port]>] [--signal-ca <pem>] [--paired-only] [--relay-only]\n\
-                 [--downloads <dir>] [--no-lan-discovery] [--web <ip:port>] [--allow-agents]\n\
+                 [--downloads <dir>] [--no-lan-discovery] [--web <ip:port>] [--web-udp-range <start>-<end>] [--allow-agents] [--virtual-monitor]\n\
   --listen    UDP address to listen on; use a LAN or Tailscale address, or 127.0.0.1\n\
-  --name      name shown to viewers (default: this Mac's host name)\n\
-  --data-dir  where pairings.json and agent.sock live (default: ~/Library/Application Support/NexaDesk)\n\
-  --consent   who allows connections: the controlling terminal (default), or the NexaDesk\n\
-              app over <data-dir>/agent.sock, falling back to the terminal while no app is\n\
-              connected. With neither, every connection is refused.\n\
-  --signal    also be reachable by device ID through this nexa-signal server; the ID is shown\n\
-              once registered. Pairing and consent work exactly as for --listen.\n\
-  --signal-ca extra CA certificate(s) for the server (default: <data-dir>/signal-ca.pem if present)\n\
-              A server that asks for an access password gets it from the environment\n\
-              variable NEXA_SIGNAL_SECRET.\n\
-  --paired-only  only devices already paired may make this Mac reveal its addresses\n\
-  --relay-only   never offer a direct address to connecting devices; always use the relay.\n\
-                 Also turns off the LAN announcement.\n\
-  --no-lan-discovery  do not announce this Mac to viewers on the local network (mDNS)\n\
+  --name      name shown to viewers (default: this host's name)\n\
+  --data-dir  where pairings.json and agent.sock live\n\
+  --consent   who allows connections: terminal (default), ui, or unattended (headless; requires\n\
+              a fixed password and disables one-time codes and unverified device-ID requests).\n\
+  --virtual-monitor  (Linux) create a Mutter RecordVirtual monitor instead of capturing an existing monitor\n\
   --web       also let web browsers connect: serve the page and WebRTC on this TCP address\n\
-              (e.g. [::]:47801); the same one-time code and consent apply. Off by default.\n\
-  --downloads where files sent to this Mac are saved (default: ~/Downloads/NexaDesk)\n\
-  --allow-agents  let AI agents (nexa-mcp) ask to connect; each is still put to the person\n\
-              and shown as an AI. Off by default; the app sets it from its own setting.\n\
+  --web-udp-range  inclusive UDP port range for direct WebRTC ICE-lite sockets (e.g. 47802-47809)\n\
+  --allow-agents  let AI agents (nexa-mcp) ask to connect\n\
 \n\
        nexa-agent set-password      read a fixed password from standard input and keep it\n\
-       nexa-agent clear-password    forget it\n\
-  With a fixed password set, viewers and browsers may type it instead of the one-time\n\
-  code; every connection is still put to the person at this Mac.";
+       nexa-agent clear-password    forget it";
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConsentMode {
     Terminal,
     Ui,
+    Unattended,
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 struct Args {
     listen: std::net::SocketAddr,
     name: String,
@@ -286,10 +280,12 @@ struct Args {
     lan_discovery: bool,
     downloads: std::path::PathBuf,
     web: Option<std::net::SocketAddr>,
+    web_udp_range: Option<(u16, u16)>,
     allow_agents: bool,
+    virtual_monitor: bool,
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn parse_args() -> Result<Args, String> {
     let mut listen = None;
     let mut name = None;
@@ -301,7 +297,9 @@ fn parse_args() -> Result<Args, String> {
     let mut relay_only = false;
     let mut lan_discovery = true;
     let mut web = None;
+    let mut web_udp_range = None;
     let mut allow_agents = false;
+    let mut virtual_monitor = false;
     let mut downloads = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -323,6 +321,7 @@ fn parse_args() -> Result<Args, String> {
                 consent = match value()?.as_str() {
                     "terminal" => ConsentMode::Terminal,
                     "ui" => ConsentMode::Ui,
+                    "unattended" => ConsentMode::Unattended,
                     other => return Err(format!("unknown consent mode: {other}\n{USAGE}")),
                 }
             }
@@ -330,6 +329,7 @@ fn parse_args() -> Result<Args, String> {
             "--signal-ca" => signal_ca = Some(std::path::PathBuf::from(value()?)),
             "--paired-only" => paired_only = true,
             "--allow-agents" => allow_agents = true,
+            "--virtual-monitor" => virtual_monitor = true,
             "--relay-only" => relay_only = true,
             "--no-lan-discovery" => lan_discovery = false,
             "--web" => {
@@ -338,6 +338,22 @@ fn parse_args() -> Result<Args, String> {
                         .parse()
                         .map_err(|_| format!("--web needs an ip:port\n{USAGE}"))?,
                 )
+            }
+            "--web-udp-range" => {
+                let raw = value()?;
+                let (a, b) = raw
+                    .split_once('-')
+                    .ok_or_else(|| format!("--web-udp-range: expected <start>-<end>\n{USAGE}"))?;
+                let start: u16 = a
+                    .parse()
+                    .map_err(|e| format!("--web-udp-range start: {e}\n{USAGE}"))?;
+                let end: u16 = b
+                    .parse()
+                    .map_err(|e| format!("--web-udp-range end: {e}\n{USAGE}"))?;
+                if start == 0 || start > end {
+                    return Err(format!("--web-udp-range: invalid range {start}-{end}\n{USAGE}"));
+                }
+                web_udp_range = Some((start, end));
             }
             "--downloads" => downloads = Some(std::path::PathBuf::from(value()?)),
             "-h" | "--help" => return Err(USAGE.to_owned()),
@@ -365,13 +381,79 @@ fn parse_args() -> Result<Args, String> {
         relay_only,
         lan_discovery: lan_discovery && !relay_only,
         downloads,
-        // A browser connects directly to an address of this Mac: not with --relay-only.
+        // A browser connects directly to an address of this host: not with --relay-only.
         web: web.filter(|_| !relay_only),
+        web_udp_range,
         allow_agents,
+        virtual_monitor,
     })
 }
 
-#[cfg(any(target_os = "macos", windows))]
+/// Headless unattended consent UI (`--consent unattended`): only accepts fixed password,
+/// refuses one-time codes and unverified device-ID requests, and logs session lifecycle.
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+struct UnattendedUi;
+
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+impl nexa_session::handshake::Consent for UnattendedUi {
+    fn can_present(&self) -> bool {
+        true
+    }
+
+    fn ask(
+        &self,
+        request: &nexa_session::handshake::ConsentRequest,
+        _timeout: std::time::Duration,
+    ) -> nexa_session::handshake::ConsentAnswer {
+        use nexa_session::handshake::{AuthKind, ConsentAnswer};
+        if request.auth != AuthKind::Password {
+            eprintln!(
+                "nexa-agent: unattended mode refused non-password request from {} ({:?})",
+                request.device_name, request.auth
+            );
+            return ConsentAnswer::deny();
+        }
+        let mut perms = request.prompt.perms.clone();
+        perms.view = true;
+        perms.input = true;
+        perms.clipboard = true;
+        perms.audio = true;
+        // Never silently grant shell access in unattended mode unless requested explicitly.
+        perms.terminal = false;
+        ConsentAnswer {
+            allow: true,
+            perms,
+            save: false,
+            skip_next_time: false,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+impl nexa_agent::AgentUi for UnattendedUi {
+    fn event(&self, event: nexa_agent::AgentEvent) {
+        use nexa_agent::AgentEvent;
+        match event {
+            AgentEvent::Listening(addr) => eprintln!("nexa-agent: listening on {addr} (unattended)"),
+            AgentEvent::SessionStarted(info) => eprintln!(
+                "nexa-agent: session {} started: {} ({})",
+                info.id, info.device_name, info.remote
+            ),
+            AgentEvent::SessionEnded {
+                id,
+                device_name,
+                reason,
+            } => eprintln!("nexa-agent: session {id} ended ({device_name}): {reason}"),
+            AgentEvent::ConnectionFailed { remote, reason } => {
+                eprintln!("nexa-agent: connection failed from {remote}: {reason}")
+            }
+            AgentEvent::Warning(w) => eprintln!("nexa-agent: warning: {w}"),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn run() -> Result<(), String> {
     os::prepare();
     use std::sync::{
@@ -385,6 +467,8 @@ fn run() -> Result<(), String> {
     use terminal::{Command, TerminalUi};
 
     let args = parse_args()?;
+    #[cfg(target_os = "linux")]
+    os::set_virtual_monitor(args.virtual_monitor);
     os::check_permissions()?;
 
     // On a Windows host running as SYSTEM the data folder is the session user's: made,
@@ -463,7 +547,7 @@ fn run() -> Result<(), String> {
         Some(addr) => match nexa_user::as_user(|| web_certificate(&args.data_dir)) {
             Ok(tls) => {
                 eprintln!(
-                    "nexa-agent: browsers: https://<this Mac>:{} — certificate SHA-256 {}{}",
+                    "nexa-agent: browsers: https://<this host>:{} — certificate SHA-256 {}{}",
                     addr.port(),
                     tls.fingerprint_text(),
                     if tls.custom {
@@ -481,6 +565,13 @@ fn run() -> Result<(), String> {
         },
         None => (None, None),
     };
+    let password = load_password()?;
+    if args.consent == ConsentMode::Unattended && password.is_none() {
+        return Err(
+            "--consent unattended requires a fixed password; run 'nexa-agent set-password' first"
+                .into(),
+        );
+    }
     let config = AgentConfig {
         listen: args.listen,
         device_name: args.name,
@@ -495,12 +586,23 @@ fn run() -> Result<(), String> {
         lan_discovery: args.lan_discovery,
         web,
         web_tls,
-        password: load_password()?,
-        code_asks: false,
+        password,
+        code_asks: args.consent == ConsentMode::Unattended,
     };
     // Held until exit: dropping it removes the socket.
     let mut _ipc = None;
     let agent = match args.consent {
+        ConsentMode::Unattended => Arc::new(
+            runtime
+                .block_on(start(
+                    config,
+                    identity,
+                    store,
+                    os::platform(),
+                    Arc::new(UnattendedUi) as Arc<dyn AgentUi>,
+                ))
+                .map_err(|e| e.to_string())?,
+        ),
         ConsentMode::Terminal => {
             if !ui.has_terminal() {
                 eprintln!("nexa-agent: no controlling terminal; every connection will be refused");
@@ -546,6 +648,10 @@ fn run() -> Result<(), String> {
         }
     };
     agent.set_allow_agents(args.allow_agents);
+    if args.consent == ConsentMode::Unattended {
+        agent.set_allow_browser_terminal(false);
+    }
+    agent.set_web_udp_range(args.web_udp_range);
     *commands.lock().unwrap_or_else(|e| e.into_inner()) = Some(agent.clone());
 
     {
