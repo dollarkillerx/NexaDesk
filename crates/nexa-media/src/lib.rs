@@ -19,6 +19,8 @@ pub mod layout;
 /// VideoToolbox and Metal; the capture and host parts only on macOS.
 #[cfg(target_vendor = "apple")]
 pub mod macos;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(any(windows, test))]
 mod resample;
 #[cfg(windows)]
@@ -62,6 +64,9 @@ pub enum NativeImage {
     /// NV12 in video memory, for a hardware encoder on the same device.
     #[cfg(windows)]
     Texture(windows::GpuFrame),
+    /// Refcounted BGRA desktop surface copied from PipeWire (Linux).
+    #[cfg(target_os = "linux")]
+    Bgra(std::sync::Arc<linux::BgraFrame>),
     Cpu(std::sync::Arc<CpuFrame>),
 }
 
