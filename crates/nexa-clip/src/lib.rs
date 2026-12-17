@@ -18,7 +18,7 @@
 mod backend;
 pub mod format;
 mod gate;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub mod platform;
 mod sync;
 mod time;
