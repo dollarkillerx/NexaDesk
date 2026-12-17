@@ -30,6 +30,77 @@ pub(crate) struct Frame {
     pub at: Duration,
 }
 
+pub(crate) struct AudioFrame {
+    pub data: Vec<u8>,
+    /// 48 kHz sample count since the audio stream started (960 per 20 ms Opus packet).
+    pub ticks: u64,
+}
+
+pub(crate) struct AudioThread {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AudioThread {
+    pub(crate) fn spawn(
+        host: Arc<dyn WebHost>,
+        out: mpsc::Sender<AudioFrame>,
+    ) -> Option<Self> {
+        let mut capture = host.audio_capture().ok()?;
+        let mut encoder = nexa_opus::Encoder::new(64_000).ok()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("web-audio-encode".into())
+            .spawn(move || {
+                let mut pcm: Vec<f32> = Vec::with_capacity(nexa_media::AUDIO_FRAME_LEN * 4);
+                let mut opus = Vec::new();
+                let mut ticks: u64 = 0;
+                while !stop_bg.load(Relaxed) {
+                    match capture.next(Duration::from_millis(40)) {
+                        Ok(Some(chunk)) => {
+                            pcm.extend_from_slice(&chunk.samples);
+                            while pcm.len() >= nexa_media::AUDIO_FRAME_LEN {
+                                opus.clear();
+                                let res =
+                                    encoder.encode(&pcm[..nexa_media::AUDIO_FRAME_LEN], &mut opus);
+                                pcm.drain(..nexa_media::AUDIO_FRAME_LEN);
+                                if res.is_ok() && !opus.is_empty() {
+                                    let pkt = AudioFrame {
+                                        data: opus.clone(),
+                                        ticks,
+                                    };
+                                    ticks = ticks.wrapping_add(nexa_media::AUDIO_FRAME_SAMPLES as u64);
+                                    if let Err(mpsc::error::TrySendError::Closed(_)) =
+                                        out.try_send(pkt)
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for AudioThread {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// What the person in the browser asked for. `Auto` follows the network on its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Quality {
@@ -227,6 +298,8 @@ pub(crate) struct Stream {
     /// The display captured; a switch changes it for input and the cursor too.
     pub shown: Arc<Shown>,
     pub show_cursor: bool,
+    /// Negotiated WebRTC video codec (`Codec::Hevc` or `Codec::H264`).
+    pub codec: Codec,
     /// Where the page is told about a display switch (the `input` channel).
     pub notes: Option<mpsc::Sender<String>>,
 }
@@ -259,6 +332,7 @@ fn configs(
     p: Preset,
     bitrate_bps: u32,
     show_cursor: bool,
+    codec: Codec,
 ) -> (CaptureConfig, EncoderConfig) {
     let (w, h) = stream_size(screen.size_pixels, p.max_size);
     (
@@ -271,7 +345,7 @@ fn configs(
             chroma: Chroma::Yuv420,
         },
         EncoderConfig {
-            codec: Codec::H264,
+            codec,
             chroma: Chroma::Yuv420,
             mode: Mode::Balanced,
             width: w,
@@ -377,6 +451,7 @@ fn run(
         id,
         shown,
         show_cursor,
+        codec,
         notes,
     } = stream;
     let mut screen = shown.screen();
@@ -385,7 +460,7 @@ fn run(
     let take_preset = || ctl.preset.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut current = take_preset().ok_or("no stream settings")?;
     let mut bitrate = start_bps;
-    let (mut capture, mut encode) = configs(&screen, current, bitrate, show_cursor);
+    let (mut capture, mut encode) = configs(&screen, current, bitrate, show_cursor, codec);
     let (mut capturer, mut encoder) = stages(&*host, capture, encode)?;
     *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
         (capture.width, capture.height, capture.fps);
@@ -425,7 +500,7 @@ fn run(
             && next != current
         {
             current = next;
-            (capture, encode) = configs(&screen, current, bitrate, show_cursor);
+            (capture, encode) = configs(&screen, current, bitrate, show_cursor, codec);
             // The old stages go first (see `stages`), the old picture with them.
             last = None;
             drop((capturer, encoder));
@@ -447,7 +522,7 @@ fn run(
                 }
                 Some((index, d)) => {
                     let (next_capture, next_encode) =
-                        configs(&d.screen, current, bitrate, show_cursor);
+                        configs(&d.screen, current, bitrate, show_cursor, codec);
                     // The old stages go first (see `stages`): one capture at a time.
                     last = None;
                     drop((capturer, encoder));
@@ -538,10 +613,26 @@ fn run(
                 }
             }
             Ok(CaptureEvent::ModeChanged(_) | CaptureEvent::AccessLost) => {
-                // Start over at the same size: the browser scales whatever arrives.
+                // Re-read displays so `screen`, `shown`, and the browser's `pts` stay
+                // aligned after a host resolution or scale change.
+                let displays = host.displays().unwrap_or_default();
+                if let Some((idx, d)) = displays
+                    .iter()
+                    .enumerate()
+                    .find(|(_, d)| d.screen.display == screen.display)
+                    .or_else(|| displays.first().map(|d| (0, d)))
+                {
+                    let idx = idx as u32;
+                    screen = d.screen;
+                    shown.set(idx, screen);
+                    (capture, encode) = configs(&screen, current, bitrate, show_cursor, codec);
+                    note = Some(display::note(idx, &screen, &displays, None));
+                }
                 last = None;
                 drop((capturer, encoder));
                 (capturer, encoder) = stages(&*host, capture, encode)?;
+                *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
+                    (capture.width, capture.height, capture.fps);
                 first = true;
                 continue;
             }
@@ -643,6 +734,7 @@ mod tests {
             id: 0,
             shown: Shown::new(0, screen),
             show_cursor: false,
+            codec: Codec::H264,
             notes,
         }
     }

@@ -70,6 +70,9 @@ pub struct WebConfig {
     /// The host's name, told to a browser once it is let in: what it saves the
     /// connection as. Empty: the browser names it by its device ID.
     pub name: String,
+    /// Optional inclusive UDP port range for direct WebRTC ICE-lite sockets.
+    /// `None` lets the OS pick an ephemeral UDP port.
+    pub udp_port_range: Option<(u16, u16)>,
 }
 
 impl Default for WebConfig {
@@ -82,6 +85,7 @@ impl Default for WebConfig {
             max_bitrate_bps: 25_000_000,
             consent_timeout: Duration::from_secs(60),
             name: String::new(),
+            udp_port_range: None,
         }
     }
 }
@@ -243,6 +247,15 @@ pub trait WebHost: Send + Sync + 'static {
         None
     }
     fn encoder(&self, config: EncoderConfig) -> nexa_media::Result<Box<dyn Encoder>>;
+    /// Whether this host's hardware encoder supports HEVC (H.265) for WebRTC browsers
+    /// that negotiate H.265; falls back to H.264 when false or not offered.
+    fn supports_hevc(&self) -> bool {
+        false
+    }
+    /// Optional system audio capture for browser Opus audio streaming.
+    fn audio_capture(&self) -> nexa_media::Result<Box<dyn nexa_media::AudioCapture>> {
+        Err(nexa_media::MediaError::Unsupported("audio"))
+    }
     fn input_available(&self) -> bool;
     /// Called once per session on its input thread, only if input was allowed.
     fn input_sink(&self) -> Result<Box<dyn InputSink>, String>;
@@ -290,6 +303,8 @@ pub(crate) struct Shared {
     /// viewers so guesses count the same wherever they come from.
     pub password:
         std::sync::Mutex<Option<(Arc<nexa_auth::HostPassword>, nexa_auth::PasswordGuard)>>,
+    /// Runtime override for `config.udp_port_range`.
+    pub udp_port_range: std::sync::Mutex<Option<(u16, u16)>>,
 }
 
 /// A browser the signaling server put through to this host (docs/WEB_CLIENT.md §12).
@@ -331,6 +346,7 @@ impl WebGateway {
         config: WebConfig,
         tls: Option<WebTls>,
     ) -> Arc<Shared> {
+        let udp_port_range = config.udp_port_range;
         Arc::new(Shared {
             host,
             code,
@@ -342,6 +358,7 @@ impl WebGateway {
             kicks: std::sync::Mutex::new(std::collections::HashMap::new()),
             tls,
             password: std::sync::Mutex::new(None),
+            udp_port_range: std::sync::Mutex::new(udp_port_range),
         })
     }
 
@@ -410,6 +427,15 @@ impl WebGateway {
             .password
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = password;
+    }
+
+    /// Constrains direct WebRTC ICE-lite UDP sockets to an inclusive port range.
+    pub fn set_udp_port_range(&self, range: Option<(u16, u16)>) {
+        *self
+            .shared
+            .udp_port_range
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = range;
     }
 
     /// The certificate browsers see, when serving HTTPS.

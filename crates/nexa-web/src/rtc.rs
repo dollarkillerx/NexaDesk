@@ -33,7 +33,7 @@ use tokio::{net::UdpSocket, sync::mpsc, time::sleep_until};
 use crate::{
     WebConfig, display,
     input::{InputThread, Msg},
-    media::{Control, Frame, Quality, Resolution, preset, sized},
+    media::{AudioFrame, Control, Frame, Quality, Resolution, preset, sized},
 };
 
 /// Auto steps down when the estimate stays under this for [`STEP_DOWN_AFTER`]...
@@ -322,6 +322,51 @@ pub(crate) struct Prepared {
     pub host_fingerprint: [u8; 32],
     /// The browser is on a LAN: the stream runs on [`LanRate`], not str0m's estimate.
     pub lan: bool,
+    /// Video codec selected by SDP negotiation (`Hevc` if browser & host both support it, else `H264`).
+    pub video_codec: nexa_wire::control::Codec,
+    /// Whether the browser offered and negotiated an Opus audio track.
+    pub audio_enabled: bool,
+}
+
+async fn bind_udp_in_range(ip: IpAddr, range: Option<(u16, u16)>) -> std::io::Result<UdpSocket> {
+    if let Some((start, end)) = range
+        && start > 0
+        && start <= end
+    {
+        let mut last_err = None;
+        for port in start..=end {
+            match UdpSocket::bind(SocketAddr::new(ip, port)).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        return Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::AddrInUse, "no free port in range")
+        }));
+    }
+    UdpSocket::bind(SocketAddr::new(ip, 0)).await
+}
+
+/// Checks if an SDP answer negotiated a codec name (e.g. `H265/90000` or `opus/48000`)
+/// under an active (`port != 0`) media section of `kind` (`"video"` or `"audio"`).
+fn sdp_negotiated(sdp: &str, kind: &str, rtpmap_needle: &str) -> bool {
+    let mut in_section = false;
+    let needle = rtpmap_needle.to_ascii_lowercase();
+    for line in sdp.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("m=") {
+            let mut parts = rest.split_whitespace();
+            let media = parts.next().unwrap_or("");
+            let port: u16 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+            in_section = media == kind && port != 0;
+        } else if in_section
+            && line.starts_with("a=rtpmap:")
+            && line.to_ascii_lowercase().contains(&needle)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// How long the TURN server has to give us an allocation.
@@ -332,13 +377,16 @@ pub(crate) async fn prepare(
     offer: &str,
     path: Path,
     config: &WebConfig,
+    udp_port_range: Option<(u16, u16)>,
+    allow_hevc: bool,
+    allow_audio: bool,
 ) -> Result<Prepared, String> {
     let offer = SdpOffer::from_sdp_string(offer).map_err(|e| format!("offer: {e}"))?;
     let lan = matches!(path, Path::Direct(ip) if is_lan(ip));
     let (net, candidate) = match path {
         Path::Direct(ip) => {
             let ip = ip.to_canonical();
-            let socket = UdpSocket::bind(SocketAddr::new(ip, 0))
+            let socket = bind_udp_in_range(ip, udp_port_range)
                 .await
                 .map_err(|e| format!("udp: {e}"))?;
             let local = socket.local_addr().map_err(|e| e.to_string())?;
@@ -377,10 +425,14 @@ pub(crate) async fn prepare(
             (net, candidate)
         }
     };
-    let rtc_config = RtcConfig::new()
-        .set_ice_lite(true)
-        .clear_codecs()
-        .enable_h264(true);
+    let mut rtc_config = RtcConfig::new().set_ice_lite(true).clear_codecs();
+    if allow_hevc {
+        rtc_config = rtc_config.enable_h265(true);
+    }
+    rtc_config = rtc_config.enable_h264(true);
+    if allow_audio {
+        rtc_config = rtc_config.enable_opus(true, false);
+    }
     // On a LAN no estimate, and so no pacing at it: the browser's reports drive the rate
     // (`LanRate`). Elsewhere str0m's estimate, which a slow or shared path needs.
     let rtc_config = if lan {
@@ -394,6 +446,13 @@ pub(crate) async fn prepare(
         .sdp_api()
         .accept_offer(offer)
         .map_err(|e| format!("answer: {e}"))?;
+    let answer_str = answer.to_sdp_string();
+    let video_codec = if allow_hevc && sdp_negotiated(&answer_str, "video", "h265/90000") {
+        nexa_wire::control::Codec::Hevc
+    } else {
+        nexa_wire::control::Codec::H264
+    };
+    let audio_enabled = allow_audio && sdp_negotiated(&answer_str, "audio", "opus/48000");
     let fp = rtc.direct_api().local_dtls_fingerprint().clone();
     let host_fingerprint: [u8; 32] = fp
         .bytes
@@ -408,6 +467,8 @@ pub(crate) async fn prepare(
         answer,
         host_fingerprint,
         lan,
+        video_codec,
+        audio_enabled,
     })
 }
 
@@ -453,6 +514,8 @@ pub(crate) enum Cmd {
     Start {
         /// None for a terminal-only session: no picture at all.
         frames: Option<mpsc::Receiver<Frame>>,
+        /// Optional Opus desktop audio stream when negotiated.
+        audio: Option<mpsc::Receiver<AudioFrame>>,
         control: Option<Arc<Control>>,
         input: Option<InputThread>,
         outbound: mpsc::Receiver<String>,
@@ -510,16 +573,25 @@ fn pick_h264(params: &[PayloadParams]) -> Option<&PayloadParams> {
         .or_else(|| params.iter().find(h264))
 }
 
+fn pick_h265(params: &[PayloadParams]) -> Option<&PayloadParams> {
+    params.iter().find(|p| p.spec().codec == Codec::H265)
+}
+
+fn pick_opus(params: &[PayloadParams]) -> Option<&PayloadParams> {
+    params.iter().find(|p| p.spec().codec == Codec::Opus)
+}
+
 /// Runs until the browser disconnects, `cmds` closes, or something fails.
 pub(crate) async fn drive(
     rtc: Rtc,
     mut net: Net,
     lan: bool,
+    video_codec: nexa_wire::control::Codec,
     cmds: mpsc::Receiver<Cmd>,
     config: WebConfig,
 ) -> Ended {
     let lan = lan.then(|| LanRate::new(&config));
-    let ended = run(rtc, &mut net, lan, cmds, config).await;
+    let ended = run(rtc, &mut net, lan, video_codec, cmds, config).await;
     // Give the relay back rather than leave it to expire.
     if let Net::Turn { client, .. } = &mut net {
         client.close(Instant::now());
@@ -532,13 +604,16 @@ async fn run(
     mut rtc: Rtc,
     net: &mut Net,
     mut lan: Option<LanRate>,
+    video_codec: nexa_wire::control::Codec,
     mut cmds: mpsc::Receiver<Cmd>,
     config: WebConfig,
 ) -> Ended {
     let mut buf = vec![0u8; 2048];
     let mut video: Option<Mid> = None;
+    let mut audio_mid: Option<Mid> = None;
     let mut input_channel = None;
     let mut frames: Option<mpsc::Receiver<Frame>> = None;
+    let mut audio_frames: Option<mpsc::Receiver<AudioFrame>> = None;
     let mut control: Option<Arc<Control>> = None;
     let mut input: Option<InputThread> = None;
     let mut outbound: Option<mpsc::Receiver<String>> = None;
@@ -548,6 +623,8 @@ async fn run(
     let (direct_tx, mut direct_rx) = mpsc::channel::<(SocketAddr, SocketAddr, Vec<u8>)>(256);
     let mut readers = Readers(Vec::new());
     let mut terminal_host: Option<Arc<dyn crate::WebHost>> = None;
+    let mut last_video_tx: Option<Instant> = None;
+    let mut last_bwe_bps: u64 = u64::from(config.start_bitrate_bps);
     let mut term: Option<Term> = None;
     // Output from the shell's reader thread; None when it has ended.
     let (term_tx, mut term_rx) = mpsc::channel::<(u64, Option<Vec<u8>>)>(64);
@@ -593,6 +670,7 @@ async fn run(
                         return Ended::Error("ICE: the browser stopped answering".into());
                     }
                     Event::MediaAdded(m) if m.kind == MediaKind::Video => video = Some(m.mid),
+                    Event::MediaAdded(m) if m.kind == MediaKind::Audio => audio_mid = Some(m.mid),
                     Event::ChannelOpen(id, label) if label == "input" => {
                         input_channel = Some(id);
                         // What was said before it opened was lost.
@@ -712,8 +790,18 @@ async fn run(
                     }
                     Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
                         let bps = (estimate.as_u64() as f64 * 0.85) as u64;
+                        // When the screen is idle (application-limited), do not let BWE
+                        // decay downward due to lack of probe traffic (e.g. Tailscale).
+                        let app_limited = last_video_tx
+                            .is_none_or(|t| t.elapsed() > Duration::from_millis(500));
+                        let effective = if app_limited && bps < last_bwe_bps {
+                            last_bwe_bps
+                        } else {
+                            last_bwe_bps = bps;
+                            bps
+                        };
                         rate_changed(
-                            bps,
+                            effective,
                             &mut tuning,
                             control.as_ref(),
                             &mut rtc,
@@ -835,14 +923,34 @@ async fn run(
                 let Some(mid) = video else { continue };
                 let Some(writer) = rtc.writer(mid) else { continue };
                 let params: Vec<PayloadParams> = writer.payload_params().cloned().collect();
-                let Some(pt) = pick_h264(&params).map(|p| p.pt()) else {
-                    return Ended::Error("the browser cannot receive H.264".into());
+                let pt = match video_codec {
+                    nexa_wire::control::Codec::Hevc => pick_h265(&params).map(|p| p.pt()),
+                    _ => pick_h264(&params).map(|p| p.pt()),
+                };
+                let Some(pt) = pt else {
+                    return Ended::Error("the browser cannot receive the negotiated video codec".into());
                 };
                 let ticks = (frame.at.as_micros() * 90 / 1000) as u64;
                 let time = MediaTime::new(ticks, Frequency::NINETY_KHZ);
                 if let Err(e) = writer.write(pt, Instant::now(), time, frame.data) {
                     return Ended::Error(e.to_string());
                 }
+                last_video_tx = Some(Instant::now());
+            }
+            pkt = async { audio_frames.as_mut()?.recv().await }, if audio_frames.is_some() => {
+                let Some(pkt) = pkt else {
+                    audio_frames = None;
+                    continue;
+                };
+                if !connected {
+                    continue;
+                }
+                let Some(mid) = audio_mid else { continue };
+                let Some(writer) = rtc.writer(mid) else { continue };
+                let params: Vec<PayloadParams> = writer.payload_params().cloned().collect();
+                let Some(pt) = pick_opus(&params).map(|p| p.pt()) else { continue };
+                let time = MediaTime::new(pkt.ticks, Frequency::FORTY_EIGHT_KHZ);
+                let _ = writer.write(pt, Instant::now(), time, pkt.data);
             }
             text = async { outbound.as_mut()?.recv().await }, if outbound.is_some() => {
                 let Some(text) = text else {
@@ -872,12 +980,13 @@ async fn run(
                         direct.push((socket, local));
                     }
                 }
-                Some(Cmd::Start { frames: f, control: c, input: i, outbound: o, terminal: th }) => {
+                Some(Cmd::Start { frames: f, audio: a, control: c, input: i, outbound: o, terminal: th }) => {
                     terminal_host = th;
                     if let Some(c) = &c {
                         c.force_key.store(true, Relaxed);
                     }
                     frames = f;
+                    audio_frames = a;
                     control = c;
                     input = i;
                     outbound = Some(o);

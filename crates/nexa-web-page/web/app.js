@@ -173,6 +173,7 @@ function connect(code, deviceId, method = "code", opts = {}) {
   s.finish = finish;
 
   pc.addTransceiver("video", { direction: "recvonly" });
+  pc.addTransceiver("audio", { direction: "recvonly" });
   s.dc = pc.createDataChannel("input", { ordered: true });
   // The host sends text copied there, and what it made of the quality asked for, on
   // the same channel.
@@ -189,6 +190,15 @@ function connect(code, deviceId, method = "code", opts = {}) {
     sendResolution();
   };
   pc.ontrack = (e) => {
+    if (e.track.kind === "audio") {
+      const audio = $("sound");
+      if (audio) {
+        audio.srcObject = e.streams[0] ?? new MediaStream([e.track]);
+        audio.play?.().catch(() => {});
+      }
+      try { e.receiver.playoutDelayHint = 0; } catch {}
+      return;
+    }
     const video = $("screen");
     video.srcObject = e.streams[0] ?? new MediaStream([e.track]);
     // Show frames as they come: this is remote control, not a film.
@@ -1186,7 +1196,14 @@ function setupInput() {
     keyboard.focus();
   });
   window.addEventListener("resize", onWindowResized);
-  document.addEventListener("fullscreenchange", onWindowResized);
+  document.addEventListener("fullscreenchange", () => {
+    onWindowResized();
+    if (document.fullscreenElement) {
+      navigator.keyboard?.lock?.(["Escape", "Tab", "KeyW", "KeyT", "KeyN", "KeyR"]).catch(() => {});
+    } else {
+      navigator.keyboard?.unlock?.();
+    }
+  });
   $("swap").addEventListener("click", () => {
     keyboard.release();
     keyboard.swap = !keyboard.swap;
