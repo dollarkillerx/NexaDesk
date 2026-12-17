@@ -1,0 +1,418 @@
+//! Dynamic-loaded NVIDIA NVENC encoder for Linux (`nvenc_shim.c`, DETAILED_DESIGN.md §6.5).
+//!
+//! Uses `dlopen` for `libcuda.so.1` and `libnvidia-encode.so.1` so one binary runs
+//! cleanly on NVIDIA, Intel/AMD, and CPU-only hosts. Supports H.264 4:2:0, HEVC 4:2:0,
+//! and HEVC 4:4:4 with hardware RGB->YUV conversion, dirty-row partial CUDA upload,
+//! dynamic bitrate reconfiguration, and `NvEncInvalidateRefFrames` (RFI).
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+use nexa_wire::control::{Caps, Chroma, Codec, CodecCap, Mode};
+
+use crate::{
+    CapturedFrame, CpuFrame, EncodeOpts, EncodedMeta, Encoder, EncoderCaps, EncoderConfig,
+    FrameId, MediaError, NativeImage, Recovery, Result,
+};
+
+unsafe extern "C" {
+    fn nexa_nvenc_available() -> i32;
+    fn nexa_nvenc_open(
+        codec: i32,
+        yuv444: i32,
+        mode: i32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        out_rfi: *mut i32,
+        out_status: *mut i32,
+    ) -> *mut c_void;
+    fn nexa_nvenc_encode_bgra(
+        s: *mut c_void,
+        bgra: *const u8,
+        stride: u32,
+        dirty_y: u32,
+        dirty_h: u32,
+        frame_id: u32,
+        force_idr: i32,
+        out_buf: *mut u8,
+        out_cap: u32,
+        out_len: *mut u32,
+        out_key: *mut i32,
+    ) -> i32;
+    fn nexa_nvenc_set_bitrate(s: *mut c_void, bitrate_bps: u32) -> i32;
+    fn nexa_nvenc_invalidate_ref(s: *mut c_void, first_lost: u32) -> i32;
+    fn nexa_nvenc_close(s: *mut c_void);
+}
+
+/// A refcounted BGRA/BGRx desktop surface copied out of PipeWire before returning `pw_buffer`.
+#[derive(Clone)]
+pub struct BgraFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    /// Monotonic counter incremented only on genuinely new desktop content (not repeats).
+    pub content_epoch: u64,
+    pub data: Vec<u8>,
+}
+
+/// Initial bitstream scratch buffer (4 MiB, enough for 4K 4:4:4 IDR).
+const INITIAL_BS_CAP: usize = 4 * 1024 * 1024;
+
+pub struct NvencEncoder {
+    handle: *mut c_void,
+    width: u32,
+    height: u32,
+    caps: EncoderCaps,
+    force_idr: bool,
+    recovery_pending: bool,
+    /// Scratch BGRA buffer used only when scaling or converting `NativeImage::Cpu`.
+    scratch_bgra: Vec<u8>,
+    /// Reusable Annex-B output buffer passed to the C shim.
+    bs_buf: Vec<u8>,
+}
+
+// SAFETY: `NexaNvenc` pushes/pops its dedicated CUDA context around every FFI call,
+// and `&mut self` guarantees single-thread access per encoder instance.
+unsafe impl Send for NvencEncoder {}
+
+impl Drop for NvencEncoder {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { nexa_nvenc_close(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+impl NvencEncoder {
+    pub fn available() -> bool {
+        unsafe { nexa_nvenc_available() != 0 }
+    }
+
+    pub fn new(config: EncoderConfig) -> Result<Self> {
+        if !Self::available() {
+            return Err(MediaError::Unsupported("NVENC driver/CUDA not available"));
+        }
+        let codec_id = match config.codec {
+            Codec::H264 => 1,
+            Codec::Hevc | Codec::Unknown => 2,
+            Codec::Av1 => return Err(MediaError::Unsupported("NVENC AV1 not yet wired")),
+        };
+        let yuv444 = i32::from(config.chroma == Chroma::Yuv444);
+        let mode_id = match config.mode {
+            Mode::Office => 0,
+            Mode::Balanced => 1,
+            Mode::Game => 2,
+        };
+        let width = (config.width & !1).max(64);
+        let height = (config.height & !1).max(64);
+        let fps = config.fps.max(1);
+        let bitrate = config.bitrate_bps.max(100_000);
+
+        let mut rfi = 0i32;
+        let mut status = 0i32;
+        let handle = unsafe {
+            nexa_nvenc_open(
+                codec_id,
+                yuv444,
+                mode_id,
+                width,
+                height,
+                fps,
+                bitrate,
+                &mut rfi,
+                &mut status,
+            )
+        };
+        if handle.is_null() {
+            return Err(MediaError::Os {
+                what: "nexa_nvenc_open",
+                status,
+            });
+        }
+        Ok(Self {
+            handle,
+            width,
+            height,
+            caps: EncoderCaps {
+                rfi: rfi != 0,
+                ltr: false,
+                dynamic_bitrate: true,
+                hardware: true,
+            },
+            force_idr: true,
+            recovery_pending: false,
+            scratch_bgra: Vec::new(),
+            bs_buf: vec![0u8; INITIAL_BS_CAP],
+        })
+    }
+}
+
+/// Area-average downscale (or bilinear scale) of BGRA into `dst` (width*height*4).
+fn scale_bgra(src: &[u8], sw: u32, sh: u32, s_stride: u32, dst: &mut Vec<u8>, dw: u32, dh: u32) {
+    dst.resize((dw * dh * 4) as usize, 0);
+    let sx_ratio = sw as f64 / dw as f64;
+    let sy_ratio = sh as f64 / dh as f64;
+    for y in 0..dh {
+        let y0 = ((y as f64) * sy_ratio).floor() as u32;
+        let y1 = (((y + 1) as f64) * sy_ratio).ceil() as u32;
+        let y1 = y1.clamp(y0 + 1, sh);
+        let dst_row = (y * dw * 4) as usize;
+        for x in 0..dw {
+            let x0 = ((x as f64) * sx_ratio).floor() as u32;
+            let x1 = (((x + 1) as f64) * sx_ratio).ceil() as u32;
+            let x1 = x1.clamp(x0 + 1, sw);
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                let row_off = (sy * s_stride) as usize;
+                for sx in x0..x1 {
+                    let p = row_off + (sx * 4) as usize;
+                    if p + 2 < src.len() {
+                        b += u32::from(src[p]);
+                        g += u32::from(src[p + 1]);
+                        r += u32::from(src[p + 2]);
+                        count += 1;
+                    }
+                }
+            }
+            let c = count.max(1);
+            let o = dst_row + (x * 4) as usize;
+            dst[o] = (b / c) as u8;
+            dst[o + 1] = (g / c) as u8;
+            dst[o + 2] = (r / c) as u8;
+            dst[o + 3] = 255;
+        }
+    }
+}
+
+/// Converts NV12 `CpuFrame` into BGRA (for synthetic test frames & demos).
+fn nv12_to_bgra(cpu: &CpuFrame, dst: &mut Vec<u8>) {
+    let w = cpu.width as usize;
+    let h = cpu.height as usize;
+    dst.resize(w * h * 4, 255);
+    for y in 0..h {
+        let uv_row = (y / 2) * w;
+        for x in 0..w {
+            let yv = f32::from(cpu.y.get(y * w + x).copied().unwrap_or(16)) - 16.0;
+            let uv_idx = uv_row + (x & !1);
+            let u = f32::from(cpu.uv.get(uv_idx).copied().unwrap_or(128)) - 128.0;
+            let v = f32::from(cpu.uv.get(uv_idx + 1).copied().unwrap_or(128)) - 128.0;
+            let r = (1.164 * yv + 1.793 * v).clamp(0.0, 255.0) as u8;
+            let g = (1.164 * yv - 0.213 * u - 0.533 * v).clamp(0.0, 255.0) as u8;
+            let b = (1.164 * yv + 2.112 * u).clamp(0.0, 255.0) as u8;
+            let o = (y * w + x) * 4;
+            dst[o] = b;
+            dst[o + 1] = g;
+            dst[o + 2] = r;
+            dst[o + 3] = 255;
+        }
+    }
+}
+
+impl Encoder for NvencEncoder {
+    fn caps(&self) -> EncoderCaps {
+        self.caps
+    }
+
+    fn encode(
+        &mut self,
+        frame: &CapturedFrame,
+        frame_id: FrameId,
+        opts: EncodeOpts,
+        out: &mut Vec<u8>,
+    ) -> Result<EncodedMeta> {
+        let (ptr, stride, dirty_y, dirty_h) = match &frame.image {
+            NativeImage::Bgra(bgra) => {
+                if bgra.width == self.width && bgra.height == self.height {
+                    // Compute dirty-row bounding span for ultra-fast partial PCIe upload.
+                    let (dy, dh) = if frame.dirty.is_empty() {
+                        (0, self.height)
+                    } else {
+                        let mut min_y = self.height;
+                        let mut max_y = 0u32;
+                        for r in &frame.dirty {
+                            min_y = min_y.min(r.y);
+                            max_y = max_y.max(r.y.saturating_add(r.h));
+                        }
+                        min_y = min_y.min(self.height);
+                        max_y = max_y.min(self.height);
+                        if max_y > min_y {
+                            (min_y, max_y - min_y)
+                        } else {
+                            (0, self.height)
+                        }
+                    };
+                    (bgra.data.as_ptr(), bgra.stride, dy, dh)
+                } else {
+                    scale_bgra(
+                        &bgra.data,
+                        bgra.width,
+                        bgra.height,
+                        bgra.stride,
+                        &mut self.scratch_bgra,
+                        self.width,
+                        self.height,
+                    );
+                    (self.scratch_bgra.as_ptr(), self.width * 4, 0, self.height)
+                }
+            }
+            NativeImage::Cpu(cpu) => {
+                let mut tmp = Vec::new();
+                nv12_to_bgra(cpu, &mut tmp);
+                if cpu.width == self.width && cpu.height == self.height {
+                    self.scratch_bgra = tmp;
+                } else {
+                    scale_bgra(
+                        &tmp,
+                        cpu.width,
+                        cpu.height,
+                        cpu.width * 4,
+                        &mut self.scratch_bgra,
+                        self.width,
+                        self.height,
+                    );
+                }
+                (self.scratch_bgra.as_ptr(), self.width * 4, 0, self.height)
+            }
+        };
+
+        let force_idr = i32::from(opts.force_key || self.force_idr);
+        let mut out_len = 0u32;
+        let mut out_key = 0i32;
+
+        let rc = unsafe {
+            nexa_nvenc_encode_bgra(
+                self.handle,
+                ptr,
+                stride,
+                dirty_y,
+                dirty_h,
+                frame_id,
+                force_idr,
+                self.bs_buf.as_mut_ptr(),
+                self.bs_buf.len() as u32,
+                &mut out_len,
+                &mut out_key,
+            )
+        };
+        if rc == -12 && out_len > self.bs_buf.len() as u32 {
+            // Output buffer too small for giant IDR: grow and force IDR on retry.
+            self.bs_buf.resize((out_len as usize).saturating_add(1 << 20), 0);
+            self.force_idr = true;
+            return Err(MediaError::FrameDropped);
+        }
+        if rc != 0 {
+            return Err(MediaError::Os {
+                what: "nexa_nvenc_encode_bgra",
+                status: rc,
+            });
+        }
+
+        self.force_idr = false;
+        out.clear();
+        out.extend_from_slice(&self.bs_buf[..out_len as usize]);
+        let recovery_point = std::mem::take(&mut self.recovery_pending) || out_key != 0;
+        Ok(EncodedMeta {
+            frame_id,
+            key: out_key != 0,
+            recovery_point,
+        })
+    }
+
+    fn set_bitrate(&mut self, bps: u32) -> Result<()> {
+        let rc = unsafe { nexa_nvenc_set_bitrate(self.handle, bps.max(100_000)) };
+        if rc != 0 {
+            return Err(MediaError::Os {
+                what: "nexa_nvenc_set_bitrate",
+                status: rc,
+            });
+        }
+        Ok(())
+    }
+
+    fn invalidate_from(&mut self, first_lost: FrameId) -> Result<Recovery> {
+        if self.caps.rfi {
+            let rc = unsafe { nexa_nvenc_invalidate_ref(self.handle, first_lost) };
+            if rc == 0 {
+                self.recovery_pending = true;
+                return Ok(Recovery::RefInvalidated);
+            }
+        }
+        self.force_idr = true;
+        self.recovery_pending = true;
+        Ok(Recovery::Idr)
+    }
+
+    fn on_frame_acked(&mut self, _frame: FrameId) {}
+
+    fn force_idr(&mut self) {
+        self.force_idr = true;
+    }
+}
+
+/// Real-frame capability probe (§3.5): tries encoding one real frame per codec/chroma.
+pub fn probe_caps() -> Caps {
+    static PROBED: OnceLock<Caps> = OnceLock::new();
+    PROBED
+        .get_or_init(|| {
+            let mut encode = Vec::new();
+            let mut any_rfi = false;
+            if NvencEncoder::available() {
+                let sample = CapturedFrame {
+                    image: NativeImage::Bgra(std::sync::Arc::new(BgraFrame {
+                        width: 256,
+                        height: 256,
+                        stride: 256 * 4,
+                        content_epoch: 1,
+                        data: vec![0x80; 256 * 256 * 4],
+                    })),
+                    captured_at: std::time::Instant::now(),
+                    dirty: Vec::new(),
+                };
+                let candidates = [
+                    (Codec::Hevc, Chroma::Yuv444),
+                    (Codec::Hevc, Chroma::Yuv420),
+                    (Codec::H264, Chroma::Yuv420),
+                ];
+                let mut out = Vec::new();
+                for (codec, chroma) in candidates {
+                    let cfg = EncoderConfig {
+                        codec,
+                        chroma,
+                        mode: Mode::Office,
+                        width: 256,
+                        height: 256,
+                        fps: 60,
+                        bitrate_bps: 4_000_000,
+                    };
+                    if let Ok(mut enc) = NvencEncoder::new(cfg)
+                        && enc
+                            .encode(&sample, 0, EncodeOpts { force_key: true }, &mut out)
+                            .is_ok()
+                        && !out.is_empty()
+                    {
+                        any_rfi |= enc.caps().rfi;
+                        encode.push(CodecCap {
+                            codec: codec as i32,
+                            chroma: chroma as i32,
+                            max_w: 4096,
+                            max_h: 2304,
+                        });
+                    }
+                }
+            }
+            Caps {
+                encode,
+                decode: Vec::new(),
+                rfi: any_rfi,
+                ltr: false,
+                max_fps: 120,
+            }
+        })
+        .clone()
+}
