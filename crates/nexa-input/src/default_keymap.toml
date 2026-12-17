@@ -261,3 +261,213 @@ tag = "paste"
 when = "Shift+Insert"
 then = "Shift+Insert"
 tag = "paste"
+
+
+# Linux target and controller profiles (macOS <-> Linux, Windows <-> Linux, Linux <-> Linux).
+
+[[profile]]
+from = "macos"
+to = "linux"
+deferred = ["LGui", "RGui", "LAlt", "RAlt"]
+
+[[profile.rule]]          # Cmd tapped alone -> Super (GNOME overview)
+when = "Cmd"
+then = "Win"
+
+[[profile.rule]]
+when = "Cmd+Shift+Z"
+then = "Ctrl+Shift+Z"
+
+[[profile.rule]]
+when = "Cmd+Tab"
+then = "Alt+Tab"
+hold = "Alt"
+
+[[profile.rule]]
+when = "Cmd+Shift+Tab"
+then = "Alt+Shift+Tab"
+hold = "Alt"
+
+[[profile.rule]]
+when = "Cmd+Q"
+then = "Alt+F4"
+
+[[profile.rule]]
+when = "Cmd+Left"
+then = "Home"
+
+[[profile.rule]]
+when = "Cmd+Right"
+then = "End"
+
+[[profile.rule]]
+when = "Cmd+Up"
+then = "Ctrl+Home"
+
+[[profile.rule]]
+when = "Cmd+Down"
+then = "Ctrl+End"
+
+[[profile.rule]]
+when = "Option+Left"
+then = "Ctrl+Left"
+
+[[profile.rule]]
+when = "Option+Right"
+then = "Ctrl+Right"
+
+[[profile.rule]]
+when = "Cmd+Shift+Left"
+then = "Shift+Home"
+
+[[profile.rule]]
+when = "Cmd+Shift+Right"
+then = "Shift+End"
+
+[[profile.rule]]
+when = "Cmd+Shift+Up"
+then = "Ctrl+Shift+Home"
+
+[[profile.rule]]
+when = "Cmd+Shift+Down"
+then = "Ctrl+Shift+End"
+
+[[profile.rule]]
+when = "Option+Shift+Left"
+then = "Ctrl+Shift+Left"
+
+[[profile.rule]]
+when = "Option+Shift+Right"
+then = "Ctrl+Shift+Right"
+
+[[profile.rule]]
+when = "Option+Backspace"
+then = "Ctrl+Backspace"
+
+[[profile.rule]]
+when = "Cmd+Backspace"
+then = ["Shift+Home", "Delete"]
+
+[[profile.rule]]
+when = "Cmd+V"
+then = "Ctrl+V"
+tag = "paste"
+
+[[profile.rule]]
+when = "Cmd+Click"
+then = "Ctrl+Click"
+
+[[profile.rule]]
+when = "Cmd+Wheel"
+then = "Ctrl+Wheel"
+hold = "Ctrl"
+
+[[profile.rule]]
+when = "Cmd+*"
+then = "Ctrl+*"
+
+# Terminal exception: keep physical Ctrl+C/D/Z, map Cmd+C/V to Ctrl+Shift+C/V.
+[[profile.rule]]
+ctx = "terminal"
+when = "Cmd+C"
+then = "Ctrl+Shift+C"
+
+[[profile.rule]]
+ctx = "terminal"
+when = "Cmd+V"
+then = "Ctrl+Shift+V"
+tag = "paste"
+
+
+[[profile]]
+from = "windows"
+to = "linux"
+
+[[profile.rule]]
+when = "Ctrl+V"
+then = "Ctrl+V"
+tag = "paste"
+
+[[profile.rule]]
+when = "Ctrl+Shift+V"
+then = "Ctrl+Shift+V"
+tag = "paste"
+
+[[profile.rule]]
+when = "Shift+Insert"
+then = "Shift+Insert"
+tag = "paste"
+
+
+[[profile]]
+from = "linux"
+to = "linux"
+
+[[profile.rule]]
+when = "Ctrl+V"
+then = "Ctrl+V"
+tag = "paste"
+
+[[profile.rule]]
+when = "Ctrl+Shift+V"
+then = "Ctrl+Shift+V"
+tag = "paste"
+
+[[profile.rule]]
+when = "Shift+Insert"
+then = "Shift+Insert"
+tag = "paste"
+
+
+[[profile]]
+from = "linux"
+to = "windows"
+
+[[profile.rule]]
+when = "Ctrl+V"
+then = "Ctrl+V"
+tag = "paste"
+
+[[profile.rule]]
+when = "Shift+Insert"
+then = "Shift+Insert"
+tag = "paste"
+
+
+[[profile]]
+from = "linux"
+to = "macos"
+
+[[profile.rule]]
+when = "Ctrl+V"
+then = "Cmd+V"
+tag = "paste"
+
+[[profile.rule]]
+when = "Ctrl+Click"
+then = "Cmd+Click"
+
+[[profile.rule]]
+when = "Ctrl+*"
+then = "Cmd+*"
+
+[[profile.rule]]
+ctx = "terminal"
+when = "Ctrl+C"
+then = "Ctrl+C"
+
+[[profile.rule]]
+ctx = "terminal"
+when = "Ctrl+Shift+C"
+then = "Cmd+C"
+
+[[profile.rule]]
+ctx = "terminal"
+when = "Ctrl+Shift+V"
+then = "Cmd+V"
+tag = "paste"
+
+[[profile.rule]]
+ctx = "terminal"
+when = "Ctrl+*"
+then = "Ctrl+*"
