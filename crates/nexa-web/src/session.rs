@@ -51,7 +51,7 @@ use crate::{
     cursor::CursorFeed,
     display::{self, Shown},
     input::{Grants, InputThread},
-    media::{MediaThread, Stream},
+    media::{AudioThread, MediaThread, Stream},
     rtc::{self, Cmd, Ended},
 };
 
@@ -239,10 +239,25 @@ pub(crate) async fn run(mut ws: Pipe, peer: SocketAddr, path: rtc::Path, shared:
         return fail(&mut ws, "protocol").await;
     };
     let relayed = matches!(path, rtc::Path::Turn { .. });
-    let prepared = match rtc::prepare(&sdp, path, &shared.config).await {
+    let udp_port_range = *shared
+        .udp_port_range
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prepared = match rtc::prepare(
+        &sdp,
+        path,
+        &shared.config,
+        udp_port_range,
+        host.supports_hevc(),
+        !terminal_only,
+    )
+    .await
+    {
         Ok(p) => p,
         Err(_) => return fail(&mut ws, "webrtc").await,
     };
+    let video_codec = prepared.video_codec;
+    let audio_enabled = prepared.audio_enabled;
     let host_fp = DtlsFingerprint(prepared.host_fingerprint);
     let started = match (method, &password) {
         (BrowserAuth::Request, _) => None,
@@ -282,6 +297,7 @@ pub(crate) async fn run(mut ws: Pipe, peer: SocketAddr, path: rtc::Path, shared:
         prepared.rtc,
         prepared.net,
         prepared.lan,
+        video_codec,
         cmd_rx,
         shared.config.clone(),
     ));
@@ -436,12 +452,19 @@ pub(crate) async fn run(mut ws: Pipe, peer: SocketAddr, path: rtc::Path, shared:
                 id,
                 shown: shown.clone(),
                 show_cursor: cursor_source.is_none(),
+                codec: video_codec,
                 notes: Some(out_tx.clone()),
             },
             &shared.config,
             frame_tx,
         )
     });
+    let (audio_tx, audio_rx) = mpsc::channel(8);
+    let audio = if screen.is_some() && audio_enabled {
+        AudioThread::spawn(host.clone(), audio_tx)
+    } else {
+        None
+    };
     let cursor = match (&shown, cursor_source, &media) {
         (Some(shown), Some(source), Some(m)) => Some(CursorFeed::spawn(
             source,
@@ -467,6 +490,7 @@ pub(crate) async fn run(mut ws: Pipe, peer: SocketAddr, path: rtc::Path, shared:
     let _ = cmd_tx
         .send(Cmd::Start {
             frames: media.as_ref().map(|_| frame_rx),
+            audio: audio.as_ref().map(|_| audio_rx),
             control: media.as_ref().map(|m| m.control.clone()),
             input,
             outbound: out_rx,
@@ -532,6 +556,7 @@ pub(crate) async fn run(mut ws: Pipe, peer: SocketAddr, path: rtc::Path, shared:
     };
     driver.abort();
     drop(cmd_tx);
+    drop(audio);
     drop(cursor);
     drop(media);
     let _ = send(&mut ws, json!({"type": "ended", "reason": reason})).await;
