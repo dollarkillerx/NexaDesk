@@ -5,7 +5,7 @@
 pub mod hid;
 pub mod keymap;
 pub mod keytable;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub mod platform;
 pub mod rewriter;
 pub mod scanfilter;
