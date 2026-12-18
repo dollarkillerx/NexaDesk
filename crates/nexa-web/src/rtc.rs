@@ -34,6 +34,7 @@ use crate::{
     WebConfig, display,
     input::{InputThread, Msg},
     media::{AudioFrame, Control, Frame, Quality, Resolution, preset, sized},
+    refine::RefineMsg,
 };
 
 /// Auto steps down when the estimate stays under this for [`STEP_DOWN_AFTER`]...
@@ -516,6 +517,8 @@ pub(crate) enum Cmd {
         frames: Option<mpsc::Receiver<Frame>>,
         /// Optional Opus desktop audio stream when negotiated.
         audio: Option<mpsc::Receiver<AudioFrame>>,
+        /// Optional lossless 4:4:4 static-screen refinement stream (`refine` channel).
+        refine: Option<mpsc::Receiver<RefineMsg>>,
         control: Option<Arc<Control>>,
         input: Option<InputThread>,
         outbound: mpsc::Receiver<String>,
@@ -527,6 +530,8 @@ pub(crate) enum Cmd {
 /// Shell output waiting to go out is held back above this, so a flood of output slows
 /// the shell down instead of piling up.
 const TERM_BUFFER: usize = 256 * 1024;
+/// Lossless 4:4:4 refinement tiles wait above this so input and video never stall.
+const REFINE_BUFFER: usize = 256 * 1024;
 
 /// `{t:"r", c, r}`: the terminal in the page changed size.
 fn term_resize(data: &[u8]) -> Option<(u16, u16)> {
@@ -612,8 +617,10 @@ async fn run(
     let mut video: Option<Mid> = None;
     let mut audio_mid: Option<Mid> = None;
     let mut input_channel = None;
+    let mut refine_channel = None;
     let mut frames: Option<mpsc::Receiver<Frame>> = None;
     let mut audio_frames: Option<mpsc::Receiver<AudioFrame>> = None;
+    let mut refine_rx: Option<mpsc::Receiver<RefineMsg>> = None;
     let mut control: Option<Arc<Control>> = None;
     let mut input: Option<InputThread> = None;
     let mut outbound: Option<mpsc::Receiver<String>> = None;
@@ -676,6 +683,22 @@ async fn run(
                         // What was said before it opened was lost.
                         if let Some(c) = &control {
                             c.cursor_resync.store(true, Relaxed);
+                        }
+                    }
+                    Event::ChannelOpen(id, label) if label == "refine" => {
+                        refine_channel = Some(id);
+                        if let Some(mut ch) = rtc.channel(id) {
+                            ch.set_buffered_amount_low_threshold(REFINE_BUFFER / 2);
+                        }
+                        if let Some(c) = &control {
+                            c.refine_active.store(true, Relaxed);
+                            c.refine_resync.store(true, Relaxed);
+                        }
+                    }
+                    Event::ChannelClose(id) if Some(id) == refine_channel => {
+                        refine_channel = None;
+                        if let Some(c) = &control {
+                            c.refine_active.store(false, Relaxed);
                         }
                     }
                     // The page opened its terminal: a shell, only if it was granted.
@@ -952,6 +975,22 @@ async fn run(
                 let time = MediaTime::new(pkt.ticks, Frequency::FORTY_EIGHT_KHZ);
                 let _ = writer.write(pt, Instant::now(), time, pkt.data);
             }
+            msg = async { refine_rx.as_mut()?.recv().await }, if refine_rx.is_some() && refine_room(&mut rtc, refine_channel) => {
+                let Some(msg) = msg else {
+                    refine_rx = None;
+                    continue;
+                };
+                if let Some(mut ch) = refine_channel.and_then(|id| rtc.channel(id)) {
+                    match msg {
+                        RefineMsg::Control(text) => {
+                            let _ = ch.write(false, text.as_bytes());
+                        }
+                        RefineMsg::Tile(bytes) => {
+                            let _ = ch.write(true, &bytes);
+                        }
+                    }
+                }
+            }
             text = async { outbound.as_mut()?.recv().await }, if outbound.is_some() => {
                 let Some(text) = text else {
                     outbound = None;
@@ -980,13 +1019,18 @@ async fn run(
                         direct.push((socket, local));
                     }
                 }
-                Some(Cmd::Start { frames: f, audio: a, control: c, input: i, outbound: o, terminal: th }) => {
+                Some(Cmd::Start { frames: f, audio: a, refine: rf, control: c, input: i, outbound: o, terminal: th }) => {
                     terminal_host = th;
                     if let Some(c) = &c {
                         c.force_key.store(true, Relaxed);
+                        if refine_channel.is_some() {
+                            c.refine_active.store(true, Relaxed);
+                            c.refine_resync.store(true, Relaxed);
+                        }
                     }
                     frames = f;
                     audio_frames = a;
+                    refine_rx = rf;
                     control = c;
                     input = i;
                     outbound = Some(o);
@@ -1020,6 +1064,13 @@ async fn run(
 fn term_room(rtc: &mut Rtc, term: Option<&Term>) -> bool {
     term.and_then(|t| rtc.channel(t.channel))
         .is_some_and(|mut ch| ch.buffered_amount() < TERM_BUFFER)
+}
+
+/// Whether the `"refine"` channel is open and has buffer room for lossless tiles.
+fn refine_room(rtc: &mut Rtc, channel: Option<str0m::channel::ChannelId>) -> bool {
+    channel
+        .and_then(|id| rtc.channel(id))
+        .is_some_and(|mut ch| ch.buffered_amount() < REFINE_BUFFER)
 }
 
 /// Stops the direct sockets' readers with the session.

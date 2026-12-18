@@ -112,6 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _vid_mid = ch.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
     let _aud_mid = ch.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
     let _dc_id = ch.add_channel("input".into());
+    let refine_dc_id = ch.add_channel("refine".into());
     let (offer, pending) = ch.apply().ok_or("no SDP changes")?;
 
     let browser_fp = DtlsFingerprint(
@@ -206,6 +207,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut video_bytes = 0usize;
     let mut audio_packets = 0u32;
     let mut dc_msgs: Vec<String> = Vec::new();
+    let mut refine_epochs = 0u32;
+    let mut refine_tiles = 0u32;
+    let mut refine_bytes = 0usize;
     let mut first_video_codec = String::new();
 
     while Instant::now() < deadline_total {
@@ -232,7 +236,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Event::ChannelData(d) => {
-                        if !d.binary && dc_msgs.len() < 10 {
+                        if d.id == refine_dc_id {
+                            if !d.binary {
+                                refine_epochs += 1;
+                            } else if d.data.len() > 24 && &d.data[0..4] == b"NXRF" {
+                                refine_tiles += 1;
+                                refine_bytes += d.data.len();
+                            }
+                        } else if !d.binary && dc_msgs.len() < 10 {
                             dc_msgs.push(String::from_utf8_lossy(&d.data).into_owned());
                         }
                     }
@@ -240,7 +251,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             }
         };
-        if video_frames >= 3 && connected && !dc_msgs.is_empty() {
+        if video_frames >= 3 && connected && !dc_msgs.is_empty() && refine_tiles >= 4 {
             break;
         }
         let wake = timeout.min(deadline_total);
@@ -268,7 +279,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let _ = ws.send(Message::text(json!({"type": "bye"}).to_string())).await;
     println!(
-        "SUMMARY: connected={connected} video_codec={first_video_codec} video_frames={video_frames} video_bytes={video_bytes} audio_packets={audio_packets} dc_msgs={}",
+        "SUMMARY: connected={connected} video_codec={first_video_codec} video_frames={video_frames} video_bytes={video_bytes} audio_packets={audio_packets} dc_msgs={} refine_epochs={refine_epochs} refine_tiles={refine_tiles} refine_bytes={refine_bytes}",
         dc_msgs.len()
     );
     for m in &dc_msgs {

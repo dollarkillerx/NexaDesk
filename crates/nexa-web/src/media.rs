@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use crate::{
     StreamStats, WebConfig, WebEvent, WebHost, WebScreen,
     display::{self, Shown},
+    refine::{self, REFINE_IDLE_AFTER, RefineMsg, Refiner},
 };
 
 pub(crate) struct Frame {
@@ -272,6 +273,10 @@ pub(crate) struct Control {
     pub sending: std::sync::Mutex<(u32, u32, u32)>,
     /// Set when the page's channel opens: the cursor feed says everything again.
     pub cursor_resync: Arc<AtomicBool>,
+    /// True while the browser has the `"refine"` DataChannel open.
+    pub refine_active: Arc<AtomicBool>,
+    /// Set when `"refine"` opens: re-announce epoch and refine the full static frame.
+    pub refine_resync: Arc<AtomicBool>,
     /// The display the page asked for (`display.rs`), set by the WebRTC loop; the
     /// thread switches to it, or says why not.
     pub display: std::sync::Mutex<Option<display::Wanted>>,
@@ -302,6 +307,8 @@ pub(crate) struct Stream {
     pub codec: Codec,
     /// Where the page is told about a display switch (the `input` channel).
     pub notes: Option<mpsc::Sender<String>>,
+    /// Where lossless 4:4:4 static-screen refinement messages go (the `refine` channel).
+    pub refine: Option<mpsc::Sender<RefineMsg>>,
 }
 
 impl MediaThread {
@@ -453,6 +460,7 @@ fn run(
         show_cursor,
         codec,
         notes,
+        refine,
     } = stream;
     let mut screen = shown.screen();
     // A note about a switch that did not fit in the queue: tried again each turn.
@@ -475,6 +483,7 @@ fn run(
     let mut last: Option<NativeImage> = None;
     let mut last_content = Instant::now();
     let mut refresh_step = IDLE_REFRESH_AFTER.len();
+    let mut refiner = Refiner::new();
     let mut failures = 0;
     let mut sent_at: Option<Duration> = None;
     let mut stats = StreamStats::default();
@@ -507,6 +516,12 @@ fn run(
             (capturer, encoder) = stages(&*host, capture, encode)?;
             *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
                 (capture.width, capture.height, capture.fps);
+            if let Some(tx) = &refine {
+                let msg = refiner.reset(capture.width, capture.height);
+                if ctl.refine_active.load(Relaxed) {
+                    let _ = tx.try_send(msg);
+                }
+            }
             first = true;
         }
         // Another display: a new capture and encoder, at the same stream setting.
@@ -562,7 +577,19 @@ fn run(
             };
             *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
                 (capture.width, capture.height, capture.fps);
+            if let Some(tx) = &refine {
+                let msg = refiner.reset(capture.width, capture.height);
+                if ctl.refine_active.load(Relaxed) {
+                    let _ = tx.try_send(msg);
+                }
+            }
             note = Some(display::note(shown.index(), &screen, &displays, err));
+        }
+        if ctl.refine_resync.swap(false, Relaxed)
+            && let Some(tx) = &refine
+            && let Some(msg) = refiner.on_resync()
+        {
+            let _ = tx.try_send(msg);
         }
         if let (Some(n), Some(tx)) = (note.take(), &notes)
             && let Err(mpsc::error::TrySendError::Full(n)) = tx.try_send(n)
@@ -575,6 +602,13 @@ fn run(
                 last = Some(f.image.clone());
                 last_content = Instant::now();
                 refresh_step = 0;
+                if let Some(tx) = &refine {
+                    let src_dims = refine::source_dimensions(&f.image);
+                    let msg = refiner.on_new_frame(capture.width, capture.height, src_dims, &f.dirty);
+                    if ctl.refine_active.load(Relaxed) {
+                        let _ = tx.try_send(msg);
+                    }
+                }
                 f
             }
             Ok(CaptureEvent::Idle) => {
@@ -590,6 +624,13 @@ fn run(
                     &mut stats,
                 ) {
                     return Ok(());
+                }
+                if ctl.refine_active.load(Relaxed)
+                    && last_content.elapsed() >= REFINE_IDLE_AFTER
+                    && refiner.has_work()
+                    && let (Some(img), Some(tx)) = (last.as_ref(), refine.as_ref())
+                {
+                    refiner.pump_idle(img, tx);
                 }
                 let due = refresh_step < IDLE_REFRESH_AFTER.len()
                     && last_content.elapsed() >= IDLE_REFRESH_AFTER[refresh_step];
@@ -633,6 +674,12 @@ fn run(
                 (capturer, encoder) = stages(&*host, capture, encode)?;
                 *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
                     (capture.width, capture.height, capture.fps);
+                if let Some(tx) = &refine {
+                    let msg = refiner.reset(capture.width, capture.height);
+                    if ctl.refine_active.load(Relaxed) {
+                        let _ = tx.try_send(msg);
+                    }
+                }
                 first = true;
                 continue;
             }
@@ -736,6 +783,7 @@ mod tests {
             show_cursor: false,
             codec: Codec::H264,
             notes,
+            refine: None,
         }
     }
 

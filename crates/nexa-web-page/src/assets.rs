@@ -45,6 +45,11 @@ pub const ASSETS: &[Asset] = &[
         body: include_bytes!("../web/cursor.js"),
     },
     Asset {
+        path: "/refine.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_bytes!("../web/refine.js"),
+    },
+    Asset {
         path: "/picture.js",
         content_type: "text/javascript; charset=utf-8",
         body: include_bytes!("../web/picture.js"),

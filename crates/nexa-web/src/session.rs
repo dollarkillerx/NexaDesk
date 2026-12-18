@@ -445,6 +445,7 @@ pub(crate) async fn run(mut ws: Pipe, peer: SocketAddr, path: rtc::Path, shared:
     // The display shown: capture, input and the cursor all follow a switch.
     let shown = screen.map(|s| Shown::new(shown_index, s));
     let (frame_tx, frame_rx) = mpsc::channel(2);
+    let (refine_tx, refine_rx) = mpsc::channel(16);
     let media = shown.as_ref().map(|shown| {
         MediaThread::spawn(
             Stream {
@@ -454,6 +455,7 @@ pub(crate) async fn run(mut ws: Pipe, peer: SocketAddr, path: rtc::Path, shared:
                 show_cursor: cursor_source.is_none(),
                 codec: video_codec,
                 notes: Some(out_tx.clone()),
+                refine: Some(refine_tx),
             },
             &shared.config,
             frame_tx,
@@ -491,6 +493,7 @@ pub(crate) async fn run(mut ws: Pipe, peer: SocketAddr, path: rtc::Path, shared:
         .send(Cmd::Start {
             frames: media.as_ref().map(|_| frame_rx),
             audio: audio.as_ref().map(|_| audio_rx),
+            refine: media.as_ref().map(|_| refine_rx),
             control: media.as_ref().map(|m| m.control.clone()),
             input,
             outbound: out_rx,

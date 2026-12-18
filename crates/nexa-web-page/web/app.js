@@ -8,6 +8,7 @@ import { watch } from "./stats.js";
 import { RemoteTerminal } from "./term.js";
 import * as saved from "./saved.js";
 import { RemoteCursor } from "./cursor.js";
+import { RefineOverlay } from "./refine.js";
 
 const $ = (id) => document.getElementById(id);
 const CODE_ALPHABET = /^[A-Z2-7]{8}$/;
@@ -136,9 +137,10 @@ function connect(code, deviceId, method = "code", opts = {}) {
   const pc = new RTCPeerConnection({ iceServers: [] });
   const path = mode === "server" ? "/web" : "/ws";
   const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${path}`);
-  const s = { pc, ws, dc: null, input: false, clipboard: false, terminal: false, hostOs: "", ended: false };
+  const s = { pc, ws, dc: null, refineDc: null, input: false, clipboard: false, terminal: false, hostOs: "", ended: false };
   session = s;
   cursor?.reset();
+  refine?.reset();
 
   const finish = (key, { error = true } = {}) => {
     if (s.ended) return;
@@ -160,6 +162,7 @@ function connect(code, deviceId, method = "code", opts = {}) {
     clearTimeout(s.switchTimer);
     closeTerminal();
     try { s.dc?.close(); } catch {}
+    try { s.refineDc?.close(); } catch {}
     try { pc.close(); } catch {}
     try { ws.send(JSON.stringify({ type: "bye" })); } catch {}
     try { ws.close(); } catch {}
@@ -188,6 +191,15 @@ function connect(code, deviceId, method = "code", opts = {}) {
   s.dc.onopen = () => {
     sendQuality();
     sendResolution();
+  };
+  s.refineDc = pc.createDataChannel("refine", { ordered: true });
+  s.refineDc.binaryType = "arraybuffer";
+  s.refineDc.onmessage = (e) => {
+    if (typeof e.data === "string") {
+      try { refine?.control(JSON.parse(e.data)); } catch {}
+    } else if (e.data) {
+      refine?.tile(e.data);
+    }
   };
   pc.ontrack = (e) => {
     if (e.track.kind === "audio") {
@@ -543,6 +555,7 @@ function showConnect() {
   $("toast").hidden = true;
   touch?.reset();
   cursor?.reset();
+  refine?.reset();
   const v = $("screen");
   v.srcObject = null;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -807,6 +820,7 @@ function switchDisplay(i) {
   if (s.dc?.readyState !== "open" || !(i >= 0 && i < s.displays.length)) return;
   // Nothing held over from one display to the other.
   if (s.input) keyboard.release();
+  refine?.reset();
   s.switching = true;
   s.displayErr = "";
   s.dc.send(JSON.stringify({ t: "d", i, id: s.displays[i].id }));
@@ -1033,6 +1047,7 @@ const inSession = () => !!session?.started && !$("session-view").hidden;
 let keyboard = null;
 let touch = null;
 let cursor = null;
+let refine = null;
 let pendingMove = null;
 let wheelCarry = { x: 0, y: 0 };
 
@@ -1076,13 +1091,15 @@ function setupInput() {
     }
   };
   cursor = new RemoteCursor(v, $("remote-cursor"), { touch: TOUCH });
-  // The picture moved or changed size: the drawn cursor follows.
+  refine = new RefineOverlay(v, $("refine"));
+  // The picture moved or changed size: the drawn cursor and 4:4:4 overlay follow.
   let relayout = 0;
   const follow = () => {
     if (relayout) return;
     relayout = requestAnimationFrame(() => {
       relayout = 0;
       cursor.layout();
+      refine.layout();
     });
   };
   v.addEventListener("resize", follow);
