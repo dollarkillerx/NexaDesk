@@ -175,7 +175,7 @@ pub fn default_path() -> Option<PathBuf> {
             return Some(PathBuf::from(xdg).join("nexadesk").join(FILE_NAME));
         }
         let home = std::env::var_os("HOME")?;
-        return Some(PathBuf::from(home).join(".cache/nexadesk").join(FILE_NAME));
+        Some(PathBuf::from(home).join(".cache/nexadesk").join(FILE_NAME))
     }
     #[cfg(not(target_os = "linux"))]
     {

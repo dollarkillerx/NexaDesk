@@ -257,18 +257,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let wake = timeout.min(deadline_total);
         tokio::select! {
             r = udp.recv_from(&mut buf) => {
-                if let Ok((n, src)) = r {
-                    if let Ok(contents) = buf[..n].try_into() {
-                        rtc.handle_input(Input::Receive(
-                            Instant::now(),
-                            Receive {
-                                proto: Protocol::Udp,
-                                source: src,
-                                destination: local_udp,
-                                contents,
-                            },
-                        ))?;
-                    }
+                if let Ok((n, src)) = r
+                    && let Ok(contents) = buf[..n].try_into()
+                {
+                    rtc.handle_input(Input::Receive(
+                        Instant::now(),
+                        Receive {
+                            proto: Protocol::Udp,
+                            source: src,
+                            destination: local_udp,
+                            contents,
+                        },
+                    ))?;
                 }
             }
             _ = sleep_until(wake.into()) => {

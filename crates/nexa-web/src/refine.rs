@@ -546,7 +546,7 @@ mod tests {
                     let gy = tx_y + ry;
                     let idx = ((ry * tw + rx_col) * 3) as usize;
                     let px = &decoded[idx..idx + 3];
-                    if (gx + gy) % 2 == 0 {
+                    if (gx + gy).is_multiple_of(2) {
                         assert_eq!(px, &[255, 0, 0]);
                     } else {
                         assert_eq!(px, &[0, 0, 255]);

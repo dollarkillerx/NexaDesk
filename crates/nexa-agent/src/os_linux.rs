@@ -184,9 +184,11 @@ pub fn run_doctor(data_dir: &Path, unattended: bool, virtual_monitor: bool) -> R
     let mut report = run_basic(Some(data_dir));
 
     // Live D-Bus session broker check
-    let mut bcfg = BrokerConfig::default();
-    bcfg.unattended = unattended;
-    bcfg.use_virtual_monitor = virtual_monitor;
+    let bcfg = BrokerConfig {
+        unattended,
+        use_virtual_monitor: virtual_monitor,
+        ..Default::default()
+    };
     let bprobe = probe_live(&bcfg);
     match select_broker_kind(&bprobe) {
         BrokerChoice::MutterDirect => report.push(

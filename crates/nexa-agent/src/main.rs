@@ -366,6 +366,7 @@ struct Args {
     web: Option<std::net::SocketAddr>,
     web_udp_range: Option<(u16, u16)>,
     allow_agents: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     virtual_monitor: bool,
     allow_public_bind: bool,
 }

@@ -242,7 +242,7 @@ fn stop_session(state: &mut Option<SessionInner>) {
 }
 
 /// Ensures the paired Mutter RemoteDesktop + ScreenCast session exists.
-fn ensure_session<'a>(guard: &'a mut Option<SessionInner>) -> Result<&'a mut SessionInner> {
+fn ensure_session(guard: &mut Option<SessionInner>) -> Result<&mut SessionInner> {
     if let Some(s) = guard.as_ref() {
         let ok = Proxy::new(&s.conn, BUS_RD, s.rd_path.as_str(), IFACE_RD_SESSION)
             .and_then(|p| p.get_property::<String>("SessionId"))
@@ -341,10 +341,9 @@ fn actor_ensure_stream(
             .cloned()
     };
 
-    let key = if use_virtual || disp.is_none() {
-        "__virtual__".to_owned()
-    } else {
-        disp.as_ref().unwrap().connector.clone()
+    let key = match disp.as_ref() {
+        Some(d) if !use_virtual => d.connector.clone(),
+        _ => "__virtual__".to_owned(),
     };
 
     if let Some(existing) = sess.streams.get(&key) {
