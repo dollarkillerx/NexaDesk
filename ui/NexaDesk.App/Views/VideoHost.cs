@@ -52,6 +52,9 @@ public sealed partial class VideoHost : NativeControlHost
 
     public ISession? Session { get; set; }
 
+    /// <summary>Stream slot on the session (`0` = primary window, `1..` = secondary monitor window).</summary>
+    public uint StreamId { get; set; }
+
     /// <summary>The attach status code, or null if no native view was created (headless).</summary>
     public int? AttachResult { get; private set; }
 
@@ -70,7 +73,9 @@ public sealed partial class VideoHost : NativeControlHost
         {
             var (w, h, s) = PixelSize();
             // nexa_session_attach_view must run on the main thread, which this is.
-            var rc = session.AttachView(handle.Handle, w, h, s);
+            var rc = StreamId == 0
+                ? session.AttachView(handle.Handle, w, h, s)
+                : session.AttachStreamView(StreamId, handle.Handle, w, h, s);
             AttachResult = rc;
             _attached = rc == 0;
             if (!_attached) AttachFailed?.Invoke(rc);
@@ -116,7 +121,8 @@ public sealed partial class VideoHost : NativeControlHost
     {
         if (_attached)
         {
-            Session?.DetachView();
+            if (StreamId == 0) Session?.DetachView();
+            else Session?.DetachStreamView(StreamId);
             _attached = false;
         }
         if (OperatingSystem.IsWindows() && control.HandleDescriptor == "HWND")
@@ -153,6 +159,10 @@ public sealed partial class VideoHost : NativeControlHost
     {
         if (!_attached || Session == null) return;
         var (w, h, s) = PixelSize();
-        if (w > 0 && h > 0) Session.ResizeView(w, h, s);
+        if (w > 0 && h > 0)
+        {
+            if (StreamId == 0) Session.ResizeView(w, h, s);
+            else Session.ResizeStreamView(StreamId, w, h, s);
+        }
     }
 }

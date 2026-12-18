@@ -55,6 +55,9 @@ pub struct CodecCap {
     pub max_h: u32,
 }
 
+/// Default concurrent video streams advertised per QUIC connection by multi-stream peers.
+pub const DEFAULT_MAX_STREAMS: u32 = 4;
+
 #[derive(Clone, PartialEq, Message)]
 pub struct Caps {
     #[prost(message, repeated, tag = "1")]
@@ -67,6 +70,21 @@ pub struct Caps {
     pub ltr: bool,
     #[prost(uint32, tag = "5")]
     pub max_fps: u32,
+    /// Maximum concurrent video streams supported over one QUIC connection.
+    /// Proto3 default `0` means legacy single-stream (`1`).
+    #[prost(uint32, tag = "6")]
+    pub max_streams: u32,
+}
+
+impl Caps {
+    /// Effective concurrent stream ceiling, treating legacy proto3 default `0` as `1`.
+    pub const fn effective_max_streams(&self) -> u32 {
+        if self.max_streams == 0 {
+            1
+        } else {
+            self.max_streams
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Oneof)]
@@ -146,6 +164,9 @@ pub struct Display {
     pub name: String,
     #[prost(uint32, tag = "7")]
     pub refresh_hz: u32,
+    /// Stable display identity derived from hardware topology (0 = legacy host without UIDs).
+    #[prost(uint64, tag = "8")]
+    pub uid: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -184,6 +205,12 @@ pub struct StreamConfig {
     pub fps: u32,
     #[prost(enumeration = "Chroma", tag = "7")]
     pub chroma: i32,
+    /// Stream slot on this connection (0 = primary stream, 1..3 = secondary multi-monitor streams).
+    #[prost(uint32, tag = "8")]
+    pub stream_id: u32,
+    /// Stable [`Display::uid`] bound to this stream (0 when host does not provide UIDs).
+    #[prost(uint64, tag = "9")]
+    pub display_uid: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -216,6 +243,10 @@ pub struct CursorSet {
     pub id: u64,
     #[prost(bool, tag = "2")]
     pub hidden: bool,
+    /// When multi-stream is negotiated (`max_streams > 1`), identifies the `stream_id`
+    /// the cursor currently resides on; `0` for legacy single-stream sessions.
+    #[prost(uint32, tag = "3")]
+    pub display: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -285,6 +316,7 @@ mod tests {
                 rfi: false,
                 ltr: true,
                 max_fps: 120,
+                max_streams: DEFAULT_MAX_STREAMS,
             }),
             auth: Some(Auth::Password(true)),
             agent: true,

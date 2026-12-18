@@ -18,6 +18,8 @@
   "Toolbar.Title": "NexaDesk ツールバー",
   "Toolbar.Mode": "モード",
   "Toolbar.Display": "ディスプレイ",
+  "Toolbar.NewWindow": "別ウインドウ",
+  "Toolbar.NewWindowTip": "別のディスプレイを新しいウインドウで開きます",
   "Toolbar.Resume": "操作を再開",
   "Toolbar.SendFiles": "ファイルを送信…",
   "Toolbar.SendFilesTip": "ファイルをセッションウインドウまたはツールバーにドラッグすることもできます",

@@ -645,6 +645,7 @@ pub fn probe_detailed() -> NvencProbeResult {
                         rfi: false,
                         ltr: false,
                         max_fps: 120,
+                        max_streams: 0,
                     },
                     selected_cuda_pci: None,
                     skip_reason: Some(
@@ -722,6 +723,7 @@ pub fn probe_detailed() -> NvencProbeResult {
                     rfi: any_rfi,
                     ltr: false,
                     max_fps: 120,
+                    max_streams: 0,
                 },
                 selected_cuda_pci,
                 skip_reason,

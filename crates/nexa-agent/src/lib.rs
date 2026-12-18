@@ -37,11 +37,44 @@ pub use ui_host::{UiChain, UiHost, UiHostError, start_with_ui};
 pub struct ScreenInfo {
     /// The platform's display id; `CaptureConfig::display`.
     pub display_id: u32,
+    /// Stable display identity derived from hardware topology (`0` = auto-assign from
+    /// `display_id` + `name` via [`disambiguate_display_uids`]).
+    pub uid: u64,
     pub origin_points: (f64, f64),
     pub size_points: (f64, f64),
     pub size_pixels: (u32, u32),
     pub refresh_hz: u32,
     pub name: String,
+}
+
+/// Deterministic 64-bit FNV-1a hash for stable display UIDs (never returns `0`).
+pub fn stable_display_uid(key: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Ensures every entry in `displays` has a non-zero, strictly unique [`ScreenInfo::uid`].
+/// If a platform left `uid == 0` or two displays collide on the same UID, disambiguates
+/// deterministically using `display_id` and ordinal index.
+pub fn disambiguate_display_uids(displays: &mut [ScreenInfo]) {
+    let mut seen = std::collections::HashSet::with_capacity(displays.len());
+    for (idx, d) in displays.iter_mut().enumerate() {
+        if d.uid == 0 {
+            d.uid = stable_display_uid(&format!("id:{}:{}", d.display_id, d.name));
+        }
+        let mut salt = 0u32;
+        while !seen.insert(d.uid) {
+            salt = salt.wrapping_add(1);
+            d.uid = stable_display_uid(&format!(
+                "disambig:{}:{}:{}:{salt}",
+                d.uid, d.display_id, idx
+            ));
+        }
+    }
 }
 
 /// The real world, or a test's fake of it.

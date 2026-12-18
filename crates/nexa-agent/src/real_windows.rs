@@ -178,8 +178,13 @@ impl ClipPlatform for Clipboard {
 
 fn describe(d: &Display, index: usize) -> ScreenInfo {
     let (x, y, w, h) = d.rect;
+    let uid = nexa_agent::stable_display_uid(&format!(
+        "win:{}:{}:{}",
+        d.adapter_luid.0, d.adapter_luid.1, d.name
+    ));
     ScreenInfo {
         display_id: d.id,
+        uid,
         origin_points: (f64::from(x), f64::from(y)),
         size_points: (f64::from(w), f64::from(h)),
         size_pixels: (w, h),

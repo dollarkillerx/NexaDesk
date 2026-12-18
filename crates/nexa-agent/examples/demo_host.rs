@@ -308,6 +308,7 @@ mod demo {
     fn info(d: &Display) -> ScreenInfo {
         ScreenInfo {
             display_id: d.id,
+            uid: 0,
             origin_points: d.origin,
             size_points: (f64::from(d.size.0), f64::from(d.size.1)),
             size_pixels: d.size,

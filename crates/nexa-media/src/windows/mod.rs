@@ -53,6 +53,9 @@ pub use screenshot::screenshot_rgba;
 pub struct Display {
     /// `(adapter << 8 | output) + 1`, so 0 can mean "the main display".
     pub id: u32,
+    /// Stable adapter LUID (`HighPart`, `LowPart`) from `DXGI_ADAPTER_DESC1`, used with
+    /// `name` to derive a topology-stable `Display.uid` across hotplugs.
+    pub adapter_luid: (i32, u32),
     /// Its place on the virtual desktop: x, y, width, height.
     pub rect: (i32, i32, u32, u32),
     pub refresh_hz: u32,
@@ -72,6 +75,9 @@ pub fn displays() -> Result<Vec<Display>, String> {
         let Ok(adapter) = (unsafe { factory.EnumAdapters1(a) }) else {
             break;
         };
+        let adapter_luid = unsafe { adapter.GetDesc1() }
+            .map(|d| (d.AdapterLuid.HighPart, d.AdapterLuid.LowPart))
+            .unwrap_or((0, a));
         for o in 0..16u32 {
             // SAFETY: as above, per adapter.
             let Ok(output) = (unsafe { adapter.EnumOutputs(o) }) else {
@@ -93,6 +99,7 @@ pub fn displays() -> Result<Vec<Display>, String> {
             let device = String::from_utf16_lossy(&desc.DeviceName[..name_end]);
             found.push(Display {
                 id: ((a << 8) | o) + 1,
+                adapter_luid,
                 rect: (
                     r.left,
                     r.top,
@@ -197,6 +204,7 @@ pub fn caps() -> Caps {
         rfi: false,
         ltr: false,
         max_fps,
+        max_streams: 0,
     }
 }
 
@@ -210,5 +218,6 @@ pub fn viewer_caps() -> Caps {
         rfi: false,
         ltr: false,
         max_fps: if viewer_device().is_some() { 120 } else { 60 },
+        max_streams: 0,
     }
 }

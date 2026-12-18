@@ -2,6 +2,7 @@
 //! thread packetizes and paces; a third handles everything arriving from the viewer.
 
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
@@ -147,6 +148,9 @@ pub const IDLE_REFRESH_AFTER: [Duration; 4] = [
     Duration::from_millis(1000),
 ];
 
+/// Maximum concurrent video streams supported on a single QUIC connection.
+pub const MAX_STREAMS: usize = 4;
+
 const MAX_QUEUED_FRAMES: usize = 2;
 
 /// How often a rebuild is tried again while the display cannot be captured for now
@@ -168,6 +172,7 @@ impl DatagramTx {
     fn send(
         &self,
         packet: Bytes,
+        stream: u8,
         frame_id: Option<u32>,
         rate: &Mutex<RateController>,
     ) -> Result<(), quinn::SendDatagramError> {
@@ -186,6 +191,7 @@ impl DatagramTx {
             .on_packet_sent(
                 SentPacket {
                     tx_seq,
+                    stream,
                     frame_id,
                     bytes,
                 },
@@ -222,74 +228,178 @@ pub struct RateSnapshot {
     pub loss: f64,
 }
 
-pub struct HostMedia {
+struct QueuedFrame {
+    stream: u8,
+    frame: EncodedFrame,
+    depth: Arc<AtomicUsize>,
+    fps: Arc<AtomicU32>,
+    stats: Arc<HostStats>,
+}
+
+struct StreamTxState {
+    cmds: Sender<Cmd>,
+    throttle: EncoderThrottle,
+    stats: Arc<HostStats>,
+    pixels: Arc<AtomicU64>,
+    last_active_at: Instant,
+    last_input_at: Option<Instant>,
+    budget_slot: Option<(Arc<EncodeBudget>, StreamBudgetId)>,
+}
+
+struct ActiveHostStream {
     stop: Arc<AtomicBool>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
-    cmds: Mutex<Sender<Cmd>>,
+    join: JoinHandle<()>,
+    cmds: Sender<Cmd>,
+    stats: Arc<HostStats>,
+    budget_slot: Option<(Arc<EncodeBudget>, StreamBudgetId)>,
+}
+
+/// Handle to one video stream slot attached to a connection-scoped [`HostTransport`].
+#[derive(Clone)]
+pub struct HostStreamHandle {
+    pub stream: u8,
+    cmds: Sender<Cmd>,
+    budget_slot: Option<(Arc<EncodeBudget>, StreamBudgetId)>,
+    streams: Arc<Mutex<HashMap<u8, StreamTxState>>>,
+    pub stats: Arc<HostStats>,
+}
+
+impl HostStreamHandle {
+    /// Asks this stream's capture thread to rebuild its pipeline (§6.7).
+    pub fn request_rebuild(&self, reason: RebuildReason) {
+        let _ = self.cmds.send(Cmd::Rebuild(reason));
+    }
+
+    /// Notes user input on this stream so [`EncodeBudget`] and multi-stream bitrate
+    /// allocation prioritize this stream.
+    pub fn note_input(&self) {
+        let now = Instant::now();
+        if let Some((ref budget, id)) = self.budget_slot {
+            budget.note_input(id, now);
+        }
+        if let Some(st) = self
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.stream)
+        {
+            st.last_input_at = Some(now);
+        }
+    }
+}
+
+/// Connection-scoped host media transport owning the single `DatagramTx` (connection-wide
+/// monotonic `tx_seq`), single `RateController`, single `read_datagram()` demux loop,
+/// single paced sender, and connection-wide audio, multiplexing up to [`MAX_STREAMS`]
+/// independent capture/encode video slots.
+pub struct HostTransport {
+    stop: Arc<AtomicBool>,
+    transport_threads: Mutex<Vec<JoinHandle<()>>>,
+    frame_tx: SyncSender<QueuedFrame>,
+    streams: Arc<Mutex<HashMap<u8, StreamTxState>>>,
+    slots: Mutex<HashMap<u8, ActiveHostStream>>,
     tx: Arc<DatagramTx>,
     rate: Arc<Mutex<RateController>>,
     base: Instant,
     thread_init: Option<fn()>,
     audio: Mutex<Option<AudioThread>>,
-    budget_slot: Option<(Arc<EncodeBudget>, StreamBudgetId)>,
-    pub stats: Arc<HostStats>,
     pub audio_stats: Arc<AudioStats>,
+    pub transport_malformed: Arc<AtomicU64>,
 }
 
-impl HostMedia {
-    /// `on_pointer` runs on the receive thread and must not block.
-    pub fn spawn(
+impl HostTransport {
+    /// Creates a connection-scoped media transport. Call [`Self::add_stream`] to attach
+    /// one or more video pipelines (`stream` `0..MAX_STREAMS`).
+    pub fn new(
         conn: Connection,
-        capturer: Box<dyn Capturer>,
-        encoder: Box<dyn Encoder>,
-        params: HostParams,
+        mode: Mode,
+        rate_cfg: RateConfig,
         on_pointer: Box<dyn Fn(Pointer) + Send>,
+        thread_init: Option<fn()>,
     ) -> Self {
-        Self::spawn_with(
-            conn,
-            capturer,
-            encoder,
-            params,
-            on_pointer,
-            HostOptions::default(),
-        )
+        let stop = Arc::new(AtomicBool::new(false));
+        let rate = Arc::new(Mutex::new(RateController::new(
+            rate_cfg,
+            mode,
+            Instant::now(),
+        )));
+        let base = Instant::now();
+        let tx = Arc::new(DatagramTx {
+            conn: conn.clone(),
+            next_seq: Mutex::new(0),
+        });
+        let (frame_tx, frame_rx) = mpsc::sync_channel(MAX_QUEUED_FRAMES * MAX_STREAMS);
+        let streams: Arc<Mutex<HashMap<u8, StreamTxState>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let transport_malformed = Arc::new(AtomicU64::new(0));
+
+        let mut transport_threads = Vec::new();
+        {
+            let (c, tx_c, r, st_map, s) = (
+                conn.clone(),
+                tx.clone(),
+                rate.clone(),
+                streams.clone(),
+                stop.clone(),
+            );
+            transport_threads.push(spawn("media-tx", thread_init, move || {
+                run_tx(c, tx_c, frame_rx, r, st_map, s)
+            }));
+        }
+        {
+            let (r, st_map, s, mal) = (
+                rate.clone(),
+                streams.clone(),
+                stop.clone(),
+                transport_malformed.clone(),
+            );
+            transport_threads.push(spawn("media-back", thread_init, move || {
+                run_back(conn, r, st_map, on_pointer, base, s, mal)
+            }));
+        }
+
+        Self {
+            stop,
+            transport_threads: Mutex::new(transport_threads),
+            frame_tx,
+            streams,
+            slots: Mutex::new(HashMap::new()),
+            tx,
+            rate,
+            base,
+            thread_init,
+            audio: Mutex::new(None),
+            audio_stats: Arc::new(AudioStats::default()),
+            transport_malformed,
+        }
     }
 
-    /// [`Self::spawn`], with rebuilding after display changes and thread setup.
-    pub fn spawn_with(
-        conn: Connection,
+    /// Attaches a capture/encode pipeline on `params.stream`, cleanly replacing any
+    /// previous pipeline on the same `stream` slot without disturbing other streams.
+    pub fn add_stream(
+        &self,
         capturer: Box<dyn Capturer>,
         encoder: Box<dyn Encoder>,
         params: HostParams,
-        on_pointer: Box<dyn Fn(Pointer) + Send>,
         options: HostOptions,
-    ) -> Self {
+    ) -> HostStreamHandle {
+        self.remove_stream(params.stream);
+
         let HostOptions {
             rebuilder,
             thread_init,
             budget,
             stream_size,
         } = options;
-        let stop = Arc::new(AtomicBool::new(false));
+        let init = thread_init.or(self.thread_init);
+        let stream_stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(HostStats::default());
-        let rate = Arc::new(Mutex::new(RateController::new(
-            params.rate,
-            params.mode,
-            Instant::now(),
-        )));
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (frame_tx, frame_rx) = mpsc::sync_channel(MAX_QUEUED_FRAMES);
         let depth = Arc::new(AtomicUsize::new(0));
-        let fps = Arc::new(AtomicU32::new(params.fps));
-        let base = Instant::now();
-        let tx = Arc::new(DatagramTx {
-            conn: conn.clone(),
-            next_seq: Mutex::new(0),
-        });
-        let sink = Box::new(QuicSink {
-            tx: frame_tx,
-            depth: depth.clone(),
-        });
+        let fps = Arc::new(AtomicU32::new(params.fps.max(1)));
+        let pixels = Arc::new(AtomicU64::new(
+            u64::from(stream_size.0.max(640)) * u64::from(stream_size.1.max(360)),
+        ));
         let budget_guard = budget.map(|b| {
             b.register(
                 encoder.caps().hardware,
@@ -303,66 +413,131 @@ impl HostMedia {
             .as_ref()
             .map(|g| (Arc::clone(g.budget()), g.id()));
 
-        let mut threads = Vec::new();
         {
-            let pipeline = Pipeline {
-                capturer,
-                encoder,
-                rebuilder,
-                rate: rate.clone(),
-                fps: fps.clone(),
-                budget: budget_guard,
-            };
-            let (stop, stats) = (stop.clone(), stats.clone());
-            threads.push(spawn("capture-encode", thread_init, move || {
-                run_encoder(pipeline, sink, cmd_rx, base, stop, stats)
-            }));
-        }
-        {
-            let (c, r, cmds, p, stop, stats) = (
-                conn.clone(),
-                rate.clone(),
-                cmd_tx.clone(),
-                params.clone(),
-                stop.clone(),
-                stats.clone(),
+            let mut map = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(
+                params.stream,
+                StreamTxState {
+                    cmds: cmd_tx.clone(),
+                    throttle: EncoderThrottle::new(),
+                    stats: stats.clone(),
+                    pixels: pixels.clone(),
+                    last_active_at: Instant::now(),
+                    last_input_at: None,
+                    budget_slot: budget_slot.clone(),
+                },
             );
-            let (fps, tx) = (fps.clone(), tx.clone());
-            threads.push(spawn("media-tx", thread_init, move || {
-                run_tx(c, tx, frame_rx, depth, r, cmds, p, fps, stop, stats)
-            }));
         }
-        {
-            let (stop, stats) = (stop.clone(), stats.clone());
-            let (cmds, rate) = (cmd_tx.clone(), rate.clone());
-            threads.push(spawn("media-back", thread_init, move || {
-                run_back(conn, rate, cmds, on_pointer, base, stop, stats)
-            }));
-        }
-        Self {
-            stop,
-            threads: Mutex::new(threads),
-            cmds: Mutex::new(cmd_tx),
-            tx,
-            rate,
-            base,
-            thread_init,
-            audio: Mutex::new(None),
+
+        let sink = Box::new(QuicSink {
+            stream: params.stream,
+            tx: self.frame_tx.clone(),
+            depth: depth.clone(),
+            fps: fps.clone(),
+            stats: stats.clone(),
+        });
+        let pipeline = Pipeline {
+            capturer,
+            encoder,
+            rebuilder,
+            rate: self.rate.clone(),
+            fps,
+            pixels,
+            budget: budget_guard,
+        };
+        let conn_stop = self.stop.clone();
+        let s_stop = stream_stop.clone();
+        let base = self.base;
+        let st_clone = stats.clone();
+        let thread_name = if params.stream == 0 {
+            "capture-encode".to_owned()
+        } else {
+            format!("capture-enc-{}", params.stream)
+        };
+        let join = spawn(&thread_name, init, move || {
+            run_encoder(pipeline, sink, cmd_rx, base, conn_stop, s_stop, st_clone)
+        });
+
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                params.stream,
+                ActiveHostStream {
+                    stop: stream_stop,
+                    join,
+                    cmds: cmd_tx.clone(),
+                    stats: stats.clone(),
+                    budget_slot: budget_slot.clone(),
+                },
+            );
+
+        HostStreamHandle {
+            stream: params.stream,
+            cmds: cmd_tx,
             budget_slot,
+            streams: self.streams.clone(),
             stats,
-            audio_stats: Arc::new(AudioStats::default()),
         }
     }
 
-    /// Notes user input on this session so [`EncodeBudget`] prioritizes this stream.
-    pub fn note_input(&self) {
-        if let Some((ref budget, id)) = self.budget_slot {
-            budget.note_input(id, Instant::now());
+    /// Stops and removes the stream at `stream_id`, joining its capture/encode thread
+    /// without affecting other active streams on the connection.
+    pub fn remove_stream(&self, stream_id: u8) -> bool {
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&stream_id);
+        let old = self
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&stream_id);
+        if let Some(slot) = old {
+            slot.stop.store(true, Relaxed);
+            let _ = slot.join.join();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns a handle to an active stream slot if present.
+    pub fn stream(&self, stream_id: u8) -> Option<HostStreamHandle> {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let s = slots.get(&stream_id)?;
+        Some(HostStreamHandle {
+            stream: stream_id,
+            cmds: s.cmds.clone(),
+            budget_slot: s.budget_slot.clone(),
+            streams: self.streams.clone(),
+            stats: s.stats.clone(),
+        })
+    }
+
+    /// Active stream IDs currently attached to this transport.
+    pub fn stream_ids(&self) -> Vec<u8> {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// Notes user input on `stream_id` (falling back to all streams if unknown).
+    pub fn note_input(&self, stream_id: u8) {
+        let now = Instant::now();
+        let mut map = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = map.get_mut(&stream_id) {
+            st.last_input_at = Some(now);
+            if let Some((ref budget, id)) = st.budget_slot {
+                budget.note_input(id, now);
+            }
         }
     }
 
     /// Starts sending system audio from `capture`, replacing any audio already running.
-    /// The caller decides whether the session may: this only does what it is told.
     pub fn start_audio(&self, capture: Box<dyn AudioCapture>, encoder: Box<dyn AudioEncoder>) {
         self.stop_audio();
         let stop = Arc::new(AtomicBool::new(false));
@@ -400,15 +575,19 @@ impl HostMedia {
         crate::bulk::HostBulkRate(self.rate.clone())
     }
 
-    /// §4.5 side effects of a path switch: the rate restarts at 70% and the next
-    /// frame is a key frame, since packets in flight on the old path may be lost.
+    /// §4.5 side effects of a path switch: restarts the connection's rate controller once
+    /// at 70% and requests a recovery keyframe on every active video stream.
     pub fn path_switched(&self) {
-        self.send_cmd(Cmd::PathSwitched);
+        self.rate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_path_switch(Instant::now());
+        let map = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        for st in map.values() {
+            let _ = st.cmds.send(Cmd::PathSwitched);
+        }
     }
 
-    /// The most the rate controller may send, from the viewer's quality choice.
-    /// The rate controller's target and its estimate of the link, in bit/s, and the
-    /// radio stalls it has set aside so far.
     pub fn rate_snapshot(&self) -> RateSnapshot {
         let rate = self.rate.lock().unwrap_or_else(|e| e.into_inner());
         RateSnapshot {
@@ -420,7 +599,6 @@ impl HostMedia {
         }
     }
 
-    /// QUIC's estimate of the round trip to the viewer, for the stream log.
     pub fn round_trip(&self) -> Duration {
         self.tx.conn.rtt()
     }
@@ -432,31 +610,137 @@ impl HostMedia {
             .set_max_bps(max_bps);
     }
 
-    /// Asks the capture thread to rebuild the pipeline (§6.7).
-    pub fn request_rebuild(&self, reason: RebuildReason) {
-        self.send_cmd(Cmd::Rebuild(reason));
-    }
-
-    pub fn stop(self) {
-        self.shutdown();
-    }
-
-    /// [`Self::stop`] for a shared handle. Later calls return at once.
+    /// Shuts down audio, all active streams, and the connection transport threads.
     pub fn shutdown(&self) {
         self.stop_audio();
         self.stop.store(true, Relaxed);
-        let threads = std::mem::take(&mut *self.threads.lock().unwrap_or_else(|e| e.into_inner()));
+        let slots = std::mem::take(&mut *self.slots.lock().unwrap_or_else(|e| e.into_inner()));
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        for (_, slot) in slots {
+            slot.stop.store(true, Relaxed);
+            let _ = slot.join.join();
+        }
+        let threads = std::mem::take(
+            &mut *self
+                .transport_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         for t in threads {
             let _ = t.join();
         }
     }
 
-    fn send_cmd(&self, cmd: Cmd) {
-        let _ = self
-            .cmds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .send(cmd);
+    pub fn stop(self) {
+        self.shutdown();
+    }
+}
+
+/// Single-stream facade over [`HostTransport`], kept for callers and tests that run one
+/// video stream per connection.
+pub struct HostMedia {
+    transport: HostTransport,
+    stream: HostStreamHandle,
+    pub stats: Arc<HostStats>,
+    pub audio_stats: Arc<AudioStats>,
+}
+
+impl HostMedia {
+    /// `on_pointer` runs on the receive thread and must not block.
+    pub fn spawn(
+        conn: Connection,
+        capturer: Box<dyn Capturer>,
+        encoder: Box<dyn Encoder>,
+        params: HostParams,
+        on_pointer: Box<dyn Fn(Pointer) + Send>,
+    ) -> Self {
+        Self::spawn_with(
+            conn,
+            capturer,
+            encoder,
+            params,
+            on_pointer,
+            HostOptions::default(),
+        )
+    }
+
+    /// [`Self::spawn`], with rebuilding after display changes and thread setup.
+    pub fn spawn_with(
+        conn: Connection,
+        capturer: Box<dyn Capturer>,
+        encoder: Box<dyn Encoder>,
+        params: HostParams,
+        on_pointer: Box<dyn Fn(Pointer) + Send>,
+        options: HostOptions,
+    ) -> Self {
+        let transport = HostTransport::new(
+            conn,
+            params.mode,
+            params.rate,
+            on_pointer,
+            options.thread_init,
+        );
+        let audio_stats = transport.audio_stats.clone();
+        let stream = transport.add_stream(capturer, encoder, params, options);
+        let stats = stream.stats.clone();
+        Self {
+            transport,
+            stream,
+            stats,
+            audio_stats,
+        }
+    }
+
+    /// Notes user input on this session so [`EncodeBudget`] prioritizes this stream.
+    pub fn note_input(&self) {
+        self.stream.note_input();
+    }
+
+    pub fn start_audio(&self, capture: Box<dyn AudioCapture>, encoder: Box<dyn AudioEncoder>) {
+        self.transport.start_audio(capture, encoder);
+    }
+
+    pub fn stop_audio(&self) {
+        self.transport.stop_audio();
+    }
+
+    pub fn audio_running(&self) -> bool {
+        self.transport.audio_running()
+    }
+
+    pub fn bulk_rate(&self) -> crate::bulk::HostBulkRate {
+        self.transport.bulk_rate()
+    }
+
+    pub fn path_switched(&self) {
+        self.transport.path_switched();
+    }
+
+    pub fn rate_snapshot(&self) -> RateSnapshot {
+        self.transport.rate_snapshot()
+    }
+
+    pub fn round_trip(&self) -> Duration {
+        self.transport.round_trip()
+    }
+
+    pub fn set_max_bps(&self, max_bps: u64) {
+        self.transport.set_max_bps(max_bps);
+    }
+
+    pub fn request_rebuild(&self, reason: RebuildReason) {
+        self.stream.request_rebuild(reason);
+    }
+
+    pub fn stop(self) {
+        self.transport.stop();
+    }
+
+    pub fn shutdown(&self) {
+        self.transport.shutdown();
     }
 }
 
@@ -500,7 +784,7 @@ fn run_audio(
                 stats.dropped.fetch_add(1, Relaxed);
                 return;
             }
-            match tx.send(Bytes::copy_from_slice(&datagram), None, &rate) {
+            match tx.send(Bytes::copy_from_slice(&datagram), 0, None, &rate) {
                 Ok(()) => {
                     stats.packets.fetch_add(1, Relaxed);
                 }
@@ -526,8 +810,11 @@ fn spawn(name: &str, init: Option<fn()>, f: impl FnOnce() + Send + 'static) -> J
 }
 
 struct QuicSink {
-    tx: SyncSender<EncodedFrame>,
+    stream: u8,
+    tx: SyncSender<QueuedFrame>,
     depth: Arc<AtomicUsize>,
+    fps: Arc<AtomicU32>,
+    stats: Arc<HostStats>,
 }
 
 impl FrameSink for QuicSink {
@@ -536,8 +823,17 @@ impl FrameSink for QuicSink {
     }
     fn push(&mut self, frame: EncodedFrame) {
         self.depth.fetch_add(1, Relaxed);
-        // Only one producer and `has_room` passed, so this cannot block for long.
-        let _ = self.tx.send(frame);
+        let q = QueuedFrame {
+            stream: self.stream,
+            frame,
+            depth: self.depth.clone(),
+            fps: self.fps.clone(),
+            stats: self.stats.clone(),
+        };
+        // Only one producer per stream and `has_room` passed, so this cannot block for long.
+        if self.tx.send(q).is_err() {
+            self.depth.fetch_sub(1, Relaxed);
+        }
     }
 }
 
@@ -626,6 +922,7 @@ struct Pipeline {
     rebuilder: Option<Box<dyn StreamRebuilder>>,
     rate: Arc<Mutex<RateController>>,
     fps: Arc<AtomicU32>,
+    pixels: Arc<AtomicU64>,
     budget: Option<StreamBudgetGuard>,
 }
 
@@ -634,7 +931,8 @@ fn run_encoder(
     mut sink: Box<dyn FrameSink>,
     cmds: Receiver<Cmd>,
     base: Instant,
-    stop: Arc<AtomicBool>,
+    conn_stop: Arc<AtomicBool>,
+    stream_stop: Arc<AtomicBool>,
     stats: Arc<HostStats>,
 ) {
     // Scheduled as media work (MMCSS on Windows): frames go on time.
@@ -645,6 +943,7 @@ fn run_encoder(
         mut rebuilder,
         rate,
         fps,
+        pixels,
         budget,
     } = pipeline;
     let mut effective_fps = fps.load(Relaxed).max(1);
@@ -662,7 +961,7 @@ fn run_encoder(
     let mut last_content = Instant::now();
     let mut buf = Vec::with_capacity(1 << 20);
 
-    while !stop.load(Relaxed) {
+    while !conn_stop.load(Relaxed) && !stream_stop.load(Relaxed) {
         while let Ok(cmd) = cmds.try_recv() {
             match cmd {
                 Cmd::SetBitrate(bps) => {
@@ -672,7 +971,8 @@ fn run_encoder(
                 }
                 Cmd::Rebuild(reason) => pending_rebuild = Some(reason),
                 Cmd::PathSwitched => {
-                    rate.lock().unwrap().on_path_switch(Instant::now());
+                    // `HostTransport::path_switched` already applied the connection-wide
+                    // 70% rate backoff once; each stream emits a fresh key frame.
                     force_key = true;
                     recovery_pending = true;
                 }
@@ -730,6 +1030,10 @@ fn run_encoder(
             current_degrade_rung = new.degrade_rung;
             interval = frame_interval(effective_fps);
             fps.store(effective_fps, Relaxed);
+            pixels.store(
+                u64::from(new.size.0.max(640)) * u64::from(new.size.1.max(360)),
+                Relaxed,
+            );
             if let Some(ref g) = budget {
                 g.budget().update_pipeline(
                     g.id(),
@@ -910,34 +1214,91 @@ fn run_encoder(
     }
 }
 
+/// Allocates the connection-wide `video_bps` budget across all active streams on the
+/// connection, weighted by pixel area, recent frame activity, and recent input focus.
+fn distribute_video_bps(
+    streams: &mut HashMap<u8, StreamTxState>,
+    total_video_bps: u64,
+    now: Instant,
+) {
+    let n = streams.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        if let Some(st) = streams.values_mut().next()
+            && let Some(bps) = st.throttle.update(total_video_bps, now)
+        {
+            st.stats.encoder_bps.store(bps, Relaxed);
+            let _ = st
+                .cmds
+                .send(Cmd::SetBitrate(bps.min(u64::from(u32::MAX)) as u32));
+        }
+        return;
+    }
+
+    let floor = (total_video_bps / n as u64).min(300_000);
+    let pool = total_video_bps.saturating_sub(floor * n as u64);
+    let mut weights: Vec<(u8, f64)> = Vec::with_capacity(n);
+    let mut sum_w = 0.0f64;
+    for (&id, st) in streams.iter() {
+        let base_w = st.pixels.load(Relaxed).max(640 * 360) as f64;
+        let active = now.saturating_duration_since(st.last_active_at) <= Duration::from_secs(2);
+        let activity_mult = if active { 1.0 } else { 0.15 };
+        let focus_mult = if st
+            .last_input_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(5))
+        {
+            1.5
+        } else {
+            1.0
+        };
+        let w = base_w * activity_mult * focus_mult;
+        weights.push((id, w));
+        sum_w += w;
+    }
+    let denom = sum_w.max(1.0);
+    for (id, w) in weights {
+        let share = floor + ((pool as f64) * (w / denom)) as u64;
+        if let Some(st) = streams.get_mut(&id)
+            && let Some(bps) = st.throttle.update(share, now)
+        {
+            st.stats.encoder_bps.store(bps, Relaxed);
+            let _ = st
+                .cmds
+                .send(Cmd::SetBitrate(bps.min(u64::from(u32::MAX)) as u32));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_tx(
     conn: Connection,
     tx: Arc<DatagramTx>,
-    frames: Receiver<EncodedFrame>,
-    depth: Arc<AtomicUsize>,
+    frames: Receiver<QueuedFrame>,
     rate: Arc<Mutex<RateController>>,
-    cmds: Sender<Cmd>,
-    p: HostParams,
-    fps: Arc<AtomicU32>,
+    streams: Arc<Mutex<HashMap<u8, StreamTxState>>>,
     stop: Arc<AtomicBool>,
-    stats: Arc<HostStats>,
 ) {
     // Scheduled as media work (MMCSS on Windows): frames go on time.
     nexa_media::media_thread();
     let mut packetizer = Packetizer::default();
-    let mut throttle = EncoderThrottle::new();
-    let mut last_capture_us: Option<u32> = None;
+    let mut last_capture_us: HashMap<u8, u32> = HashMap::new();
 
     while !stop.load(Relaxed) {
-        let f = match frames.recv_timeout(Duration::from_millis(50)) {
-            Ok(f) => f,
+        let q = match frames.recv_timeout(Duration::from_millis(50)) {
+            Ok(q) => q,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 rate.lock().unwrap().set_send_backlog(false);
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
+        let f = q.frame;
+        let stream = q.stream;
+        let depth = q.depth;
+        let fps = q.fps;
+        let stats = q.stats;
         let now = Instant::now();
         // `depth` counts this frame too: more than one means frames are waiting.
         let alloc = {
@@ -945,29 +1306,32 @@ fn run_tx(
             rate.set_send_backlog(depth.load(Relaxed) > 1);
             rate.allocation(now)
         };
-        if let Some(bps) = throttle.update(alloc.video_bps, now) {
-            stats.encoder_bps.store(bps, Relaxed);
-            let _ = cmds.send(Cmd::SetBitrate(bps.min(u64::from(u32::MAX)) as u32));
+        {
+            let mut map = streams.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(st) = map.get_mut(&stream)
+                && f.flags & flags::REPEAT == 0
+            {
+                st.last_active_at = now;
+            }
+            distribute_video_bps(&mut map, alloc.video_bps, now);
         }
         let Some(max_dg) = conn.max_datagram_size() else {
             return;
         };
         let info = FrameInfo {
-            stream: p.stream,
+            stream,
             flags: f.flags,
             ref_epoch: f.ref_epoch,
             frame_id: f.frame_id,
             capture_ts_us: f.capture_ts_us,
         };
         let interval = frame_interval(fps.load(Relaxed));
-        // The time this frame covers: since the one before it, by capture time. The
-        // session's first frame follows nothing, like one after a still screen.
-        let covers = last_capture_us.map_or(Duration::MAX, |last| {
-            // A repeated frame (an idle refresh) has its original's time: no time.
+        // The time this frame covers: since the one before it on this stream, by capture time.
+        let covers = last_capture_us.get(&stream).copied().map_or(Duration::MAX, |last| {
             let since = f.capture_ts_us.wrapping_sub(last) as i32;
             Duration::from_micros(since.max(0) as u64)
         });
-        last_capture_us = Some(f.capture_ts_us);
+        last_capture_us.insert(stream, f.capture_ts_us);
         // §4.9 recovery probes: what fills this frame up to the probe's rate.
         let wire = (f.data.len() as f64 * (1.0 + alloc.fec_ratio)) as u64;
         let padding = rate
@@ -1005,7 +1369,7 @@ fn run_tx(
                 thread::sleep(Duration::from_micros(100));
             }
             let len = pkt.len() as u64;
-            if tx.send(pkt, Some(f.frame_id), &rate).is_err() {
+            if tx.send(pkt, stream, Some(f.frame_id), &rate).is_err() {
                 return;
             }
             stats.packets.fetch_add(1, Relaxed);
@@ -1020,11 +1384,11 @@ fn run_tx(
 fn run_back(
     conn: Connection,
     rate: Arc<Mutex<RateController>>,
-    cmds: Sender<Cmd>,
+    streams: Arc<Mutex<HashMap<u8, StreamTxState>>>,
     on_pointer: Box<dyn Fn(Pointer) + Send>,
     base: Instant,
     stop: Arc<AtomicBool>,
-    stats: Arc<HostStats>,
+    transport_malformed: Arc<AtomicU64>,
 ) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -1047,9 +1411,33 @@ fn run_back(
                     .map(|fb| rate.lock().unwrap().on_feedback(&fb, Instant::now()))
                     .is_ok(),
                 Some(&datagram::TYPE_VIDEO_REPORT) => VideoReport::parse(&d)
-                    .map(|r| cmds.send(Cmd::Report(r)))
+                    .map(|r| {
+                        let map = streams.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(st) = map.get(&r.stream) {
+                            let _ = st.cmds.send(Cmd::Report(r));
+                        }
+                    })
                     .is_ok(),
-                Some(&datagram::TYPE_POINTER) => Pointer::parse(&d).map(&on_pointer).is_ok(),
+                Some(&datagram::TYPE_POINTER) => Pointer::parse(&d)
+                    .map(|p| {
+                        let now = Instant::now();
+                        {
+                            let mut map = streams.lock().unwrap_or_else(|e| e.into_inner());
+                            let key = if map.contains_key(&p.display) {
+                                p.display
+                            } else {
+                                0
+                            };
+                            if let Some(st) = map.get_mut(&key) {
+                                st.last_input_at = Some(now);
+                                if let Some((ref budget, id)) = st.budget_slot {
+                                    budget.note_input(id, now);
+                                }
+                            }
+                        }
+                        on_pointer(p);
+                    })
+                    .is_ok(),
                 Some(&datagram::TYPE_CLOCK) => match Clock::parse(&d) {
                     Ok(Clock::Ping { t1 }) => {
                         let t = base.elapsed().as_micros() as u64;
@@ -1064,7 +1452,11 @@ fn run_back(
                 _ => false,
             };
             if !ok {
-                stats.malformed.fetch_add(1, Relaxed);
+                transport_malformed.fetch_add(1, Relaxed);
+                let map = streams.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(st) = map.get(&0).or_else(|| map.values().next()) {
+                    st.stats.malformed.fetch_add(1, Relaxed);
+                }
             }
         }
     });
@@ -1194,6 +1586,7 @@ mod tests {
                 Instant::now(),
             ))),
             fps: Arc::new(AtomicU32::new(60)),
+            pixels: Arc::new(AtomicU64::new(1920 * 1080)),
             budget: None,
         };
         // Kept open so the thread never sees its commands end.
@@ -1207,6 +1600,7 @@ mod tests {
                 cmd_rx,
                 Instant::now(),
                 s,
+                Arc::new(AtomicBool::new(false)),
                 Arc::new(HostStats::default()),
             )
         });
@@ -1342,6 +1736,7 @@ mod tests {
                 Instant::now(),
             ))),
             fps: Arc::new(AtomicU32::new(60)),
+            pixels: Arc::new(AtomicU64::new(1920 * 1080)),
             budget: None,
         };
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -1352,8 +1747,17 @@ mod tests {
             stop.clone(),
             stats.clone(),
         );
-        let thread =
-            thread::spawn(move || run_encoder(pipeline, sink, cmd_rx, Instant::now(), s, st));
+        let thread = thread::spawn(move || {
+            run_encoder(
+                pipeline,
+                sink,
+                cmd_rx,
+                Instant::now(),
+                s,
+                Arc::new(AtomicBool::new(false)),
+                st,
+            )
+        });
         let sent = || -> Vec<u8> { frames.lock().unwrap().iter().map(|f| f.data[0]).collect() };
         assert!(wait_for(|| sent().len() >= 5), "sent only {:?}", sent());
         // Every frame, in order, each once, with ids that follow on.
@@ -1385,6 +1789,7 @@ mod tests {
                 Instant::now(),
             ))),
             fps: Arc::new(AtomicU32::new(60)),
+            pixels: Arc::new(AtomicU64::new(1920 * 1080)),
             budget: None,
         };
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -1397,6 +1802,7 @@ mod tests {
                 cmd_rx,
                 Instant::now(),
                 s,
+                Arc::new(AtomicBool::new(false)),
                 Arc::new(HostStats::default()),
             )
         });
@@ -1503,6 +1909,7 @@ mod tests {
                 Instant::now(),
             ))),
             fps: Arc::new(AtomicU32::new(60)),
+            pixels: Arc::new(AtomicU64::new(1920 * 1080)),
             budget: None,
         };
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -1515,6 +1922,7 @@ mod tests {
                 cmd_rx,
                 Instant::now(),
                 s,
+                Arc::new(AtomicBool::new(false)),
                 Arc::new(HostStats::default()),
             )
         });
@@ -1524,6 +1932,49 @@ mod tests {
         assert_eq!(
             *reasons.lock().unwrap(),
             vec![RebuildReason::EncoderFallback { transient: true }]
+        );
+    }
+
+    #[test]
+    fn distribute_video_bps_splits_total_with_focus_and_idle_weighting() {
+        let now = Instant::now();
+        let (tx0, _rx0) = mpsc::channel();
+        let (tx1, _rx1) = mpsc::channel();
+        let st0 = Arc::new(HostStats::default());
+        let st1 = Arc::new(HostStats::default());
+        let mut map = HashMap::new();
+        map.insert(
+            0,
+            StreamTxState {
+                cmds: tx0,
+                throttle: EncoderThrottle::new(),
+                stats: st0.clone(),
+                pixels: Arc::new(AtomicU64::new(2560 * 1440)),
+                last_active_at: now,
+                last_input_at: Some(now), // focused
+                budget_slot: None,
+            },
+        );
+        map.insert(
+            1,
+            StreamTxState {
+                cmds: tx1,
+                throttle: EncoderThrottle::new(),
+                stats: st1.clone(),
+                pixels: Arc::new(AtomicU64::new(2560 * 1440)),
+                last_active_at: now,
+                last_input_at: None, // active but unfocused
+                budget_slot: None,
+            },
+        );
+        distribute_video_bps(&mut map, 20_000_000, now);
+        let b0 = st0.encoder_bps.load(Relaxed);
+        let b1 = st1.encoder_bps.load(Relaxed);
+        assert!(b0 > b1, "focused stream must get larger share: b0={b0}, b1={b1}");
+        assert!(
+            b0 + b1 <= 20_000_000 + 2 && b0 + b1 >= 19_900_000,
+            "combined allocation must match connection budget: sum={}",
+            b0 + b1
         );
     }
 }

@@ -249,6 +249,7 @@ fn probe_live_uncached() -> EncoderReport {
                     rfi: false,
                     ltr: false,
                     max_fps: 60,
+                    max_streams: 0,
                 },
                 primary: EncoderKind::Nvenc,
                 render_node_pci,
@@ -297,6 +298,7 @@ fn probe_live_uncached() -> EncoderReport {
                     rfi: false,
                     ltr: false,
                     max_fps: 60,
+                    max_streams: 0,
                 },
                 primary: EncoderKind::Vaapi,
                 render_node_pci,
@@ -571,6 +573,7 @@ mod tests {
             rfi: true,
             ltr: false,
             max_fps: 60,
+            max_streams: 0,
         };
         let mk_report = |c: &Caps| EncoderReport {
             caps: c.clone(),

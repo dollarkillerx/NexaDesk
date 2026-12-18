@@ -165,6 +165,7 @@ mod tests {
             rfi: false,
             ltr: true,
             max_fps: 120,
+            max_streams: 0,
         }
     }
 

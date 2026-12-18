@@ -356,6 +356,7 @@ mod tests {
     fn a_display_reaches_the_browser_with_its_place_on_the_desktop() {
         let s = ScreenInfo {
             display_id: 5,
+            uid: 5,
             origin_points: (1512.0, -200.0),
             size_points: (1920.0, 1080.0),
             size_pixels: (3840, 2160),

@@ -306,8 +306,10 @@ fn describe(d: &LinuxDisplay, regions: &[EisRegion]) -> ScreenInfo {
         (d.origin_points, d.size_points)
     };
 
+    let uid = nexa_agent::stable_display_uid(&format!("linux:{}", d.connector));
     ScreenInfo {
         display_id: d.display_id,
+        uid,
         origin_points,
         size_points,
         size_pixels: d.size_pixels,

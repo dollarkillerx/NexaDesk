@@ -105,6 +105,8 @@ fn stream_config(display: u32, space: (u32, u32)) -> ControlBody {
         h: space.1,
         fps: 0,
         chroma: Chroma::Yuv420 as i32,
+        stream_id: 0,
+        display_uid: 0,
     })
 }
 
@@ -153,9 +155,7 @@ pub(crate) async fn run(
         }
     };
     let space = agent_size(screen.size_pixels.0, screen.size_pixels.1);
-    let geometry = Arc::new(Geometry {
-        state: Mutex::new((screen, space, display)),
-    });
+    let geometry = Arc::new(Geometry::new_single(screen, space, display));
     let _ = ctl_tx.send(stream_config(display, space));
 
     // Nothing is captured between looks, so nothing else keeps the display on: one
@@ -236,7 +236,7 @@ pub(crate) async fn run(
                     {
                         display = r.display;
                         let space = agent_size(screen.size_pixels.0, screen.size_pixels.1);
-                        *lock(&geometry.state) = (screen, space, display);
+                        geometry.set_stream(0, screen, space, display, None);
                         *lock(&looks.last) = Last::default();
                         let _ = ctl_tx.send(stream_config(display, space));
                     }
@@ -490,7 +490,7 @@ fn thumb_size(space: (u32, u32)) -> (u32, u32) {
 fn look(looks: &Looks, req: &ObserveRequest) -> (ObserveReply, Vec<u8>) {
     let view = looks.view.as_ref().expect("checked by the caller");
     let (screen, space, display): (ScreenInfo, (u32, u32), u32) =
-        lock(&looks.geometry.state).clone();
+        looks.geometry.primary_state();
     let max = Duration::from_millis(u64::from(req.max_ms)).min(MAX_WAIT);
     let asked = Instant::now();
     // From when the action went through: everything typed before the mark is in.

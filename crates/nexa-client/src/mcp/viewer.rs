@@ -785,17 +785,29 @@ impl Viewer {
         self.can_act(remote)?;
         let (vx, vy) = self.point(remote, target)?;
         let button = Self::button_code(button);
-        self.send(remote, Command::Move(PointerMove { x: vx, y: vy }))?;
+        self.send(
+            remote,
+            Command::Move(PointerMove {
+                x: vx,
+                y: vy,
+                stream_id: 0,
+            }),
+        )?;
         for _ in 0..count {
             self.send(
                 remote,
-                Command::Button(PointerButton { button, down: true }),
+                Command::Button(PointerButton {
+                    button,
+                    down: true,
+                    stream_id: 0,
+                }),
             )?;
             self.send(
                 remote,
                 Command::Button(PointerButton {
                     button,
                     down: false,
+                    stream_id: 0,
                 }),
             )?;
         }
@@ -812,7 +824,14 @@ impl Viewer {
     ) -> Result<u64, String> {
         self.can_act(remote)?;
         let (vx, vy) = self.point(remote, target)?;
-        self.send(remote, Command::Move(PointerMove { x: vx, y: vy }))?;
+        self.send(
+            remote,
+            Command::Move(PointerMove {
+                x: vx,
+                y: vy,
+                stream_id: 0,
+            }),
+        )?;
         // PointerWheel: 1/120 notch, + is right/up.
         self.send(
             remote,
@@ -874,11 +893,22 @@ impl Viewer {
         let a = self.point(remote, from)?;
         let b = self.point(remote, to)?;
         let button = Self::button_code(button);
-        self.send(remote, Command::Move(PointerMove { x: a.0, y: a.1 }))?;
+        self.send(
+            remote,
+            Command::Move(PointerMove {
+                x: a.0,
+                y: a.1,
+                stream_id: 0,
+            }),
+        )?;
         thread::sleep(DRAG_STEP);
         self.send(
             remote,
-            Command::Button(PointerButton { button, down: true }),
+            Command::Button(PointerButton {
+                button,
+                down: true,
+                stream_id: 0,
+            }),
         )?;
         for i in 1..=DRAG_STEPS {
             let t = f64::from(i) / f64::from(DRAG_STEPS);
@@ -888,6 +918,7 @@ impl Viewer {
                 Command::Move(PointerMove {
                     x: a.0 + (b.0 - a.0) * t,
                     y: a.1 + (b.1 - a.1) * t,
+                    stream_id: 0,
                 }),
             )?;
         }
@@ -897,6 +928,7 @@ impl Viewer {
             Command::Button(PointerButton {
                 button,
                 down: false,
+                stream_id: 0,
             }),
         )?;
         Ok(self.marked(remote))
@@ -924,7 +956,20 @@ impl Viewer {
                 ids.join(", ")
             ));
         }
-        self.send(remote, Command::Display(SelectDisplay { display: id }))?;
+        let display_uid = remote
+            .host
+            .displays
+            .iter()
+            .find(|d| d.id == id)
+            .map_or(0, |d| d.uid);
+        self.send(
+            remote,
+            Command::Display(SelectDisplay {
+                display: id,
+                stream_id: 0,
+                display_uid,
+            }),
+        )?;
         let space = self
             .events
             .wait(remote.id, SWITCH_WAIT, |s| {

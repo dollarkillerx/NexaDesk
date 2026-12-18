@@ -97,6 +97,7 @@ fn caps_of(j: &JsonCaps) -> Option<Caps> {
         rfi: j.rfi,
         ltr: j.ltr,
         max_fps: j.max_fps,
+        max_streams: 0,
     })
 }
 
@@ -214,6 +215,7 @@ mod tests {
             rfi: false,
             ltr: true,
             max_fps: fps,
+            max_streams: 0,
         }
     }
 
@@ -271,6 +273,7 @@ mod tests {
             rfi: false,
             ltr: false,
             max_fps: 60,
+            max_streams: 0,
         };
         assert_eq!(cached(&path, &key("b", "g"), || empty.clone()), empty);
         assert!(!path.exists());

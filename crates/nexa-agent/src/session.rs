@@ -5,6 +5,7 @@
 //! matching stream is refused.
 
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU32, Ordering::Relaxed},
@@ -25,12 +26,15 @@ use nexa_session::{
     cursor::{InjectHistory, StreamGeometry},
     framed::{FramedRecv, FramedSend, accept_bi, accept_uni},
     handshake::{ControlChannel, FLUSH_TIMEOUT, HANDSHAKE_TIMEOUT, HostAccepted},
-    host::{HostMedia, HostOptions, HostParams, RebuildReason, Rebuilt, StreamRebuilder},
+    host::{
+        HostOptions, HostParams, HostStreamHandle, HostTransport, MAX_STREAMS, RebuildReason,
+        Rebuilt, StreamRebuilder,
+    },
     input::{InjectThread, PointMap, pump_input_stream},
     negotiate::{self, Chosen},
     proto::{
-        CloseReason, ControlBody, ControlMsg, Goodbye, LINES_NATIVE, StreamQuality, StreamRequest,
-        close,
+        CloseReason, ControlBody, ControlMsg, DisplaysChanged, Goodbye, LINES_NATIVE, StreamClosed,
+        StreamQuality, StreamRequest, close,
     },
     transfer::{self, CONFIRM_TIMEOUT, TransferConfig, Transfers},
 };
@@ -71,32 +75,166 @@ pub(crate) struct SessionEnv {
 /// The running session's transfers, for [`crate::Agent::send_files`] and friends.
 pub(crate) type FileSlot = Arc<Mutex<Option<Transfers>>>;
 
-/// Maps wire pixels to CoreGraphics points (§7.7), following display changes and
-/// switches. The display index is the one being streamed (§3.6: `Display.id`).
+#[derive(Clone)]
+struct StreamGeom {
+    screen: ScreenInfo,
+    stream: (u32, u32),
+    display_index: u32,
+}
+
+struct GeometryState {
+    multi_stream: bool,
+    streams: HashMap<u8, StreamGeom>,
+    /// Snapshot of all host displays for cross-monitor drag virtual-desktop resolution.
+    all_displays: Vec<ScreenInfo>,
+}
+
+/// Maps wire pixels to host logical points (§7.7), tracking every active stream on the
+/// connection. When `multi_stream` is negotiated (`max_streams > 1`), wire `display`
+/// fields address `stream_id` (mapped to the stream's bound display) instead of a mutable
+/// display list index; legacy viewers retain display-index semantics.
 pub(crate) struct Geometry {
-    pub(crate) state: Mutex<(ScreenInfo, (u32, u32), u32)>,
+    state: Mutex<GeometryState>,
+}
+
+impl Geometry {
+    pub(crate) fn new(multi_stream: bool, all_displays: Vec<ScreenInfo>) -> Self {
+        Self {
+            state: Mutex::new(GeometryState {
+                multi_stream,
+                streams: HashMap::new(),
+                all_displays,
+            }),
+        }
+    }
+
+    pub(crate) fn new_single(screen: ScreenInfo, stream: (u32, u32), display_index: u32) -> Self {
+        let mut streams = HashMap::new();
+        let all_displays = vec![screen.clone()];
+        streams.insert(
+            0,
+            StreamGeom {
+                screen,
+                stream,
+                display_index,
+            },
+        );
+        Self {
+            state: Mutex::new(GeometryState {
+                multi_stream: false,
+                streams,
+                all_displays,
+            }),
+        }
+    }
+
+    pub(crate) fn set_stream(
+        &self,
+        stream_id: u8,
+        screen: ScreenInfo,
+        stream: (u32, u32),
+        display_index: u32,
+        all_displays: Option<Vec<ScreenInfo>>,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(all) = all_displays {
+            st.all_displays = all;
+        }
+        st.streams.insert(
+            stream_id,
+            StreamGeom {
+                screen,
+                stream,
+                display_index,
+            },
+        );
+    }
+
+    pub(crate) fn remove_stream(&self, stream_id: u8) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .remove(&stream_id);
+    }
+
+    pub(crate) fn primary_state(&self) -> (ScreenInfo, (u32, u32), u32) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let g = st
+            .streams
+            .get(&0)
+            .or_else(|| st.streams.values().next())
+            .expect("geometry has at least one stream");
+        (g.screen.clone(), g.stream, g.display_index)
+    }
+}
+
+fn contains_point(screen: &ScreenInfo, x: f64, y: f64) -> bool {
+    let rx = x - screen.origin_points.0;
+    let ry = y - screen.origin_points.1;
+    (0.0..screen.size_points.0).contains(&rx) && (0.0..screen.size_points.1).contains(&ry)
 }
 
 impl PointMap for Geometry {
     fn to_points(&self, display: u32, x: i32, y: i32) -> Option<(f64, f64)> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (screen, stream, index) = &*state;
-        // Input for a display that is no longer streamed is dropped, not redirected.
-        (display == *index).then(|| pixels_to_points(screen, *stream, x, y))
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let geom = if st.multi_stream {
+            let sid = u8::try_from(display).ok()?;
+            st.streams.get(&sid)?
+        } else {
+            let g = st.streams.get(&0)?;
+            if g.display_index != display {
+                return None;
+            }
+            g
+        };
+        let (sw, sh) = (f64::from(geom.stream.0.max(1)), f64::from(geom.stream.1.max(1)));
+        let in_bounds = f64::from(x) >= 0.0
+            && f64::from(x) < sw
+            && f64::from(y) >= 0.0
+            && f64::from(y) < sh;
+        if in_bounds {
+            return Some(pixels_to_points(&geom.screen, geom.stream, x, y));
+        }
+        // Cross-monitor drag support: if coordinates lie outside the originating stream's
+        // bounds, check whether the unclamped virtual-desktop point lands on another host
+        // display before clamping to the originating display.
+        let vx = geom.screen.origin_points.0 + f64::from(x) * geom.screen.size_points.0 / sw;
+        let vy = geom.screen.origin_points.1 + f64::from(y) * geom.screen.size_points.1 / sh;
+        if st.all_displays.len() > 1
+            && st.all_displays.iter().any(|d| contains_point(d, vx, vy))
+        {
+            return Some((vx, vy));
+        }
+        Some(pixels_to_points(&geom.screen, geom.stream, x, y))
     }
 }
 
 impl StreamGeometry for Geometry {
     fn points_to_stream(&self, x: f64, y: f64) -> Option<(u32, i32, i32)> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (screen, stream, index) = &*state;
-        points_to_pixels(screen, *stream, x, y).map(|(px, py)| (*index, px, py))
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids: Vec<u8> = st.streams.keys().copied().collect();
+        ids.sort_unstable();
+        for sid in ids {
+            let g = &st.streams[&sid];
+            if let Some((px, py)) = points_to_pixels(&g.screen, g.stream, x, y) {
+                let target = if st.multi_stream {
+                    u32::from(sid)
+                } else {
+                    g.display_index
+                };
+                return Some((target, px, py));
+            }
+        }
+        None
     }
 
     fn stream_pixels_per_point(&self) -> f64 {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (screen, stream, _) = &*state;
-        f64::from(stream.0) / screen.size_points.0.max(1.0)
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(g) = st.streams.get(&0).or_else(|| st.streams.values().next()) else {
+            return 1.0;
+        };
+        f64::from(g.stream.0) / g.screen.size_points.0.max(1.0)
     }
 }
 
@@ -220,9 +358,11 @@ fn media_err(e: String) -> MediaError {
     MediaError::Other(e)
 }
 
-/// Display `index` of the platform's list (§3.6: `Display.id` is the index).
+/// Display `index` of the platform's list (§3.6: `Display.id` is the index), with
+/// disambiguated stable UIDs.
 pub(crate) fn display_at(platform: &dyn Platform, index: u32) -> nexa_media::Result<ScreenInfo> {
     let mut displays = platform.displays().map_err(media_err)?;
+    crate::disambiguate_display_uids(&mut displays);
     if (index as usize) < displays.len() {
         Ok(displays.swap_remove(index as usize))
     } else {
@@ -230,12 +370,39 @@ pub(crate) fn display_at(platform: &dyn Platform, index: u32) -> nexa_media::Res
     }
 }
 
+/// Resolves a requested display by `display_uid` (strictly preferred when non-zero; stale
+/// UIDs are rejected rather than falling back to a mutable list index) or by legacy `index`.
+fn resolve_display(
+    platform: &dyn Platform,
+    index: u32,
+    uid: u64,
+) -> nexa_media::Result<(ScreenInfo, u32, Vec<ScreenInfo>)> {
+    let mut displays = platform.displays().map_err(media_err)?;
+    crate::disambiguate_display_uids(&mut displays);
+    if uid != 0 {
+        let pos = displays
+            .iter()
+            .position(|d| d.uid == uid)
+            .ok_or_else(|| MediaError::Other(format!("display uid {uid:#x} not found")))?;
+        let screen = displays[pos].clone();
+        Ok((screen, pos as u32, displays))
+    } else if (index as usize) < displays.len() {
+        let screen = displays[index as usize].clone();
+        Ok((screen, index, displays))
+    } else {
+        Err(MediaError::Other(format!("there is no display {index}")))
+    }
+}
+
 impl Builder {
+    #[allow(clippy::too_many_arguments)]
     fn build(
         &self,
+        stream_id: u8,
         mode: Mode,
         fps: u32,
         display: u32,
+        display_uid: u64,
         view: View,
         degrade_rung: u8,
         force_software: bool,
@@ -247,7 +414,8 @@ impl Builder {
             max_h,
         } = negotiate::choose(&self.host, &self.viewer, mode)
             .ok_or(MediaError::Unsupported("no common codec"))?;
-        let screen = display_at(&*self.platform, display)?;
+        let (screen, resolved_index, all_displays) =
+            resolve_display(&*self.platform, display, display_uid)?;
         let (bound_w, bound_h) = view.bound();
         let use_sw = force_software || !self.platform.hardware_encoder_active();
         let sw_profile = use_sw.then(|| {
@@ -316,20 +484,19 @@ impl Builder {
             force_software,
         )?;
         let config = StreamConfig {
-            display,
+            display: resolved_index,
             codec: codec as i32,
             mode: mode as i32,
             w,
             h,
             fps,
             chroma: chroma as i32,
+            stream_id: u32::from(stream_id),
+            display_uid: screen.uid,
         };
         let display_id = screen.display_id;
-        *self
-            .geometry
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = (screen, (w, h), display);
+        self.geometry
+            .set_stream(stream_id, screen, (w, h), resolved_index, Some(all_displays));
         self.cursor.set_tracking(viewer_cursor);
         Ok(Pipeline {
             capturer,
@@ -342,10 +509,13 @@ impl Builder {
 
 /// Runs on the capture thread when the display changes or the viewer asks (§6.7).
 struct Rebuilder {
+    stream_id: u8,
     builder: Arc<Builder>,
     mode: Mode,
     fps: u32,
     display: u32,
+    /// Stable display UID bound to this stream (`0` for legacy index-addressed requests).
+    display_uid: Arc<std::sync::Mutex<u64>>,
     /// Durable software CPU-budget degrade rung (preserved across `ModeChanged` /
     /// `AccessLost` rebuilds; cleared only on explicit `RebuildReason::Overload` step-up).
     degrade_rung: u8,
@@ -356,7 +526,7 @@ struct Rebuilder {
     /// The streamed display's platform id, for audio capture.
     display_id: Arc<AtomicU32>,
     control: mpsc::UnboundedSender<ControlBody>,
-    failed: mpsc::UnboundedSender<String>,
+    failed: mpsc::UnboundedSender<(u8, String)>,
     /// Since when the display could not be captured for now, while it cannot.
     unavailable_since: Option<Instant>,
 }
@@ -364,6 +534,8 @@ struct Rebuilder {
 impl StreamRebuilder for Rebuilder {
     fn rebuild(&mut self, reason: RebuildReason) -> nexa_media::Result<Rebuilt> {
         let previous = (self.mode, self.fps, self.display);
+        let requested_uid = *self.display_uid.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active_uid = requested_uid;
         match reason {
             RebuildReason::Requested { mode, fps, display } => {
                 self.mode = mode;
@@ -381,22 +553,28 @@ impl StreamRebuilder for Rebuilder {
         }
         let view = *self.view.lock().unwrap_or_else(|e| e.into_inner());
         let mut built = self.builder.build(
+            self.stream_id,
             self.mode,
             self.fps,
             self.display,
+            active_uid,
             view,
             self.degrade_rung,
             self.force_software,
         );
         let unavailable = matches!(built, Err(MediaError::Unavailable(_)));
-        if built.is_err() && !unavailable && (self.mode, self.fps, self.display) != previous {
+        let switched = (self.mode, self.fps, self.display) != previous;
+        if built.is_err() && !unavailable && switched {
             // The viewer asked for something this host cannot do (a display that
-            // went away, say): stay on what worked rather than end the session.
+            // went away, say): stay on what worked rather than end the stream.
             (self.mode, self.fps, self.display) = previous;
+            active_uid = 0;
             built = self.builder.build(
+                self.stream_id,
                 self.mode,
                 self.fps,
                 self.display,
+                active_uid,
                 view,
                 self.degrade_rung,
                 self.force_software,
@@ -411,6 +589,8 @@ impl StreamRebuilder for Rebuilder {
                     );
                 }
                 let (mode, fps, size) = (self.mode, p.config.fps, (p.config.w, p.config.h));
+                self.display = p.config.display;
+                *self.display_uid.lock().unwrap_or_else(|e| e.into_inner()) = p.config.display_uid;
                 self.display_id.store(p.display_id, Relaxed);
                 let _ = self.control.send(ControlBody::Config(p.config));
                 Ok(Rebuilt {
@@ -435,7 +615,7 @@ impl StreamRebuilder for Rebuilder {
                 Err(e)
             }
             Err(e) => {
-                let _ = self.failed.send(e.to_string());
+                let _ = self.failed.send((self.stream_id, e.to_string()));
                 Err(e)
             }
         }
@@ -496,9 +676,15 @@ pub(crate) async fn control_writer(
 
 /// Every [`STREAM_LOG_EVERY`], one line: frames encoded and skipped per second, the
 /// mean encode time, Mbit/s sent, and the rate controller's target and link estimate.
-async fn log_stream(media: Arc<HostMedia>, session: u64, (w, h, fps): (u32, u32, u32)) {
+async fn log_stream(
+    transport: Arc<HostTransport>,
+    stream: HostStreamHandle,
+    session: u64,
+    (w, h, fps): (u32, u32, u32),
+) {
     use std::sync::atomic::Ordering::Relaxed;
-    let s = media.stats.clone();
+    let s = stream.stats.clone();
+    let sid = stream.stream;
     let read = || {
         (
             s.encoded.load(Relaxed),
@@ -531,12 +717,12 @@ async fn log_stream(media: Arc<HostMedia>, session: u64, (w, h, fps): (u32, u32,
             0.0
         };
         let sent = (now.3 - last.3) as f64 * 8.0 / secs / 1e6;
-        let rate = media.rate_snapshot();
+        let rate = transport.rate_snapshot();
         let link = rate.link_bps.map_or("unknown".to_owned(), |l| {
             format!("{:.1} Mbit/s", l as f64 / 1e6)
         });
         eprintln!(
-            "nexa-agent: session {session} stream {w}x{h}@{fps}: {:.1} frames/s, {:.1} skipped/s, encode {encode_ms:.1} ms, sent {sent:.2} Mbit/s, target {:.2} Mbit/s, encoder {:.2} Mbit/s, link {link}, queue {:.0} ms, loss {:.1}%, {} radio stalls, {} repairs, {} key frames asked, round trip {} ms, {} late frames, typing {}",
+            "nexa-agent: session {session} stream#{sid} {w}x{h}@{fps}: {:.1} frames/s, {:.1} skipped/s, encode {encode_ms:.1} ms, sent {sent:.2} Mbit/s, target {:.2} Mbit/s, encoder {:.2} Mbit/s, link {link}, queue {:.0} ms, loss {:.1}%, {} radio stalls, {} repairs, {} key frames asked, round trip {} ms, {} late frames, typing {}",
             frames as f64 / secs,
             skipped as f64 / secs,
             rate.target_bps as f64 / 1e6,
@@ -546,7 +732,7 @@ async fn log_stream(media: Arc<HostMedia>, session: u64, (w, h, fps): (u32, u32,
             rate.stalls - last_stalls,
             now.4 - last.4,
             now.5 - last.5,
-            media.round_trip().as_millis(),
+            transport.round_trip().as_millis(),
             now.6 - last.6,
             {
                 let keys = now.7 - last.7;
@@ -696,22 +882,39 @@ pub(crate) async fn run(
             }
         };
 
-    // A display the viewer cannot have (unplugged since SessionAccept) means the first.
-    let display = if display_at(&*env.platform, request.display).is_ok() {
-        request.display
+    let multi_stream =
+        env.caps.effective_max_streams() > 1 && viewer_caps.effective_max_streams() > 1;
+    let initial_stream_id: u8 = if multi_stream {
+        u8::try_from(request.stream_id)
+            .ok()
+            .filter(|&s| (s as usize) < MAX_STREAMS)
+            .unwrap_or(0)
     } else {
         0
     };
-    let screen = match display_at(&*env.platform, display) {
-        Ok(s) => s,
-        Err(e) => {
-            finish(&conn, CloseReason::PipelineFailed, "display unavailable");
-            return format!("display unavailable: {e}");
+    // If the viewer sent a non-zero `display_uid`, resolve strictly without falling back to
+    // a mutable index; legacy `display_uid == 0` falls back to display 0 if unplugged.
+    let (screen, display, all_displays) = if request.display_uid != 0 {
+        match resolve_display(&*env.platform, request.display, request.display_uid) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                finish(&conn, CloseReason::PipelineFailed, "display unavailable");
+                return format!("display unavailable: {e}");
+            }
+        }
+    } else {
+        match resolve_display(&*env.platform, request.display, 0)
+            .or_else(|_| resolve_display(&*env.platform, 0, 0))
+        {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                finish(&conn, CloseReason::PipelineFailed, "display unavailable");
+                return format!("display unavailable: {e}");
+            }
         }
     };
-    let geometry = Arc::new(Geometry {
-        state: Mutex::new((screen, (1, 1), display)),
-    });
+    let geometry = Arc::new(Geometry::new(multi_stream, all_displays));
+    geometry.set_stream(initial_stream_id, screen, (1, 1), display, None);
     // §6.9: the host's cursor is only worth tracking when the viewer's pointer drives it.
     let cursor_source = if perms.input {
         env.platform.cursor_source()
@@ -729,13 +932,20 @@ pub(crate) async fn run(
         budget: env.budget.clone(),
     });
 
-    let mut current = (mode_of(&request), request.fps, display);
-    let view = Arc::new(std::sync::Mutex::new(View::of(&request)));
-    // The size the running pipeline was built for.
-    let mut built_key = View::of(&request).size_key();
+    let initial_view = View::of(&request);
+    let initial_mode = mode_of(&request);
     let pipeline = {
-        let (b, mode, fps, v) = (builder.clone(), current.0, current.1, View::of(&request));
-        tokio::task::spawn_blocking(move || b.build(mode, fps, display, v, 0, false)).await
+        let (b, mode, fps, v, uid) = (
+            builder.clone(),
+            initial_mode,
+            request.fps,
+            initial_view,
+            request.display_uid,
+        );
+        tokio::task::spawn_blocking(move || {
+            b.build(initial_stream_id, mode, fps, display, uid, v, 0, false)
+        })
+        .await
     };
     let pipeline = match pipeline {
         Ok(Ok(p)) => p,
@@ -777,14 +987,14 @@ pub(crate) async fn run(
             ctl_tx.clone(),
         )
     });
-    let media_ref: Arc<OnceLock<Weak<HostMedia>>> = Arc::new(OnceLock::new());
+    let transport_ref: Arc<OnceLock<Weak<HostTransport>>> = Arc::new(OnceLock::new());
     let on_pointer: Box<dyn Fn(nexa_wire::datagram::Pointer) + Send> = match &inject {
         Some(thread) => {
             let sink = thread.pointer_sink();
-            let mr = Arc::clone(&media_ref);
+            let tr = Arc::clone(&transport_ref);
             Box::new(move |p| {
-                if let Some(m) = mr.get().and_then(Weak::upgrade) {
-                    m.note_input();
+                if let Some(t) = tr.get().and_then(Weak::upgrade) {
+                    t.note_input(p.display);
                 }
                 sink(p);
             })
@@ -792,54 +1002,88 @@ pub(crate) async fn run(
         None => Box::new(|_| {}),
     };
 
-    let (failed_tx, mut failed_rx) = mpsc::unbounded_channel();
+    let (failed_tx, mut failed_rx) = mpsc::unbounded_channel::<(u8, String)>();
     let display_id = Arc::new(AtomicU32::new(pipeline.display_id));
-    let media = Arc::new(HostMedia::spawn_with(
+    let rate_cfg = RateConfig {
+        initial_bps: u64::from(bitrate_for(config.w, config.h, config.fps))
+            .min(initial_view.ceiling_bps()),
+        min_bps: 300_000,
+        max_bps: initial_view.ceiling_bps(),
+    };
+    let transport = Arc::new(HostTransport::new(
         conn.clone(),
+        initial_mode,
+        rate_cfg,
+        on_pointer,
+        env.platform.thread_init(),
+    ));
+    let _ = transport_ref.set(Arc::downgrade(&transport));
+
+    struct StreamSlotState {
+        handle: HostStreamHandle,
+        current: (Mode, u32, u32, u64),
+        view: Arc<std::sync::Mutex<View>>,
+        display_uid: Arc<std::sync::Mutex<u64>>,
+        built_key: (u32, u32),
+        deferred: Option<(Mode, u32, u32, u64)>,
+        last_rebuild: Instant,
+        _log: AbortOnDrop,
+    }
+
+    let initial_view_arc = Arc::new(std::sync::Mutex::new(initial_view));
+    let initial_uid_arc = Arc::new(std::sync::Mutex::new(config.display_uid));
+    let handle0 = transport.add_stream(
         pipeline.capturer,
         pipeline.encoder,
         HostParams {
-            stream: 0,
+            stream: initial_stream_id,
             fps: config.fps,
-            mode: current.0,
-            rate: RateConfig {
-                initial_bps: u64::from(bitrate_for(config.w, config.h, config.fps))
-                    .min(View::of(&request).ceiling_bps()),
-                min_bps: 300_000,
-                max_bps: View::of(&request).ceiling_bps(),
-            },
+            mode: initial_mode,
+            rate: rate_cfg,
         },
-        on_pointer,
         HostOptions {
             rebuilder: Some(Box::new(Rebuilder {
+                stream_id: initial_stream_id,
                 builder: builder.clone(),
-                mode: current.0,
+                mode: initial_mode,
                 fps: request.fps,
                 display,
+                display_uid: initial_uid_arc.clone(),
                 degrade_rung: 0,
                 force_software: false,
-                view: view.clone(),
+                view: initial_view_arc.clone(),
                 display_id: display_id.clone(),
                 control: ctl_tx.clone(),
-                failed: failed_tx,
+                failed: failed_tx.clone(),
                 unavailable_since: None,
             })),
             thread_init: env.platform.thread_init(),
             budget: Some(env.budget.clone()),
             stream_size: (config.w, config.h),
         },
-    ));
-    let _ = media_ref.set(Arc::downgrade(&media));
-    // What the stream does, in the log every few seconds: what was encoded, skipped
-    // for want of room and sent, against the rate controller's target. A blurry or
-    // slow picture can then be traced to its cause after the fact.
-    let _stream_log = AbortOnDrop(Some(tokio::spawn(log_stream(
-        media.clone(),
+    );
+    let log0 = AbortOnDrop(Some(tokio::spawn(log_stream(
+        transport.clone(),
+        handle0.clone(),
         session_id,
         (config.w, config.h, config.fps),
     ))));
+    let mut streams: HashMap<u8, StreamSlotState> = HashMap::new();
+    streams.insert(
+        initial_stream_id,
+        StreamSlotState {
+            handle: handle0,
+            current: (initial_mode, request.fps, display, config.display_uid),
+            view: initial_view_arc,
+            display_uid: initial_uid_arc,
+            built_key: initial_view.size_key(),
+            deferred: None,
+            last_rebuild: Instant::now(),
+            _log: log0,
+        },
+    );
     // §4.9: one bulk budget for the clipboard and every file transfer.
-    let bulk = BulkLimiter::new(Arc::new(media.bulk_rate()));
+    let bulk = BulkLimiter::new(Arc::new(transport.bulk_rate()));
     // Files exist only for sessions granted them, in both directions.
     let transfers = perms.file.then(|| {
         let (ui, session) = (env.ui.clone(), session_id);
@@ -864,13 +1108,10 @@ pub(crate) async fn run(
         AudioSwitch::spawn(
             env.platform.clone(),
             env.ui.clone(),
-            media.clone(),
+            transport.clone(),
             display_id.clone(),
         )
     });
-    // A mode or display request that came too soon after the last rebuild waits for
-    // its turn instead of being lost (the viewer's toolbar would show it otherwise).
-    let mut deferred: Option<(Mode, u32, u32)> = None;
 
     let (in_tx, mut in_rx) = mpsc::unbounded_channel();
     let (uni_task, bi_task) = spawn_acceptors(&conn, in_tx);
@@ -881,9 +1122,15 @@ pub(crate) async fn run(
     if let Some(f) = focus.borrow_and_update().clone() {
         let _ = ctl_tx.send(ControlBody::Focus(f));
     }
-    let mut last_rebuild = Instant::now();
 
     let (reason, message) = loop {
+        // Earliest due deferred rebuild across all active streams.
+        let next_deferred_due = streams
+            .values()
+            .filter(|s| s.deferred.is_some())
+            .map(|s| s.last_rebuild + MIN_REBUILD_INTERVAL)
+            .min();
+
         tokio::select! {
             changed = stop.changed() => {
                 let reason = if changed.is_ok() {
@@ -896,13 +1143,141 @@ pub(crate) async fn run(
             e = conn.closed() => break (CloseReason::Unspecified, format!("connection closed: {e}")),
             msg = recv.next::<ControlMsg>() => match msg {
                 Ok(Some(ControlMsg { body: Some(ControlBody::Request(r)) })) => {
-                    let next = (mode_of(&r), r.fps, r.display);
+                    let sid_u32 = if multi_stream { r.stream_id } else { 0 };
+                    let Ok(sid) = u8::try_from(sid_u32) else { continue };
+                    if usize::from(sid) >= MAX_STREAMS {
+                        let _ = ctl_tx.send(ControlBody::StreamClosed(StreamClosed {
+                            stream_id: sid_u32,
+                            reason: format!("stream_id {sid_u32} exceeds max_streams {MAX_STREAMS}"),
+                        }));
+                        continue;
+                    }
+                    if multi_stream && r.close_stream {
+                        if streams.remove(&sid).is_some() {
+                            geometry.remove_stream(sid);
+                            let t = transport.clone();
+                            let _ = tokio::task::spawn_blocking(move || t.remove_stream(sid)).await;
+                        }
+                        let _ = ctl_tx.send(ControlBody::StreamClosed(StreamClosed {
+                            stream_id: sid_u32,
+                            reason: "closed by viewer".into(),
+                        }));
+                        continue;
+                    }
+
                     let asked = View::of(&r);
-                    // The ceiling at once; the size, if it changed, with the next rebuild.
-                    media.set_max_bps(asked.ceiling_bps());
-                    *view.lock().unwrap_or_else(|e| e.into_inner()) = asked;
-                    let resize = asked.size_key() != built_key;
-                    deferred = (next != current || resize).then_some(next);
+                    let mode = mode_of(&r);
+                    if let Some(slot) = streams.get_mut(&sid) {
+                        // Validate non-zero `display_uid` strictly before scheduling a switch.
+                        if r.display_uid != 0
+                            && resolve_display(&*env.platform, r.display, r.display_uid).is_err()
+                        {
+                            let _ = ctl_tx.send(ControlBody::DisplaysChanged(DisplaysChanged {
+                                displays: crate::agent::describe_displays(&*env.platform),
+                            }));
+                            continue;
+                        }
+                        *slot.view.lock().unwrap_or_else(|e| e.into_inner()) = asked;
+                        *slot.display_uid.lock().unwrap_or_else(|e| e.into_inner()) = r.display_uid;
+                        let next = (mode, r.fps, r.display, r.display_uid);
+                        let resize = asked.size_key() != slot.built_key;
+                        slot.deferred = (next != slot.current || resize).then_some(next);
+                        let max_bps = streams
+                            .values()
+                            .map(|s| s.view.lock().unwrap_or_else(|e| e.into_inner()).ceiling_bps())
+                            .max()
+                            .unwrap_or(MAX_RATE_BPS);
+                        transport.set_max_bps(max_bps);
+                    } else if multi_stream {
+                        // Open a new secondary stream on this connection.
+                        let b = builder.clone();
+                        let disp = r.display;
+                        let uid = r.display_uid;
+                        let fps_req = r.fps;
+                        let built = tokio::task::spawn_blocking(move || {
+                            b.build(sid, mode, fps_req, disp, uid, asked, 0, false)
+                        })
+                        .await;
+                        match built {
+                            Ok(Ok(p)) => {
+                                let cfg = p.config.clone();
+                                let _ = ctl_tx.send(ControlBody::Config(cfg.clone()));
+                                let view_arc = Arc::new(std::sync::Mutex::new(asked));
+                                let uid_arc = Arc::new(std::sync::Mutex::new(cfg.display_uid));
+                                let slot_disp_id = Arc::new(AtomicU32::new(p.display_id));
+                                let h = transport.add_stream(
+                                    p.capturer,
+                                    p.encoder,
+                                    HostParams {
+                                        stream: sid,
+                                        fps: cfg.fps,
+                                        mode,
+                                        rate: rate_cfg,
+                                    },
+                                    HostOptions {
+                                        rebuilder: Some(Box::new(Rebuilder {
+                                            stream_id: sid,
+                                            builder: builder.clone(),
+                                            mode,
+                                            fps: fps_req,
+                                            display: cfg.display,
+                                            display_uid: uid_arc.clone(),
+                                            degrade_rung: 0,
+                                            force_software: false,
+                                            view: view_arc.clone(),
+                                            display_id: slot_disp_id,
+                                            control: ctl_tx.clone(),
+                                            failed: failed_tx.clone(),
+                                            unavailable_since: None,
+                                        })),
+                                        thread_init: env.platform.thread_init(),
+                                        budget: Some(env.budget.clone()),
+                                        stream_size: (cfg.w, cfg.h),
+                                    },
+                                );
+                                let log_task = AbortOnDrop(Some(tokio::spawn(log_stream(
+                                    transport.clone(),
+                                    h.clone(),
+                                    session_id,
+                                    (cfg.w, cfg.h, cfg.fps),
+                                ))));
+                                streams.insert(
+                                    sid,
+                                    StreamSlotState {
+                                        handle: h,
+                                        current: (mode, fps_req, cfg.display, cfg.display_uid),
+                                        view: view_arc,
+                                        display_uid: uid_arc,
+                                        built_key: asked.size_key(),
+                                        deferred: None,
+                                        last_rebuild: Instant::now(),
+                                        _log: log_task,
+                                    },
+                                );
+                                let max_bps = streams
+                                    .values()
+                                    .map(|s| s.view.lock().unwrap_or_else(|e| e.into_inner()).ceiling_bps())
+                                    .max()
+                                    .unwrap_or(MAX_RATE_BPS);
+                                transport.set_max_bps(max_bps);
+                            }
+                            Ok(Err(e)) => {
+                                let _ = ctl_tx.send(ControlBody::DisplaysChanged(DisplaysChanged {
+                                    displays: crate::agent::describe_displays(&*env.platform),
+                                }));
+                                let _ = ctl_tx.send(ControlBody::StreamClosed(StreamClosed {
+                                    stream_id: sid_u32,
+                                    reason: e.to_string(),
+                                }));
+                            }
+                            Err(_) => {
+                                let _ = ctl_tx.send(ControlBody::StreamClosed(StreamClosed {
+                                    stream_id: sid_u32,
+                                    reason: "stream build task panicked".into(),
+                                }));
+                            }
+                        }
+                    }
                 }
                 Ok(Some(ControlMsg { body: Some(ControlBody::Audio(a)) })) => {
                     // Without the audio permission there is nothing to switch on.
@@ -921,28 +1296,50 @@ pub(crate) async fn run(
                         eprintln!(
                             "nexa-agent: session {session_id}: the viewer moved to another path ({}), target was {:.2} Mbit/s",
                             p.path_id,
-                            media.rate_snapshot().target_bps as f64 / 1e6
+                            transport.rate_snapshot().target_bps as f64 / 1e6
                         );
-                        media.path_switched();
+                        transport.path_switched();
                     }
                 }
                 Ok(Some(ControlMsg { body: Some(ControlBody::Candidates(c)) })) => path.candidates(&c),
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break (CloseReason::Unspecified, "the control stream ended".to_owned()),
             },
-            Some(reason) = failed_rx.recv() => {
-                break (CloseReason::PipelineFailed, format!("capture failed: {reason}"));
+            Some((failed_sid, err_reason)) = failed_rx.recv() => {
+                streams.remove(&failed_sid);
+                geometry.remove_stream(failed_sid);
+                let t = transport.clone();
+                let _ = tokio::task::spawn_blocking(move || t.remove_stream(failed_sid)).await;
+                let _ = ctl_tx.send(ControlBody::DisplaysChanged(DisplaysChanged {
+                    displays: crate::agent::describe_displays(&*env.platform),
+                }));
+                if failed_sid == 0 && streams.is_empty() {
+                    break (CloseReason::PipelineFailed, format!("capture failed: {err_reason}"));
+                }
+                let _ = ctl_tx.send(ControlBody::StreamClosed(StreamClosed {
+                    stream_id: u32::from(failed_sid),
+                    reason: err_reason,
+                }));
             }
-            _ = tokio::time::sleep_until((last_rebuild + MIN_REBUILD_INTERVAL).into()), if deferred.is_some() => {
-                if let Some(next) = deferred.take() {
-                    current = next;
-                    built_key = view.lock().unwrap_or_else(|e| e.into_inner()).size_key();
-                    last_rebuild = Instant::now();
-                    media.request_rebuild(RebuildReason::Requested {
-                        mode: next.0,
-                        fps: next.1,
-                        display: next.2,
-                    });
+            _ = async {
+                if let Some(due) = next_deferred_due {
+                    tokio::time::sleep_until(due.into()).await;
+                }
+            }, if next_deferred_due.is_some() => {
+                let now = Instant::now();
+                for slot in streams.values_mut() {
+                    if slot.deferred.is_some() && now >= slot.last_rebuild + MIN_REBUILD_INTERVAL
+                        && let Some(next) = slot.deferred.take()
+                    {
+                        slot.current = next;
+                        slot.built_key = slot.view.lock().unwrap_or_else(|e| e.into_inner()).size_key();
+                        slot.last_rebuild = now;
+                        slot.handle.request_rebuild(RebuildReason::Requested {
+                            mode: next.0,
+                            fps: next.1,
+                            display: next.2,
+                        });
+                    }
                 }
             }
             Ok(()) = focus.changed() => {
@@ -1025,7 +1422,7 @@ pub(crate) async fn run(
     // These block until their threads finish, and input is released last so that
     // nothing can arrive after the release.
     let _ = tokio::task::spawn_blocking(move || {
-        media.shutdown();
+        transport.shutdown();
         if let Some(c) = clipboard {
             c.stop();
         }
@@ -1096,6 +1493,7 @@ mod tests {
     fn screen() -> ScreenInfo {
         ScreenInfo {
             display_id: 7,
+            uid: 77,
             origin_points: (100.0, 50.0),
             size_points: (1512.0, 982.0),
             size_pixels: (3024, 1964),
@@ -1145,9 +1543,7 @@ mod tests {
 
     #[test]
     fn geometry_follows_the_streamed_display() {
-        let g = Geometry {
-            state: Mutex::new((screen(), (1512, 982), 1)),
-        };
+        let g = Geometry::new_single(screen(), (1512, 982), 1);
         assert_eq!(
             g.to_points(0, 10, 10),
             None,
@@ -1156,6 +1552,47 @@ mod tests {
         assert_eq!(g.to_points(1, 0, 0), Some((100.0, 50.0)));
         assert_eq!(g.points_to_stream(101.0, 51.0), Some((1, 1, 1)));
         assert_eq!(g.stream_pixels_per_point(), 1.0);
+    }
+
+    #[test]
+    fn multistream_geometry_addresses_by_stream_id_and_supports_cross_monitor_drag() {
+        let d0 = ScreenInfo {
+            display_id: 1,
+            uid: 101,
+            origin_points: (0.0, 0.0),
+            size_points: (1920.0, 1080.0),
+            size_pixels: (1920, 1080),
+            refresh_hz: 60,
+            name: "Left".into(),
+        };
+        let d1 = ScreenInfo {
+            display_id: 2,
+            uid: 202,
+            origin_points: (1920.0, 0.0),
+            size_points: (2560.0, 1440.0),
+            size_pixels: (2560, 1440),
+            refresh_hz: 60,
+            name: "Right".into(),
+        };
+        let g = Geometry::new(true, vec![d0.clone(), d1.clone()]);
+        g.set_stream(0, d0, (1920, 1080), 0, None);
+        g.set_stream(1, d1, (2560, 1440), 1, None);
+
+        // Stream 0 and Stream 1 address independently by stream_id.
+        assert_eq!(g.to_points(0, 100, 200), Some((100.0, 200.0)));
+        assert_eq!(g.to_points(1, 100, 200), Some((2020.0, 200.0)));
+        assert_eq!(g.to_points(2, 10, 10), None, "unbound stream_id dropped");
+
+        // Cursor position resolves back to stream_id.
+        assert_eq!(g.points_to_stream(100.0, 200.0), Some((0, 100, 200)));
+        assert_eq!(g.points_to_stream(2020.0, 200.0), Some((1, 100, 200)));
+
+        // Cross-monitor drag from stream 0 past x=1920 lands on display 1 cleanly.
+        assert_eq!(g.to_points(0, 2020, 200), Some((2020.0, 200.0)));
+
+        // Removing stream 1 immediately drops input addressed to stream 1.
+        g.remove_stream(1);
+        assert_eq!(g.to_points(1, 100, 200), None);
     }
 
     fn view(quality: StreamQuality, lines: u32, window: (u32, u32)) -> View {
@@ -1258,6 +1695,7 @@ mod tests {
             fn screen(&self) -> Result<ScreenInfo, String> {
                 Ok(ScreenInfo {
                     display_id: 1,
+                    uid: 1001,
                     origin_points: (0.0, 0.0),
                     size_points: (3840.0, 2160.0),
                     size_pixels: (3840, 2160),
@@ -1324,10 +1762,13 @@ mod tests {
             rfi: false,
             ltr: false,
             max_fps: 120,
+            max_streams: 4,
         };
-        let geometry = Arc::new(Geometry {
-            state: Mutex::new((plat.screen().unwrap(), (3840, 2160), 0)),
-        });
+        let geometry = Arc::new(Geometry::new_single(
+            plat.screen().unwrap(),
+            (3840, 2160),
+            0,
+        ));
         let builder = Arc::new(Builder {
             platform: plat.clone(),
             host: caps.clone(),
@@ -1340,10 +1781,12 @@ mod tests {
         let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
         let (fail_tx, _fail_rx) = mpsc::unbounded_channel();
         let mut rebuilder = Rebuilder {
+            stream_id: 0,
             builder: builder.clone(),
             mode: Mode::Office,
             fps: 60,
             display: 0,
+            display_uid: Arc::new(Mutex::new(1001)),
             degrade_rung: 0,
             force_software: false,
             view: Arc::new(Mutex::new(view(StreamQuality::Clear, 0, (0, 0)))),

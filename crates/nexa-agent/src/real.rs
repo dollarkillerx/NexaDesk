@@ -243,6 +243,7 @@ fn describe(display_id: CGDirectDisplayID, index: usize) -> Result<ScreenInfo, S
     };
     Ok(ScreenInfo {
         display_id,
+        uid: nexa_agent::stable_display_uid(&format!("macos:{display_id}")),
         origin_points: (bounds.origin.x, bounds.origin.y),
         size_points: (bounds.size.width, bounds.size.height),
         size_pixels,

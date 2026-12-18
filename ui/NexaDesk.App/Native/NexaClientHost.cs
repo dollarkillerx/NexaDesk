@@ -155,6 +155,28 @@ internal sealed unsafe class NativeSession(NexaSession* handle, ulong tag) : ISe
 
     public int DetachView() => _handle == null ? NEXA_E_BAD_HANDLE : Check(nexa_session_detach_view(_handle));
 
+    public (uint StreamId, int Status) OpenStream(uint display, ulong displayUid, uint widthPx, uint heightPx)
+    {
+        if (_handle == null) return (0, NEXA_E_BAD_HANDLE);
+        uint sid = 0;
+        var rc = Check(nexa_session_open_stream(_handle, display, displayUid, widthPx, heightPx, &sid));
+        return (sid, rc);
+    }
+
+    public int CloseStream(uint streamId) =>
+        _handle == null ? NEXA_E_BAD_HANDLE : Check(nexa_session_close_stream(_handle, streamId));
+
+    public int AttachStreamView(uint streamId, nint nsView, uint widthPx, uint heightPx, float scale) =>
+        _handle == null ? NEXA_E_BAD_HANDLE
+            : Check(nexa_session_attach_stream_view(_handle, streamId, (void*)nsView,
+                OperatingSystem.IsWindows() ? NEXA_VIEW_HWND : NEXA_VIEW_NSVIEW, widthPx, heightPx, scale));
+
+    public int ResizeStreamView(uint streamId, uint widthPx, uint heightPx, float scale) =>
+        _handle == null ? NEXA_E_BAD_HANDLE : Check(nexa_session_resize_stream_view(_handle, streamId, widthPx, heightPx, scale));
+
+    public int DetachStreamView(uint streamId) =>
+        _handle == null ? NEXA_E_BAD_HANDLE : Check(nexa_session_detach_stream_view(_handle, streamId));
+
     public (NexaDesk.Terminal.ITerminalBackend? Terminal, int Status) StartTerminal(int cols, int rows)
     {
         if (_handle == null) return (null, NEXA_E_BAD_HANDLE);

@@ -120,6 +120,53 @@ namespace NexaDesk.Native
         public static extern int nexa_session_detach_view(NexaSession* s);
 
         /// <summary>
+        ///  Opens an additional video stream slot on this session (`out_stream_id` receives `1..`).
+        ///  Fails if the host does not support multiple streams (`max_streams &lt;= 1`) or all slots
+        ///  are in use.
+        ///
+        ///  # Safety
+        ///  `s` must be a session handle and `out_stream_id` writable.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "nexa_session_open_stream", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        public static extern int nexa_session_open_stream(NexaSession* s, uint display, ulong display_uid, uint w_px, uint h_px, uint* out_stream_id);
+
+        /// <summary>
+        ///  Closes a secondary stream slot (`stream_id &gt;= 1`) without ending the session.
+        ///
+        ///  # Safety
+        ///  `s` must be a session handle.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "nexa_session_close_stream", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        public static extern int nexa_session_close_stream(NexaSession* s, uint stream_id);
+
+        /// <summary>
+        ///  Attaches a native view to stream slot `stream_id` (`0` = primary, `1..` = secondary).
+        ///
+        ///  # Safety
+        ///  `s` must be a session handle and `handle` a live view of the given kind.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "nexa_session_attach_stream_view", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        public static extern int nexa_session_attach_stream_view(NexaSession* s, uint stream_id, void* handle, uint kind, uint w_px, uint h_px, float scale);
+
+        /// <summary>
+        ///  Resizes the view attached to stream slot `stream_id`.
+        ///
+        ///  # Safety
+        ///  `s` must be a session handle.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "nexa_session_resize_stream_view", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        public static extern int nexa_session_resize_stream_view(NexaSession* s, uint stream_id, uint w_px, uint h_px, float scale);
+
+        /// <summary>
+        ///  Detaches the view from stream slot `stream_id`.
+        ///
+        ///  # Safety
+        ///  `s` must be a session handle.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "nexa_session_detach_stream_view", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        public static extern int nexa_session_detach_stream_view(NexaSession* s, uint stream_id);
+
+        /// <summary>
         ///  Starts or stops capturing local input for the session (§7.4). While active, every
         ///  key goes to the remote side. Returns `NEXA_E_NOT_PERMITTED` if the host did not
         ///  grant input.

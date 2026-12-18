@@ -583,11 +583,15 @@ pub async fn start(
         250
     };
     let budget = Arc::new(nexa_session::budget::EncodeBudget::new(initial_mpix));
+    let mut caps = config.caps;
+    if caps.max_streams == 0 {
+        caps.max_streams = nexa_wire::control::DEFAULT_MAX_STREAMS;
+    }
     let env = Arc::new(SessionEnv {
         platform: platform.clone(),
         ui: ui.clone(),
         focus: focus_rx,
-        caps: config.caps.clone(),
+        caps: caps.clone(),
         device: nexa_clip::DeviceId(*identity.device_id().as_bytes()),
         files: config.files.clone(),
         shell: crate::shell::login_shell(),
@@ -621,7 +625,7 @@ pub async fn start(
                 let allow = allow_agents.clone();
                 Arc::new(move || allow.load(Relaxed))
             },
-            caps: config.caps,
+            caps,
             os: config.os,
             host_name: config.device_name.clone(),
             displays: {
@@ -714,10 +718,9 @@ fn os_label(os: Os) -> &'static str {
 /// `SessionAccept.displays` (§3.4, §3.6): `id` is the index a viewer asks for,
 /// `x`/`y` the origin in points (so the layout can be drawn), `w`/`h` pixels.
 pub(crate) fn describe_displays(platform: &dyn Platform) -> Vec<Display> {
-    platform
-        .displays()
-        .unwrap_or_default()
-        .into_iter()
+    let mut list = platform.displays().unwrap_or_default();
+    crate::disambiguate_display_uids(&mut list);
+    list.into_iter()
         .enumerate()
         .take(usize::from(u8::MAX))
         .map(|(i, s)| Display {
@@ -728,6 +731,7 @@ pub(crate) fn describe_displays(platform: &dyn Platform) -> Vec<Display> {
             h: s.size_pixels.1,
             name: s.name,
             refresh_hz: s.refresh_hz,
+            uid: s.uid,
         })
         .collect()
 }

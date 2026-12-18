@@ -19,8 +19,8 @@ use nexa_net::{
     vsock::{VIRTUAL_PEER, VirtualSocket, bind_media_socket},
 };
 use nexa_session::{
-    host::{HostMedia, HostParams},
-    viewer::{ViewerMedia, ViewerParams},
+    host::{HostMedia, HostOptions, HostParams, HostTransport},
+    viewer::{ViewerMedia, ViewerOptions, ViewerParams, ViewerTransport},
 };
 use nexa_wire::control::Mode;
 use quinn::{
@@ -470,4 +470,123 @@ async fn loss_of_final_frames_on_a_static_screen_still_recovers() {
     assert_eq!(s.ref_errors.load(Relaxed), 0);
     assert!(r.host.stats.idle_refreshes.load(Relaxed) >= 1);
     finish(r);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multistream_transport_multiplexes_two_streams_without_false_loss() {
+    let blackout = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let net = connect(blackout, stop.clone()).await;
+
+    let s0 = Arc::new(Shared::default());
+    let s1 = Arc::new(Shared::default());
+
+    let rate = RateConfig {
+        initial_bps: 20_000_000,
+        min_bps: 300_000,
+        max_bps: 400_000_000,
+    };
+    let host_tx = HostTransport::new(
+        net.host.clone(),
+        Mode::Office,
+        rate,
+        Box::new(|_| {}),
+        None,
+    );
+    let viewer_rx = ViewerTransport::new(net.viewer.clone(), ViewerOptions::default());
+
+    let _v0 = viewer_rx.attach_stream(
+        Box::new(FakeDecoder(s0.clone())),
+        Box::new(FakePresenter(s0.clone())),
+        ViewerParams {
+            stream: 0,
+            frame_deadline: Duration::from_millis(50),
+            reorder_grace: Duration::from_millis(4),
+        },
+    );
+    let _v1 = viewer_rx.attach_stream(
+        Box::new(FakeDecoder(s1.clone())),
+        Box::new(FakePresenter(s1.clone())),
+        ViewerParams {
+            stream: 1,
+            frame_deadline: Duration::from_millis(50),
+            reorder_grace: Duration::from_millis(4),
+        },
+    );
+
+    let _h0 = host_tx.add_stream(
+        Box::new(FakeCapturer {
+            interval: Duration::from_millis(16),
+            next_at: Instant::now(),
+            left: 120,
+        }),
+        Box::new(FakeEncoder {
+            s: s0.clone(),
+            last: None,
+            override_ref: None,
+            size: 10_000,
+        }),
+        HostParams {
+            stream: 0,
+            fps: 60,
+            mode: Mode::Office,
+            rate,
+        },
+        HostOptions {
+            stream_size: (2560, 1440),
+            ..Default::default()
+        },
+    );
+    let _h1 = host_tx.add_stream(
+        Box::new(FakeCapturer {
+            interval: Duration::from_millis(16),
+            next_at: Instant::now(),
+            left: 80,
+        }),
+        Box::new(FakeEncoder {
+            s: s1.clone(),
+            last: None,
+            override_ref: None,
+            size: 10_000,
+        }),
+        HostParams {
+            stream: 1,
+            fps: 60,
+            mode: Mode::Office,
+            rate,
+        },
+        HostOptions {
+            stream_size: (1920, 1080),
+            ..Default::default()
+        },
+    );
+
+    until("both streams decoding concurrently", Duration::from_secs(5), || {
+        s0.decoded.lock().unwrap().len() >= 25 && s1.decoded.lock().unwrap().len() >= 25
+    })
+    .await;
+
+    assert_eq!(s0.ref_errors.load(Relaxed), 0);
+    assert_eq!(s1.ref_errors.load(Relaxed), 0);
+    // Connection-wide FeedbackBuilder tracks tx_seq across both streams -> zero false loss!
+    let snap = host_tx.rate_snapshot();
+    assert!(
+        snap.loss < 0.05,
+        "shared connection feedback must not report false loss across streams (loss={})",
+        snap.loss
+    );
+
+    // Detaching stream 1 leaves stream 0 running uninterrupted.
+    let s0_before = s0.decoded.lock().unwrap().len();
+    assert!(host_tx.remove_stream(1));
+    assert!(viewer_rx.detach_stream(1));
+    until("stream 0 continues after stream 1 closes", Duration::from_secs(5), || {
+        s0.decoded.lock().unwrap().len() >= s0_before + 15
+    })
+    .await;
+    assert_eq!(s0.ref_errors.load(Relaxed), 0);
+
+    stop.store(true, Relaxed);
+    viewer_rx.stop();
+    host_tx.stop();
 }

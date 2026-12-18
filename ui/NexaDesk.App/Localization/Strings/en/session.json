@@ -18,6 +18,8 @@
   "Toolbar.Title": "NexaDesk toolbar",
   "Toolbar.Mode": "Mode",
   "Toolbar.Display": "Display",
+  "Toolbar.NewWindow": "New window",
+  "Toolbar.NewWindowTip": "Open another display in a separate window",
   "Toolbar.Resume": "Resume control",
   "Toolbar.SendFiles": "Send files…",
   "Toolbar.SendFilesTip": "You can also drag files onto the session window or the toolbar",

@@ -44,6 +44,9 @@
                 </DataTemplate>
               </ComboBox.ItemTemplate>
             </ComboBox>
+            <Button Name="OpenNewWindowButton" Classes="small quiet" Content="{l:T Toolbar.NewWindow}"
+                    Command="{Binding OpenDisplayInNewWindowCommand}"
+                    IsVisible="{Binding CanOpenNewWindow}" ToolTip.Tip="{l:T Toolbar.NewWindowTip}" />
           </StackPanel>
           <Button Name="ResumeButton" Classes="small accent" Content="{l:T Toolbar.Resume}" Command="{Binding ResumeCommand}"
                   IsVisible="{Binding IsSuspended}" />

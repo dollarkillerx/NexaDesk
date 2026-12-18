@@ -413,6 +413,7 @@ fn screen() -> ScreenInfo {
     // Points and pixels alike, so a viewer's x is the host's x.
     ScreenInfo {
         display_id: 1,
+        uid: 0,
         origin_points: (0.0, 0.0),
         size_points: (1920.0, 1080.0),
         size_pixels: (1920, 1080),
@@ -745,7 +746,11 @@ impl Viewer {
 
     fn pointer(&self, x: f64) {
         let bytes = SessionCommand {
-            cmd: Some(Command::Move(PointerMove { x, y: 500.0 })),
+            cmd: Some(Command::Move(PointerMove {
+                x,
+                y: 500.0,
+                stream_id: 0,
+            })),
         }
         .encode_to_vec();
         // SAFETY: valid buffer and handle.

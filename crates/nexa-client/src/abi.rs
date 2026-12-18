@@ -524,6 +524,108 @@ pub unsafe extern "C" fn nexa_session_detach_view(s: *mut NexaSession) -> i32 {
     })
 }
 
+/// Opens an additional video stream slot on this session (`out_stream_id` receives `1..`).
+/// Fails if the host does not support multiple streams (`max_streams <= 1`) or all slots
+/// are in use.
+///
+/// # Safety
+/// `s` must be a session handle and `out_stream_id` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_session_open_stream(
+    s: *mut NexaSession,
+    display: u32,
+    display_uid: u64,
+    w_px: u32,
+    h_px: u32,
+    out_stream_id: *mut u32,
+) -> i32 {
+    guarded(|| {
+        if out_stream_id.is_null() {
+            return Err(invalid("null out_stream_id"));
+        }
+        let sid = session_of(s)?
+            .open_stream(display, display_uid, w_px, h_px)
+            .map_err(|m| Abi(NEXA_E_INVALID_ARG, m.to_owned()))?;
+        // SAFETY: `out_stream_id` was checked non-null above.
+        unsafe { *out_stream_id = u32::from(sid) };
+        Ok(())
+    })
+}
+
+/// Closes a secondary stream slot (`stream_id >= 1`) without ending the session.
+///
+/// # Safety
+/// `s` must be a session handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_session_close_stream(s: *mut NexaSession, stream_id: u32) -> i32 {
+    guarded(|| {
+        let sid = u8::try_from(stream_id).map_err(|_| invalid("stream_id out of range"))?;
+        session_of(s)?.close_stream(sid);
+        Ok(())
+    })
+}
+
+/// Attaches a native view to stream slot `stream_id` (`0` = primary, `1..` = secondary).
+///
+/// # Safety
+/// `s` must be a session handle and `handle` a live view of the given kind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_session_attach_stream_view(
+    s: *mut NexaSession,
+    stream_id: u32,
+    handle: *mut c_void,
+    kind: u32,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+) -> i32 {
+    guarded(|| {
+        let session = session_of(s)?;
+        let sid = u8::try_from(stream_id).map_err(|_| invalid("stream_id out of range"))?;
+        if handle.is_null() {
+            return Err(invalid("null view"));
+        }
+        // SAFETY: per the contract.
+        unsafe { session.attach_stream_view(sid, handle, kind, w_px, h_px, scale) }
+            .map_err(|e| Abi(NEXA_E_VIEW, e))
+    })
+}
+
+/// Resizes the view attached to stream slot `stream_id`.
+///
+/// # Safety
+/// `s` must be a session handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_session_resize_stream_view(
+    s: *mut NexaSession,
+    stream_id: u32,
+    w_px: u32,
+    h_px: u32,
+    scale: f32,
+) -> i32 {
+    guarded(|| {
+        let sid = u8::try_from(stream_id).map_err(|_| invalid("stream_id out of range"))?;
+        session_of(s)?.resize_stream_view(sid, w_px, h_px, scale);
+        Ok(())
+    })
+}
+
+/// Detaches the view from stream slot `stream_id`.
+///
+/// # Safety
+/// `s` must be a session handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_session_detach_stream_view(
+    s: *mut NexaSession,
+    stream_id: u32,
+) -> i32 {
+    guarded(|| {
+        let sid = u8::try_from(stream_id).map_err(|_| invalid("stream_id out of range"))?;
+        session_of(s)?.detach_stream_view(sid);
+        Ok(())
+    })
+}
+
 /// Starts or stops capturing local input for the session (§7.4). While active, every
 /// key goes to the remote side. Returns `NEXA_E_NOT_PERMITTED` if the host did not
 /// grant input.
