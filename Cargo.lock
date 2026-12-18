@@ -2000,7 +2000,6 @@ dependencies = [
  "nexa-auth",
  "nexa-media",
  "nexa-net",
- "nexa-opus",
  "nexa-session",
  "nexa-term",
  "nexa-turn",

@@ -260,6 +260,11 @@ pub trait WebHost: Send + Sync + 'static {
     fn audio_capture(&self) -> nexa_media::Result<Box<dyn nexa_media::AudioCapture>> {
         Err(nexa_media::MediaError::Unsupported("audio"))
     }
+    /// The host's Opus encoder for that audio: the one its viewers already get, so this
+    /// crate links no codec of its own (`nexa-term-host` is built without one).
+    fn audio_encoder(&self) -> nexa_media::Result<Box<dyn nexa_media::AudioEncoder>> {
+        Err(nexa_media::MediaError::Unsupported("audio"))
+    }
     fn input_available(&self) -> bool;
     /// Called once per session on its input thread, only if input was allowed.
     fn input_sink(&self) -> Result<Box<dyn InputSink>, String>;

@@ -47,8 +47,9 @@ impl AudioThread {
         host: Arc<dyn WebHost>,
         out: mpsc::Sender<AudioFrame>,
     ) -> Option<Self> {
+        // The encoder first: a host without one never starts capturing.
+        let mut encoder = host.audio_encoder().ok()?;
         let mut capture = host.audio_capture().ok()?;
-        let mut encoder = nexa_opus::Encoder::new(64_000).ok()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let handle = thread::Builder::new()

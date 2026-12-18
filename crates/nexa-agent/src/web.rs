@@ -128,6 +128,12 @@ impl WebHost for AgentWeb {
             .map_err(nexa_media::MediaError::Other)
     }
 
+    fn audio_encoder(&self) -> nexa_media::Result<Box<dyn nexa_media::AudioEncoder>> {
+        self.platform
+            .audio_encoder()
+            .map_err(nexa_media::MediaError::Other)
+    }
+
     fn input_available(&self) -> bool {
         self.platform.input_available()
     }
