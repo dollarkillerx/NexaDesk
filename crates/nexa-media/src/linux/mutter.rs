@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -31,6 +31,9 @@ const IFACE_SC_STREAM: &str = "org.gnome.Mutter.ScreenCast.Stream";
 /// embedded-cursor (Game / view-only) streams simultaneously.
 const CURSOR_MODE_METADATA: u32 = 2;
 
+/// Timeout waiting for `PipeWireStreamAdded` after starting a Mutter stream.
+const STREAM_ADDED_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinuxDisplay {
     pub display_id: u32,
@@ -42,10 +45,13 @@ pub struct LinuxDisplay {
     pub scale: f64,
     pub refresh_hz: u32,
     pub primary: bool,
+    /// Optional EIS / PipeWire `mapping-id` when known (e.g. virtual monitor or Portal).
+    pub mapping_id: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct StreamTarget {
+    pub pipewire_fd: Option<Arc<OwnedFd>>,
     pub node_id: u32,
     pub mapping_id: String,
     pub connector: String,
@@ -70,7 +76,7 @@ struct SessionInner {
 
 enum MutterCmd {
     Displays(mpsc::Sender<Result<Vec<LinuxDisplay>>>),
-    RemoteDesktopSessionPath(mpsc::Sender<Result<(String, bool)>>),
+    ClipboardHandle(mpsc::Sender<Result<(Connection, String, bool)>>),
     ConnectEis(mpsc::Sender<Result<OwnedFd>>),
     EnsureStream(u32, mpsc::Sender<Result<StreamTarget>>),
     Shutdown(mpsc::Sender<()>),
@@ -93,7 +99,8 @@ impl LinuxDesktopSession {
     }
 
     /// Reads current active displays from `org.gnome.Mutter.DisplayConfig.GetCurrentState`,
-    /// primary display first.
+    /// primary display first. In `--virtual-monitor` mode, ensures the virtual stream first
+    /// so zero-monitor headless GNOME hosts work cleanly.
     pub fn displays(&self) -> Result<Vec<LinuxDisplay>> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
@@ -104,11 +111,12 @@ impl LinuxDesktopSession {
             .map_err(|_| MediaError::Other("mutter-dbus thread dropped reply".into()))?
     }
 
-    /// Returns the active RemoteDesktop session object path (for clipboard D-Bus bridge).
-    pub fn remote_desktop_session_path(&self) -> Result<(String, bool)> {
+    /// Returns a cloned handle to the **owning** D-Bus connection, the active
+    /// RemoteDesktop session object path, and whether Mutter enabled clipboard.
+    pub fn remote_desktop_clipboard_handle(&self) -> Result<(Connection, String, bool)> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
-            .send(MutterCmd::RemoteDesktopSessionPath(reply_tx))
+            .send(MutterCmd::ClipboardHandle(reply_tx))
             .map_err(|_| MediaError::Other("mutter-dbus thread exited".into()))?;
         reply_rx
             .recv()
@@ -154,22 +162,27 @@ fn run_mutter_actor(use_virtual: bool, rx: mpsc::Receiver<MutterCmd>) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
             MutterCmd::Displays(reply) => {
-                let res = (|| {
-                    if display_conn.is_none() {
-                        display_conn = Some(Connection::session().map_err(|e| {
-                            MediaError::Other(format!("session D-Bus connect: {e}"))
-                        })?);
+                let res = if use_virtual {
+                    actor_virtual_displays(&mut state)
+                } else {
+                    let r = (|| {
+                        if display_conn.is_none() {
+                            display_conn = Some(Connection::session().map_err(|e| {
+                                MediaError::Other(format!("session D-Bus connect: {e}"))
+                            })?);
+                        }
+                        query_display_config(display_conn.as_ref().unwrap())
+                    })();
+                    if r.is_err() {
+                        display_conn = None;
                     }
-                    query_display_config(display_conn.as_ref().unwrap())
-                })();
-                if res.is_err() {
-                    display_conn = None;
-                }
+                    r
+                };
                 let _ = reply.send(res);
             }
-            MutterCmd::RemoteDesktopSessionPath(reply) => {
+            MutterCmd::ClipboardHandle(reply) => {
                 let res = ensure_session(&mut state)
-                    .map(|s| (s.rd_path.to_string(), s.clipboard_enabled));
+                    .map(|s| (s.conn.clone(), s.rd_path.to_string(), s.clipboard_enabled));
                 let _ = reply.send(res);
             }
             MutterCmd::ConnectEis(reply) => {
@@ -188,6 +201,22 @@ fn run_mutter_actor(use_virtual: bool, rx: mpsc::Receiver<MutterCmd>) {
         }
     }
     stop_session(&mut state);
+}
+
+fn actor_virtual_displays(state: &mut Option<SessionInner>) -> Result<Vec<LinuxDisplay>> {
+    let target = actor_ensure_stream(true, 0, state)?;
+    Ok(vec![LinuxDisplay {
+        display_id: 0,
+        connector: target.connector,
+        name: "Virtual Display".to_owned(),
+        origin_points: (0.0, 0.0),
+        size_points: (f64::from(target.width), f64::from(target.height)),
+        size_pixels: (target.width, target.height),
+        scale: 1.0,
+        refresh_hz: 60,
+        primary: true,
+        mapping_id: target.mapping_id,
+    }])
 }
 
 fn stop_session(state: &mut Option<SessionInner>) {
@@ -235,13 +264,17 @@ fn ensure_session<'a>(guard: &'a mut Option<SessionInner>) -> Result<&'a mut Ses
             .call("CreateSession", &(sc_props,))
             .map_err(|e| MediaError::Other(format!("ScreenCast.CreateSession: {e}")))?;
 
-        // Enable clipboard before Start() if supported (Mutter allows before/after Start).
-        let mut clip_props: HashMap<&str, Value<'_>> = HashMap::new();
-        let empty_mimes: Vec<String> = Vec::new();
-        clip_props.insert("mime-types", Value::from(empty_mimes));
-        let clipboard_enabled = rd_sess
-            .call::<_, _, ()>("EnableClipboard", &(clip_props,))
-            .is_ok();
+        // Enable clipboard before Start() with empty options (Mutter rejects bare `as` for
+        // `mime-types` because its GVariant format is `(as)`, and empty `{}` cleanly enables
+        // clipboard without claiming initial selection).
+        let clip_props: HashMap<&str, Value<'_>> = HashMap::new();
+        let clipboard_enabled = match rd_sess.call::<_, _, ()>("EnableClipboard", &(clip_props,)) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("[nexa-media/mutter] EnableClipboard before Start failed: {e}");
+                false
+            }
+        };
         drop(rd_sess);
         drop(rd_mgr);
         drop(sc_mgr);
@@ -283,12 +316,19 @@ fn actor_ensure_stream(
     guard: &mut Option<SessionInner>,
 ) -> Result<StreamTarget> {
     let sess = ensure_session(guard)?;
-    let displays = query_display_config(&sess.conn)?;
-    let disp = displays
-        .iter()
-        .find(|d| d.display_id == display_id)
-        .or_else(|| displays.first())
-        .cloned();
+
+    // In `--virtual-monitor` mode, skip DisplayConfig precondition so zero-monitor
+    // headless GNOME sessions work cleanly without failing before RecordVirtual.
+    let disp = if use_virtual {
+        None
+    } else {
+        let displays = query_display_config(&sess.conn)?;
+        displays
+            .iter()
+            .find(|d| d.display_id == display_id)
+            .or_else(|| displays.first())
+            .cloned()
+    };
 
     let key = if use_virtual || disp.is_none() {
         "__virtual__".to_owned()
@@ -328,7 +368,8 @@ fn actor_ensure_stream(
             .map_err(|e| MediaError::Other(format!("RecordMonitor({key}): {e}")))?
     };
 
-    // Subscribe to `PipeWireStreamAdded` BEFORE calling `Start()` so we never miss it.
+    // Subscribe to `PipeWireStreamAdded` BEFORE calling `Start()`, and receive it on a
+    // helper waiter thread with a real `recv_timeout` so `mutter-dbus` can never hang forever.
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface(IFACE_SC_STREAM)
@@ -338,8 +379,22 @@ fn actor_ensure_stream(
         .path(stream_path.as_str())
         .map_err(|e| MediaError::Other(format!("match rule path: {e}")))?
         .build();
-    let mut signals = MessageIterator::for_match_rule(rule, &sess.conn, Some(8))
+    let signals = MessageIterator::for_match_rule(rule, &sess.conn, Some(8))
         .map_err(|e| MediaError::Other(format!("subscribe PipeWireStreamAdded: {e}")))?;
+
+    let (sig_tx, sig_rx) = mpsc::channel::<u32>();
+    let _waiter = thread::Builder::new()
+        .name("mutter-pw-wait".into())
+        .spawn(move || {
+            for msg in signals {
+                if let Ok(msg) = msg
+                    && let Ok(id) = msg.body().deserialize::<u32>()
+                {
+                    let _ = sig_tx.send(id);
+                    break;
+                }
+            }
+        });
 
     let was_started = sess.started;
     if !sess.started {
@@ -353,49 +408,46 @@ fn actor_ensure_stream(
     let stream_proxy = Proxy::new(&sess.conn, BUS_SC, stream_path.as_str(), IFACE_SC_STREAM)
         .map_err(|e| MediaError::Other(format!("SC stream proxy: {e}")))?;
     if was_started {
-        // Streams added to an already-started ScreenCast session must be started explicitly.
         stream_proxy
             .call::<_, _, ()>("Start", &())
             .map_err(|e| MediaError::Other(format!("ScreenCast.Stream.Start: {e}")))?;
     } else {
-        // `RemoteDesktop.Session.Start` starts the coupled ScreenCast session and any
-        // streams recorded before it; calling Stream.Start is either a no-op or starts it
-        // on older Mutter versions.
         let _ = stream_proxy.call::<_, _, ()>("Start", &());
     }
 
-    // Wait up to 5 seconds for `PipeWireStreamAdded(u32)`.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut node_id = None;
-    while Instant::now() < deadline {
-        if let Some(Ok(msg)) = signals.next()
-            && let Ok(id) = msg.body().deserialize::<u32>()
-        {
-            node_id = Some(id);
-            break;
+    let node_id = match sig_rx.recv_timeout(STREAM_ADDED_TIMEOUT) {
+        Ok(id) => id,
+        Err(_) => {
+            let _ = stream_proxy.call::<_, _, ()>("Stop", &());
+            return Err(MediaError::Other(
+                "timed out waiting for PipeWireStreamAdded from Mutter".into(),
+            ));
         }
-    }
-    let node_id = node_id
-        .ok_or_else(|| MediaError::Other("timed out waiting for PipeWireStreamAdded".into()))?;
+    };
 
     let params: HashMap<String, OwnedValue> = stream_proxy
         .get_property("Parameters")
         .unwrap_or_default();
     drop(stream_proxy);
     drop(sc_sess);
-    drop(signals);
     let mapping_id = params
         .get("mapping-id")
         .and_then(|v| <&str>::try_from(v).ok())
         .unwrap_or_default()
         .to_owned();
 
-    let (width, height) = disp
-        .as_ref()
-        .map(|d| d.size_pixels)
+    let param_size = params
+        .get("size")
+        .and_then(|v| <(i32, i32)>::try_from(v.clone()).ok())
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .map(|(w, h)| (w as u32, h as u32));
+
+    let (width, height) = param_size
+        .or_else(|| disp.as_ref().map(|d| d.size_pixels))
         .unwrap_or((1920, 1080));
 
     let target = StreamTarget {
+        pipewire_fd: None,
         node_id,
         mapping_id,
         connector: key.clone(),
@@ -450,15 +502,46 @@ type DisplayState = (
     HashMap<String, OwnedValue>,
 );
 
+/// Computes effective pixel dimensions and logical stage points given physical
+/// mode `(pw, ph)`, Mutter `transform`, `scale`, and `layout_mode` (`1`=logical, `2`=physical).
+pub(crate) fn resolve_monitor_geometry(
+    pw: u32,
+    ph: u32,
+    scale: f64,
+    transform: u32,
+    layout_mode: u32,
+) -> ((u32, u32), (f64, f64)) {
+    // Mutter transforms 1 (90), 3 (270), 5 (flipped-90), 7 (flipped-270) swap width and height.
+    let (rot_w, rot_h) = if matches!(transform, 1 | 3 | 5 | 7) {
+        (ph, pw)
+    } else {
+        (pw, ph)
+    };
+    let s = if scale > 0.1 { scale } else { 1.0 };
+    // layout_mode == 2 is physical (default GNOME without scale-monitor-framebuffer):
+    // stage coordinates equal physical pixels; layout_mode == 1 is logical (divided by scale).
+    let size_points = if layout_mode == 2 {
+        (f64::from(rot_w), f64::from(rot_h))
+    } else {
+        (f64::from(rot_w) / s, f64::from(rot_h) / s)
+    };
+    ((rot_w, rot_h), size_points)
+}
+
 fn query_display_config(conn: &Connection) -> Result<Vec<LinuxDisplay>> {
     let proxy = Proxy::new(conn, BUS_DISPLAY, PATH_DISPLAY, BUS_DISPLAY)
         .map_err(|e| MediaError::Other(format!("DisplayConfig proxy: {e}")))?;
-    let (_serial, monitors, logicals, _props): DisplayState = proxy
+    let (_serial, monitors, logicals, props): DisplayState = proxy
         .call("GetCurrentState", &())
         .map_err(|e| MediaError::Other(format!("DisplayConfig.GetCurrentState: {e}")))?;
 
+    let layout_mode = props
+        .get("layout-mode")
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(1);
+
     let mut mon_map: HashMap<String, (u32, u32, u32, String)> = HashMap::new();
-    for ((connector, vendor, product, _serial), modes, props) in &monitors {
+    for ((connector, vendor, product, _serial), modes, mprops) in &monitors {
         let mut chosen = None;
         for m in modes {
             let is_cur = m
@@ -477,7 +560,7 @@ fn query_display_config(conn: &Connection) -> Result<Vec<LinuxDisplay>> {
             chosen = Some((m.1.max(1) as u32, m.2.max(1) as u32, m.3.round().max(1.0) as u32));
         }
         if let Some((w, h, hz)) = chosen {
-            let display_name = props
+            let display_name = mprops
                 .get("display-name")
                 .and_then(|v| <&str>::try_from(v).ok())
                 .map(|s| s.to_owned())
@@ -496,20 +579,23 @@ fn query_display_config(conn: &Connection) -> Result<Vec<LinuxDisplay>> {
     }
 
     let mut out = Vec::new();
-    for (x, y, scale, _transform, primary, members, _lprops) in &logicals {
+    for (x, y, scale, transform, primary, members, _lprops) in &logicals {
         for (connector, _, _, _) in members {
             if let Some((pw, ph, hz, name)) = mon_map.get(connector) {
                 let s = if *scale > 0.1 { *scale } else { 1.0 };
+                let (size_pixels, size_points) =
+                    resolve_monitor_geometry(*pw, *ph, s, *transform, layout_mode);
                 out.push(LinuxDisplay {
                     display_id: 0,
                     connector: connector.clone(),
                     name: name.clone(),
                     origin_points: (f64::from(*x), f64::from(*y)),
-                    size_points: (f64::from(*pw) / s, f64::from(*ph) / s),
-                    size_pixels: (*pw, *ph),
+                    size_points,
+                    size_pixels,
                     scale: s,
                     refresh_hz: *hz,
                     primary: *primary,
+                    mapping_id: String::new(),
                 });
             }
         }
@@ -522,7 +608,6 @@ fn query_display_config(conn: &Connection) -> Result<Vec<LinuxDisplay>> {
     }
 
     if out.is_empty() {
-        // Headless GNOME with 0 active logical monitors: report first known monitor or default.
         if let Some((connector, (pw, ph, hz, name))) = mon_map.into_iter().next() {
             out.push(LinuxDisplay {
                 display_id: 0,
@@ -534,6 +619,7 @@ fn query_display_config(conn: &Connection) -> Result<Vec<LinuxDisplay>> {
                 scale: 1.0,
                 refresh_hz: hz,
                 primary: true,
+                mapping_id: String::new(),
             });
         } else {
             return Err(MediaError::Unavailable(
@@ -542,4 +628,33 @@ fn query_display_config(conn: &Connection) -> Result<Vec<LinuxDisplay>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_config_geometry_honors_layout_mode_and_rotation() {
+        // Logical mode (layout-mode = 1), 2x scale, unrotated.
+        assert_eq!(
+            resolve_monitor_geometry(3840, 2160, 2.0, 0, 1),
+            ((3840, 2160), (1920.0, 1080.0))
+        );
+        // Physical mode (layout-mode = 2), 2x scale, unrotated: stage coords are physical pixels.
+        assert_eq!(
+            resolve_monitor_geometry(3840, 2160, 2.0, 0, 2),
+            ((3840, 2160), (3840.0, 2160.0))
+        );
+        // Rotated 90 deg (transform = 1), logical mode, 1.5x fractional scale.
+        assert_eq!(
+            resolve_monitor_geometry(2560, 1440, 1.5, 1, 1),
+            ((1440, 2560), (960.0, 2560.0 / 1.5))
+        );
+        // Flipped-270 deg (transform = 7), physical mode.
+        assert_eq!(
+            resolve_monitor_geometry(1920, 1080, 2.0, 7, 2),
+            ((1080, 1920), (1080.0, 1920.0))
+        );
+    }
 }

@@ -14,3 +14,11 @@ fingerprint in `src/certificate.rs` is SHA-256 from `sha2` instead of aws-lc. No
 in the sources is changed; upstream's tests, lints config and agent notes are left out.
 
 Drop this patch once str0m's pure-Rust crypto no longer pulls in aws-lc.
+
+## ffnvcodec (`dynlink_cuda.h`, `nvEncodeAPI.h`)
+
+Minimal NVIDIA Video Codec SDK / FFmpeg `nv-codec-headers` C headers used by
+`crates/nexa-media/src/linux/nvenc_shim.c` to load `libcuda.so.1` and
+`libnvidia-encode.so.1` via `dlopen` at runtime with no compile-time or link-time
+NVIDIA SDK dependency. Licensed under the MIT License (see the copyright header
+at the top of each file).

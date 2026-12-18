@@ -722,6 +722,7 @@ async fn host_built(
             password,
             // Most tests here choose what the dialog grants, so the code asks.
             code_asks,
+            allow_terminal: true,
             listen,
             device_name: "fake host".into(),
             os,

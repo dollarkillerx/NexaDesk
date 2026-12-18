@@ -673,10 +673,13 @@ pub async fn host_handshake_from(
     let mut perms = match (&decision, &answer) {
         (_, Some(a)) => a.perms.clone(),
         (AccessDecision::Allow { perms }, None) => perms.clone(),
-        // By a secret: everything a person at the host could grant, the command line
-        // too, as in a browser. (A first contact's proposal is view-only, which left
-        // the owner unable to use the mouse.)
-        (AccessDecision::NeedsConsent(_), None) if by_secret => owner_perms(),
+        // By a secret: everything a person at the host could grant, subject to
+        // `policy.allow_terminal` (disabled in `--consent unattended`).
+        (AccessDecision::NeedsConsent(_), None) if by_secret => {
+            let mut p = owner_perms();
+            p.terminal &= cfg.policy.allow_terminal;
+            p
+        }
         _ => unreachable!("every other decision returned above or produced an answer"),
     };
     perms.input &= (cfg.input_available)();

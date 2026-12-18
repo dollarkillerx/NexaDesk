@@ -18,9 +18,8 @@ use nexa_wire::control::{Caps, Os};
 pub const OS: Os = Os::Windows;
 
 /// The fixed password's Argon2id verifier, encrypted for this Windows user (DPAPI).
-pub fn password_store() -> Box<dyn KeyStore> {
-    let dir = default_data_dir().unwrap_or_else(|_| PathBuf::from("."));
-    Box::new(FileKeyStore::new(dir.join("host-password")))
+pub fn password_store(data_dir: &Path) -> Box<dyn KeyStore> {
+    Box::new(FileKeyStore::new(data_dir.join("host-password")))
 }
 
 /// This device's key, encrypted for this Windows user (DPAPI).

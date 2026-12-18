@@ -35,6 +35,9 @@ pub struct AccessPolicy {
     /// lets in with everything, as the fixed password does; only a request with no
     /// secret asks.
     pub code_asks: bool,
+    /// Whether a secret login (fixed password or one-time code) may automatically grant
+    /// remote shell (`terminal`) access. On by default; disabled in `--consent unattended`.
+    pub allow_terminal: bool,
 }
 
 impl Default for AccessPolicy {
@@ -43,6 +46,7 @@ impl Default for AccessPolicy {
             password_enabled: true,
             save_password_pairing: true,
             code_asks: false,
+            allow_terminal: true,
         }
     }
 }

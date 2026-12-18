@@ -16,7 +16,7 @@ use nexa_wire::control::{Caps, FocusContext, Os};
 pub const OS: Os = Os::Macos;
 
 /// Where the fixed password's Argon2id verifier is kept: never the password itself.
-pub fn password_store() -> Box<dyn KeyStore> {
+pub fn password_store(_data_dir: &Path) -> Box<dyn KeyStore> {
     Box::new(KeychainStore::new("app.nexadesk", "host-password"))
 }
 

@@ -57,6 +57,7 @@ async fn main() {
             password: None,
             // The app's tests answer its dialog, so the code asks.
             code_asks: true,
+            allow_terminal: true,
             listen: "127.0.0.1:0".parse().unwrap(),
             device_name: "fake host".into(),
             os: Os::Macos,

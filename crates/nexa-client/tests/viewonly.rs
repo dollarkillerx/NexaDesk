@@ -165,6 +165,7 @@ async fn view_only_real_pipeline_on_loopback() {
             password: None,
             // The tests here choose what the dialog grants, so the code asks.
             code_asks: true,
+            allow_terminal: true,
             listen: "127.0.0.1:0".parse().unwrap(),
             device_name: "view-only test".into(),
             os: Os::Macos,
