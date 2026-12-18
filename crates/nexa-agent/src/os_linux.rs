@@ -146,7 +146,7 @@ pub fn check_permissions() -> Result<(), String> {
     let cfg = broker_config();
     let probe = probe_live(&cfg);
     match select_broker_kind(&probe) {
-        BrokerChoice::MutterDirect | BrokerChoice::Portal => Ok(()),
+        BrokerChoice::MutterDirect | BrokerChoice::Portal | BrokerChoice::ExtWayland => Ok(()),
         BrokerChoice::Unsupported { reason, fix } => Err(format!("{reason}\n  fix: {fix}")),
     }
 }
@@ -208,6 +208,28 @@ pub fn run_doctor(data_dir: &Path, unattended: bool, virtual_monitor: bool) -> R
                 ),
             },
         ),
+        BrokerChoice::ExtWayland => {
+            report.push(
+                "broker",
+                CheckStatus::Ok {
+                    detail: format!(
+                        "ext-wayland (ext-image-copy-capture-v1, data_control={}, libei_socket={})",
+                        bprobe.ext_wayland_data_control_available,
+                        bprobe.ext_wayland_libei_available
+                    ),
+                },
+            );
+            if !bprobe.ext_wayland_libei_available {
+                report.push(
+                    "input-eis",
+                    CheckStatus::Degraded {
+                        reason: "LIBEI_SOCKET is not set for ext-wayland session".into(),
+                        impact: "Session runs in honest view-only mode (capture + clipboard work; keyboard/mouse injection disabled).".into(),
+                        fix: "Run inside a compositor/EIS bridge exposing LIBEI_SOCKET, or use GNOME/KDE Plasma 6 with xdg-desktop-portal RemoteDesktop v2.".into(),
+                    },
+                );
+            }
+        }
         BrokerChoice::Unsupported { reason, fix } => {
             report.push("broker", CheckStatus::Unsupported { reason, fix });
         }
@@ -260,6 +282,28 @@ pub fn run_doctor(data_dir: &Path, unattended: bool, virtual_monitor: bool) -> R
             },
         );
     }
+
+    // Informational Vulkan Video readiness probe (`dlopen libvulkan.so.1`, zero hard link)
+    let vk = nexa_media::linux::probe_vulkan_video();
+    let vk_detail = if !vk.loader_present {
+        vk.note
+            .unwrap_or_else(|| "libvulkan.so.1 not installed".into())
+    } else if vk.devices.is_empty() {
+        vk.note
+            .unwrap_or_else(|| "no Vulkan physical devices found".into())
+    } else {
+        vk.devices
+            .iter()
+            .map(|d| d.summary())
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    report.push(
+        "vulkan-video",
+        CheckStatus::Ok {
+            detail: format!("readiness probe (informational; NVENC/VA-API active): {vk_detail}"),
+        },
+    );
 
     // PipeWire system audio availability (gracefully degrades without blocking video)
     match nexa_media::linux::probe_audio_available() {

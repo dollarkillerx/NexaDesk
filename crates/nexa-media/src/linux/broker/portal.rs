@@ -22,7 +22,7 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 use super::{
     BrokerConfig, BrokerKind, ClipboardChannel, LinuxDisplay, RestoreTokenStore, SessionBroker,
-    StreamTarget,
+    StreamBackend, StreamTarget,
 };
 use crate::{MediaError, Result};
 
@@ -565,8 +565,10 @@ pub(crate) fn parse_portal_streams(
         });
 
         targets.push(StreamTarget {
-            pipewire_fd: pipewire_fd.clone(),
-            node_id,
+            backend: StreamBackend::PipeWire {
+                pipewire_fd: pipewire_fd.clone(),
+                node_id,
+            },
             mapping_id,
             connector,
             width: w_u,
@@ -658,7 +660,10 @@ mod tests {
         assert_eq!(displays[0].size_points, (2560.0, 1440.0));
         assert_eq!(displays[0].mapping_id, "eis-map-2");
         assert_eq!(displays[0].connector, "DP-2");
-        assert_eq!(targets[0].node_id, 77);
+        assert!(matches!(
+            targets[0].backend,
+            StreamBackend::PipeWire { node_id: 77, .. }
+        ));
         assert_eq!(targets[0].mapping_id, "eis-map-2");
     }
 }

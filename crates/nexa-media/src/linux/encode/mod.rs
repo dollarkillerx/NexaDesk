@@ -19,10 +19,12 @@ pub mod nvenc;
 pub mod openh264;
 pub mod vaapi;
 pub mod vaapi_headers;
+pub mod vulkan_probe;
 
 pub use nvenc::{NvencEncoder, NvencProbeResult};
 pub use openh264::{OPENH264_MAX_FPS, OPENH264_MAX_HEIGHT, OPENH264_MAX_WIDTH, OpenH264Encoder};
 pub use vaapi::{VaapiEncoder, VaapiNode, VaapiProbeResult};
+pub use vulkan_probe::{VulkanVideoDevice, VulkanVideoProbe, probe_vulkan_video};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncoderKind {

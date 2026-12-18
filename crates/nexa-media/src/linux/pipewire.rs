@@ -22,7 +22,7 @@ use crate::{
     frame::{BgraFrame, FrameBuf, FramePool, GpuSurfaceOps},
 };
 
-use super::broker::{SessionBroker, StreamTarget};
+use super::broker::{SessionBroker, StreamBackend, StreamTarget};
 use super::dmabuf::{DmaBufDecision, EglCudaImporter, SyncTimelineInfo, decide_dmabuf_mode};
 use super::encode::{EncoderKind, probe_report};
 
@@ -94,7 +94,7 @@ impl CursorSource for LinuxCursorSource {
 }
 
 #[derive(Clone)]
-enum PictureSurface {
+pub(crate) enum PictureSurface {
     Bgra(Arc<BgraFrame>),
     Gpu(Arc<dyn GpuSurfaceOps>),
 }
@@ -109,12 +109,12 @@ impl PictureSurface {
 }
 
 #[derive(Clone)]
-struct CapturedPicture {
-    seq: u64,
-    surface: PictureSurface,
-    captured_at: Instant,
-    dirty: Vec<Rect>,
-    cursor: SharedCursor,
+pub(crate) struct CapturedPicture {
+    pub(crate) seq: u64,
+    pub(crate) surface: PictureSurface,
+    pub(crate) captured_at: Instant,
+    pub(crate) dirty: Vec<Rect>,
+    pub(crate) cursor: SharedCursor,
 }
 
 struct PwSource {
@@ -125,7 +125,7 @@ struct PwSource {
     info: StreamTarget,
 }
 
-enum PwEvent {
+pub(crate) enum PwEvent {
     Picture(CapturedPicture),
     Pointer,
     Lost,
@@ -134,26 +134,59 @@ enum PwEvent {
 impl PwSource {
     fn open(target: StreamTarget, cursor_hub: CursorHub) -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<PwEvent>(2);
-        let (quit_tx, quit_rx) = pipewire::channel::channel::<()>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let node_id = target.node_id;
         let info = target.clone();
-
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
-        let pw_fd = target.pipewire_fd.clone();
-        let thread = thread::Builder::new()
-            .name(format!("pw-vid-{node_id}"))
-            .spawn(move || {
-                run_video_loop(node_id, pw_fd, tx, quit_rx, stop_bg, cursor_hub, ready_tx);
-            })
-            .map_err(|e| MediaError::Other(format!("spawn pw-vid: {e}")))?;
 
-        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        let (quit, thread) = match target.backend {
+            StreamBackend::PipeWire {
+                pipewire_fd,
+                node_id,
+            } => {
+                let (quit_tx, quit_rx) = pipewire::channel::channel::<()>();
+                let thread = thread::Builder::new()
+                    .name(format!("pw-vid-{node_id}"))
+                    .spawn(move || {
+                        run_video_loop(
+                            node_id,
+                            pipewire_fd,
+                            tx,
+                            quit_rx,
+                            stop_bg,
+                            cursor_hub,
+                            ready_tx,
+                        );
+                    })
+                    .map_err(|e| MediaError::Other(format!("spawn pw-vid: {e}")))?;
+                (Some(quit_tx), thread)
+            }
+            StreamBackend::ExtWayland {
+                wayland_display,
+                output_name,
+            } => {
+                let thread = thread::Builder::new()
+                    .name(format!("ext-vid-{output_name}"))
+                    .spawn(move || {
+                        super::ext_capture::run_ext_capture_loop(
+                            wayland_display,
+                            output_name,
+                            tx,
+                            stop_bg,
+                            cursor_hub,
+                            ready_tx,
+                        );
+                    })
+                    .map_err(|e| MediaError::Other(format!("spawn ext-vid: {e}")))?;
+                (None, thread)
+            }
+        };
+
+        match ready_rx.recv_timeout(Duration::from_secs(6)) {
             Ok(Ok(())) => Ok(Self {
                 rx,
                 stop,
-                quit: Some(quit_tx),
+                quit,
                 thread: Some(thread),
                 info,
             }),
@@ -163,9 +196,11 @@ impl PwSource {
             }
             Err(_) => {
                 stop.store(true, Relaxed);
-                let _ = quit_tx.send(());
+                if let Some(q) = quit {
+                    let _ = q.send(());
+                }
                 let _ = thread.join();
-                Err(MediaError::Other("PipeWire video stream init timed out".into()))
+                Err(MediaError::Other("Linux video capture stream init timed out".into()))
             }
         }
     }

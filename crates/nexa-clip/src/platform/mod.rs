@@ -4,6 +4,8 @@
 pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+pub(crate) mod ext_data_control;
 #[cfg(windows)]
 pub mod windows;
 #[cfg(windows)]
