@@ -1967,6 +1967,7 @@ dependencies = [
  "nexa-turn",
  "nexa-web-page",
  "nexa-wire",
+ "png",
  "rcgen",
  "rustls",
  "serde",

@@ -28,6 +28,7 @@ mod display;
 mod http;
 mod input;
 mod media;
+mod refine;
 mod rtc;
 mod session;
 #[cfg(test)]
