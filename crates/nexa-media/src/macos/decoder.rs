@@ -14,9 +14,11 @@ use objc2_core_media::{
 use objc2_core_video::{
     CVImageBuffer, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
     kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
 };
 use objc2_video_toolbox::{
     VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord, VTDecompressionSession,
+    kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
 };
 
 use super::bitstream::{self, NalCodec, ParameterSets};
@@ -37,6 +39,8 @@ pub enum DecoderOutput {
     Display,
     /// `420v` buffers that can be read from the CPU, for tests.
     CpuReadable420v,
+    /// Strictly hardware-accelerated `444v` output for verifying HEVC Main 4:4:4 decode.
+    ProbeHardware444v,
 }
 
 struct DecodeResult {
@@ -153,10 +157,11 @@ impl VtDecoder {
             return Ok(());
         }
         let format = self.create_format(&sets)?;
+        let is_yuv444 = self.nal == NalCodec::Hevc && sets.is_hevc_yuv444();
         // Tear down first: the old session owns references to its surfaces.
         self.session = None;
         *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let session = unsafe { create_session(&format, self.output, Arc::as_ptr(&self.slot))? };
+        let session = unsafe { create_session(&format, self.output, is_yuv444, Arc::as_ptr(&self.slot))? };
         self.session = Some(Session { session, format, sets });
         Ok(())
     }
@@ -224,20 +229,48 @@ impl VtDecoder {
 unsafe fn create_session(
     format: &CMFormatDescription,
     output: DecoderOutput,
+    is_yuv444: bool,
     slot: *const OutputSlot,
 ) -> Result<CFRetained<VTDecompressionSession>> {
     // SAFETY: the record and attributes live across the call, which copies
     // them, and `slot` outlives the session per the caller.
     unsafe {
+        let decoder_spec = match output {
+            DecoderOutput::ProbeHardware444v => Some(cf_dict(&[(
+                kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+                CFBoolean::new(true).as_ref(),
+            )])),
+            _ => None,
+        };
         // On macOS the hardware decoder's own buffers are IOSurfaces Metal can use.
-        // On iOS they are asked for, as for the CPU: the Simulator's software decoder
-        // otherwise hands out buffers CVMetalTextureCache can not map (-6660).
+        // On iOS they are asked for, matching the stream's chroma (`444v` for HEVC 4:4:4,
+        // `420v` for 4:2:0) so CVMetalTextureCache can map both without downsampling 4:4:4.
         let attrs = match output {
             DecoderOutput::Display if cfg!(target_os = "macos") => None,
-            DecoderOutput::Display | DecoderOutput::CpuReadable420v => Some(cf_dict(&[
+            DecoderOutput::Display => {
+                let fmt = if is_yuv444 {
+                    kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+                } else {
+                    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                };
+                Some(cf_dict(&[
+                    (kCVPixelBufferPixelFormatTypeKey, &number_i64(fmt as i64)),
+                    (kCVPixelBufferIOSurfacePropertiesKey, cf_dict(&[]).as_ref()),
+                    (kCVPixelBufferMetalCompatibilityKey, CFBoolean::new(true).as_ref()),
+                ]))
+            }
+            DecoderOutput::CpuReadable420v => Some(cf_dict(&[
                 (
                     kCVPixelBufferPixelFormatTypeKey,
                     &number_i64(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i64),
+                ),
+                (kCVPixelBufferIOSurfacePropertiesKey, cf_dict(&[]).as_ref()),
+                (kCVPixelBufferMetalCompatibilityKey, CFBoolean::new(true).as_ref()),
+            ])),
+            DecoderOutput::ProbeHardware444v => Some(cf_dict(&[
+                (
+                    kCVPixelBufferPixelFormatTypeKey,
+                    &number_i64(kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange as i64),
                 ),
                 (kCVPixelBufferIOSurfacePropertiesKey, cf_dict(&[]).as_ref()),
                 (kCVPixelBufferMetalCompatibilityKey, CFBoolean::new(true).as_ref()),
@@ -253,7 +286,7 @@ unsafe fn create_session(
             VTDecompressionSession::create(
                 None,
                 format,
-                None,
+                decoder_spec.as_deref(),
                 attrs.as_deref(),
                 &record,
                 NonNull::from(&mut raw),

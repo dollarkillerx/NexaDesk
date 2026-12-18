@@ -42,6 +42,7 @@ use objc2_core_video::{
     kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
     kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
 };
 
 use crate::{CpuFrame, MediaError, Result};
@@ -113,6 +114,45 @@ impl PixelBuffer {
         let f = self.pixel_format();
         f == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             || f == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            || f == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+    }
+
+    /// Verifies that a decoded `444v` pixel buffer preserves full-resolution 1-pixel
+    /// alternating red/blue vertical stripes in its CbCr chroma plane (proving true
+    /// 4:4:4 hardware decode rather than silent downsampling to 4:2:0).
+    pub(crate) fn verify_444_chroma_stripes(&self) -> bool {
+        if self.pixel_format() != kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange {
+            return false;
+        }
+        let lock = CVPixelBufferLockFlags::ReadOnly;
+        // SAFETY: format checked above; plane 1 is interleaved CbCr at full resolution.
+        unsafe {
+            if CVPixelBufferLockBaseAddress(&self.0, lock) != 0 {
+                return false;
+            }
+            let y_w = CVPixelBufferGetWidthOfPlane(&self.0, 0);
+            let y_h = CVPixelBufferGetHeightOfPlane(&self.0, 0);
+            let c_w = CVPixelBufferGetWidthOfPlane(&self.0, 1);
+            let c_h = CVPixelBufferGetHeightOfPlane(&self.0, 1);
+            let c_stride = CVPixelBufferGetBytesPerRowOfPlane(&self.0, 1);
+            let c_base = CVPixelBufferGetBaseAddressOfPlane(&self.0, 1) as *const u8;
+            let ok = if c_base.is_null() || c_w != y_w || c_h != y_h || c_w < 64 || c_h < 64 || c_stride < c_w * 2 {
+                false
+            } else {
+                let row = std::slice::from_raw_parts(c_base.add((c_h / 2) * c_stride), c_w * 2);
+                let mut sum_diff = 0u64;
+                let mut count = 0u64;
+                for x in (16..(c_w - 16)).step_by(2) {
+                    let cr0 = row[x * 2 + 1];
+                    let cr1 = row[(x + 1) * 2 + 1];
+                    sum_diff += u64::from(cr0.abs_diff(cr1));
+                    count += 1;
+                }
+                count > 0 && (sum_diff / count) >= 60
+            };
+            CVPixelBufferUnlockBaseAddress(&self.0, lock);
+            ok
+        }
     }
 
     /// Every `step`-th luma sample in both directions, or `None` if the buffer is
@@ -292,6 +332,32 @@ impl Nv12Pool {
             }
         })?;
         Ok(pb)
+    }
+}
+
+pub(crate) const HEVC_444_FIXTURE: &[u8] = include_bytes!("hevc444_fixture.bin");
+
+/// Probes hardware HEVC Main 4:4:4 decode using the embedded 160x128 vertical-stripe
+/// Annex-B fixture, requiring hardware acceleration and verifying full-resolution chroma.
+pub(crate) fn probe_hevc_444_hw_decode() -> bool {
+    use nexa_wire::control::Codec;
+    use objc2_core_media::kCMVideoCodecType_HEVC;
+    use objc2_video_toolbox::VTIsHardwareDecodeSupported;
+    use crate::{Decoder, FrameMeta, NativeImage};
+
+    // SAFETY: plain codec capability query.
+    if !unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) } {
+        return false;
+    }
+    let Ok(mut decoder) = VtDecoder::new(Codec::Hevc, DecoderOutput::ProbeHardware444v) else {
+        return false;
+    };
+    let Ok(frame) = decoder.decode(HEVC_444_FIXTURE, FrameMeta { frame_id: 0, capture_ts_us: 0 }) else {
+        return false;
+    };
+    match frame.image {
+        NativeImage::PixelBuffer(pb) => pb.verify_444_chroma_stripes(),
+        _ => false,
     }
 }
 

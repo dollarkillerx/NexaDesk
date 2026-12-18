@@ -6,6 +6,8 @@ use nexa_wire::control::{Caps, Chroma, Codec, CodecCap};
 use objc2_core_media::{CMVideoCodecType, kCMVideoCodecType_H264, kCMVideoCodecType_HEVC};
 use objc2_video_toolbox::VTIsHardwareDecodeSupported;
 
+use super::probe_hevc_444_hw_decode;
+
 /// Every iPhone and iPad with a hardware HEVC decoder plays 4K at 60 frames.
 const MAX_SIZE: (u32, u32) = (3840, 2160);
 /// A phone's panel shows at most 120; 60 keeps the host's encoder and the link
@@ -29,13 +31,23 @@ const SOFTWARE_SIZE: (u32, u32) = (1920, 1080);
 /// Hardware decode of HEVC and H.264, HEVC first (the host prefers the first); H.264
 /// in software when there is no hardware decoder at all.
 pub fn decode_caps() -> Caps {
-    let mut decode: Vec<CodecCap> = [
-        cap(Codec::Hevc, kCMVideoCodecType_HEVC),
-        cap(Codec::H264, kCMVideoCodecType_H264),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let mut decode: Vec<CodecCap> = Vec::new();
+    if probe_hevc_444_hw_decode() {
+        decode.push(CodecCap {
+            codec: Codec::Hevc as i32,
+            chroma: Chroma::Yuv444 as i32,
+            max_w: MAX_SIZE.0,
+            max_h: MAX_SIZE.1,
+        });
+    }
+    decode.extend(
+        [
+            cap(Codec::Hevc, kCMVideoCodecType_HEVC),
+            cap(Codec::H264, kCMVideoCodecType_H264),
+        ]
+        .into_iter()
+        .flatten(),
+    );
     if decode.is_empty() {
         decode.push(CodecCap {
             codec: Codec::H264 as i32,

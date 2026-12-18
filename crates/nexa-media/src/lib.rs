@@ -21,6 +21,10 @@ pub mod layout;
 pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(all(test, not(target_vendor = "apple")))]
+#[allow(dead_code)]
+#[path = "macos/bitstream.rs"]
+mod macos_bitstream_tests;
 #[cfg(any(windows, test))]
 mod resample;
 #[cfg(windows)]
