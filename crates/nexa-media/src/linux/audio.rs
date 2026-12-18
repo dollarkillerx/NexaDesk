@@ -94,11 +94,18 @@ impl AudioCapture for PipeWireAudioCapture {
                 captured_at: Instant::now(),
             })),
             Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => {
-                Err(MediaError::Other("PipeWire audio stream ended".into()))
-            }
+            Err(RecvTimeoutError::Disconnected) => Err(MediaError::Unavailable(
+                "PipeWire audio stream ended (no active audio sink)".into(),
+            )),
         }
     }
+}
+
+/// Non-intrusive check for PipeWire audio availability (used by `nexa-agent doctor`).
+pub fn probe_audio_available() -> Result<()> {
+    let cap = PipeWireAudioCapture::start()?;
+    drop(cap);
+    Ok(())
 }
 
 fn run_audio_loop(
@@ -109,15 +116,21 @@ fn run_audio_loop(
 ) {
     pipewire::init();
     let Ok(mainloop) = pipewire::main_loop::MainLoopRc::new(None) else {
-        let _ = ready.send(Err(MediaError::Other("pw MainLoop::new failed".into())));
+        let _ = ready.send(Err(MediaError::Unavailable(
+            "PipeWire audio unavailable: MainLoop::new failed".into(),
+        )));
         return;
     };
     let Ok(context) = pipewire::context::ContextBox::new(mainloop.loop_(), None) else {
-        let _ = ready.send(Err(MediaError::Other("pw Context::new failed".into())));
+        let _ = ready.send(Err(MediaError::Unavailable(
+            "PipeWire audio unavailable: Context::new failed".into(),
+        )));
         return;
     };
     let Ok(core) = context.connect(None) else {
-        let _ = ready.send(Err(MediaError::Other("pw Context::connect failed".into())));
+        let _ = ready.send(Err(MediaError::Unavailable(
+            "PipeWire audio unavailable: cannot connect to PipeWire daemon".into(),
+        )));
         return;
     };
 
@@ -129,12 +142,22 @@ fn run_audio_loop(
     };
 
     let Ok(stream) = pipewire::stream::StreamBox::new(&core, "nexadesk-audio", props) else {
-        let _ = ready.send(Err(MediaError::Other("pw Stream::new failed".into())));
+        let _ = ready.send(Err(MediaError::Unavailable(
+            "PipeWire audio unavailable: Stream::new failed".into(),
+        )));
         return;
     };
 
+    let loop_weak_err = mainloop.downgrade();
     let _listener = match stream
         .add_local_listener_with_user_data(())
+        .state_changed(move |_, _, _old, new| {
+            if matches!(new, pipewire::stream::StreamState::Error(_))
+                && let Some(ml) = loop_weak_err.upgrade()
+            {
+                ml.quit();
+            }
+        })
         .process(move |stream, _| {
             if stop.load(Relaxed) {
                 return;
@@ -200,7 +223,9 @@ fn run_audio_loop(
             | pipewire::stream::StreamFlags::RT_PROCESS,
         &mut params,
     ) {
-        let _ = ready.send(Err(MediaError::Other(format!("pw audio connect: {e}"))));
+        let _ = ready.send(Err(MediaError::Unavailable(format!(
+            "PipeWire audio connect failed: {e}"
+        ))));
         return;
     }
 

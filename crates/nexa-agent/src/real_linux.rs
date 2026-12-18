@@ -21,8 +21,8 @@ use nexa_input::{
 use nexa_media::{
     AudioCapture, AudioEncoder, CaptureConfig, Capturer, CursorSource, Encoder, EncoderConfig,
     linux::{
-        LinuxCaptureHub, LinuxCursorSource, LinuxDesktopSession, LinuxDisplay, NvencEncoder,
-        OpusEncoder, PipeWireAudioCapture,
+        ClipboardChannel, LinuxCaptureHub, LinuxCursorSource, LinuxDisplay, OpusEncoder,
+        PipeWireAudioCapture, SessionBroker, create_encoder,
     },
 };
 use nexa_session::{clip::ClipPlatform, input::InputSink};
@@ -30,7 +30,7 @@ use nexa_session::{clip::ClipPlatform, input::InputSink};
 use nexa_agent::{Platform, ScreenInfo};
 
 pub struct RealPlatform {
-    session: Arc<LinuxDesktopSession>,
+    broker: Arc<dyn SessionBroker>,
     capture: Arc<LinuxCaptureHub>,
     /// True once EIS handshake succeeded; false if EIS probe/connect failed.
     eis_available: Arc<AtomicBool>,
@@ -43,15 +43,26 @@ pub struct RealPlatform {
 }
 
 impl RealPlatform {
+    /// Creates a `RealPlatform` backed directly by `MutterDirectBroker` (useful for
+    /// tests and headless GNOME callers).
+    #[cfg(test)]
     pub fn new(use_virtual_monitor: bool) -> Self {
-        let session = LinuxDesktopSession::new(use_virtual_monitor);
-        let capture = LinuxCaptureHub::new(Arc::clone(&session));
+        Self::from_broker(nexa_media::linux::MutterDirectBroker::new(
+            use_virtual_monitor,
+        ))
+    }
+
+    /// Creates a `RealPlatform` backed by any [`SessionBroker`] (`MutterDirectBroker` or `PortalBroker`).
+    pub fn from_broker(broker: Arc<dyn SessionBroker>) -> Self {
+        let capture = LinuxCaptureHub::new(Arc::clone(&broker));
         let eis_available = Arc::new(AtomicBool::new(false));
         let eis_regions = Arc::new(Mutex::new(Vec::new()));
 
-        // Probe EIS availability up front so `input_available()` reflects real compositor state
-        // at handshake Accept time rather than blindly advertising input when EIS is broken.
-        if let Ok(fd) = session.connect_eis()
+        // Probe EIS availability up front for MutterDirect (zero dialogs) so `input_available()`
+        // reflects real compositor state at handshake Accept time. For PortalBroker we also probe
+        // once a session is started, or defer EIS probe until connect if portal requires consent.
+        if broker.kind() == nexa_media::linux::BrokerKind::MutterDirect
+            && let Ok(fd) = broker.connect_eis()
             && let Ok(mut inj) = Injector::from_eis_fd(fd)
         {
             let ready = inj.is_ready();
@@ -63,7 +74,7 @@ impl RealPlatform {
         }
 
         Self {
-            session,
+            broker,
             capture,
             eis_available,
             eis_regions,
@@ -218,7 +229,7 @@ impl Platform for RealPlatform {
     }
 
     fn displays(&self) -> Result<Vec<ScreenInfo>, String> {
-        let list = self.session.displays().map_err(|e| e.to_string())?;
+        let list = self.broker.displays().map_err(|e| e.to_string())?;
         let regs = self
             .eis_regions
             .lock()
@@ -246,16 +257,31 @@ impl Platform for RealPlatform {
     }
 
     fn encoder(&self, config: EncoderConfig) -> nexa_media::Result<Box<dyn Encoder>> {
-        let enc = NvencEncoder::new(config)?;
-        Ok(Box::new(enc))
+        create_encoder(config)
     }
 
     fn input_available(&self) -> bool {
-        self.eis_available.load(Relaxed)
+        if self.eis_available.load(Relaxed) {
+            return true;
+        }
+        // For PortalBroker, lazy-probe EIS once a portal session is active (e.g. after displays()).
+        if self.broker.kind() == nexa_media::linux::BrokerKind::Portal
+            && let Ok(fd) = self.broker.connect_eis()
+            && let Ok(mut inj) = Injector::from_eis_fd(fd)
+        {
+            let ready = inj.is_ready();
+            self.eis_available.store(ready, Relaxed);
+            let regs = inj.regions();
+            if !regs.is_empty() {
+                *self.eis_regions.lock().unwrap_or_else(|e| e.into_inner()) = regs;
+            }
+            return ready;
+        }
+        false
     }
 
     fn input_sink(&self) -> Result<Box<dyn InputSink>, String> {
-        let fd = self.session.connect_eis().map_err(|e| e.to_string())?;
+        let fd = self.broker.connect_eis().map_err(|e| e.to_string())?;
         let mut inj = Injector::from_eis_fd(fd)?;
         let ready = inj.is_ready();
         self.eis_available.store(ready, Relaxed);
@@ -273,15 +299,19 @@ impl Platform for RealPlatform {
     }
 
     fn clipboard(&self) -> Result<Box<dyn ClipPlatform>, String> {
-        let (conn, path, enabled) = self
-            .session
-            .remote_desktop_clipboard_handle()
-            .map_err(|e| e.to_string())?;
-        if !enabled {
-            return Err("Mutter RemoteDesktop clipboard is not enabled".into());
-        }
-        let board =
-            LinuxClipboard::new_mutter(conn, path).map_err(|e| format!("Linux clipboard: {e}"))?;
+        let board = match self.broker.clipboard_channel().map_err(|e| e.to_string())? {
+            ClipboardChannel::Mutter { conn, session_path } => {
+                LinuxClipboard::new_mutter(conn, session_path)
+                    .map_err(|e| format!("Mutter clipboard: {e}"))?
+            }
+            ClipboardChannel::Portal { conn, session_path } => {
+                LinuxClipboard::new_portal(conn, session_path)
+                    .map_err(|e| format!("Portal clipboard: {e}"))?
+            }
+            ClipboardChannel::None => {
+                return Err("RemoteDesktop clipboard is not enabled by this session broker".into());
+            }
+        };
         let shared = Arc::new(Mutex::new(board));
         *self.clipboard_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&shared));
         Ok(Box::new(SharedClipboard(shared)))

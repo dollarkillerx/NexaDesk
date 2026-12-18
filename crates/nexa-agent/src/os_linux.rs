@@ -13,18 +13,75 @@ use std::{
 
 use nexa_agent::{Agent, Platform};
 use nexa_auth::{FileKeyStore, KeyStore};
+use nexa_media::linux::{
+    BrokerChoice, BrokerConfig, RestoreTokenStore, open_broker, probe_live, select_broker_kind,
+};
 use nexa_wire::control::{Caps, Os};
 
 pub const OS: Os = Os::Linux;
 
-static USE_VIRTUAL_MONITOR: OnceLock<bool> = OnceLock::new();
-
-pub fn set_virtual_monitor(enabled: bool) {
-    let _ = USE_VIRTUAL_MONITOR.set(enabled);
+struct LinuxRuntimeContext {
+    virtual_monitor: bool,
+    unattended: bool,
+    data_dir: PathBuf,
 }
 
-pub fn use_virtual_monitor() -> bool {
-    USE_VIRTUAL_MONITOR.get().copied().unwrap_or(false)
+static RUNTIME_CTX: OnceLock<LinuxRuntimeContext> = OnceLock::new();
+
+pub fn set_runtime_context(virtual_monitor: bool, unattended: bool, data_dir: PathBuf) {
+    let _ = RUNTIME_CTX.set(LinuxRuntimeContext {
+        virtual_monitor,
+        unattended,
+        data_dir,
+    });
+}
+
+/// Persistent single-use rotating `restore_token` storage backed by `FileKeyStore` (`0600`).
+pub struct FileRestoreTokenStore {
+    store: FileKeyStore,
+}
+
+impl FileRestoreTokenStore {
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            store: FileKeyStore::new(data_dir.join("portal-restore-token")),
+        }
+    }
+}
+
+impl RestoreTokenStore for FileRestoreTokenStore {
+    fn load(&self) -> Option<String> {
+        let bytes = self.store.load().ok()??;
+        let text = String::from_utf8(bytes.to_vec()).ok()?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+
+    fn save(&self, token: &str) -> nexa_media::Result<()> {
+        self.store
+            .store(token.as_bytes())
+            .map_err(|e| nexa_media::MediaError::Other(format!("save portal restore_token: {e}")))
+    }
+
+    fn clear(&self) -> nexa_media::Result<()> {
+        self.store
+            .delete()
+            .map_err(|e| nexa_media::MediaError::Other(format!("clear portal restore_token: {e}")))
+    }
+}
+
+pub fn broker_config() -> BrokerConfig {
+    let mut cfg = BrokerConfig::default();
+    if let Some(ctx) = RUNTIME_CTX.get() {
+        cfg.use_virtual_monitor = ctx.virtual_monitor;
+        cfg.unattended = ctx.unattended;
+        cfg.restore_token_store = Some(Arc::new(FileRestoreTokenStore::new(&ctx.data_dir)));
+    }
+    cfg
 }
 
 /// The fixed password's Argon2id verifier (`0600` file inside `data_dir`).
@@ -86,33 +143,152 @@ pub fn local_names() -> Vec<String> {
 pub fn prepare() {}
 
 pub fn check_permissions() -> Result<(), String> {
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
-        && std::env::var_os("XDG_RUNTIME_DIR").is_none()
-    {
-        return Err(
-            "no user D-Bus session (set XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS)".into(),
-        );
+    let cfg = broker_config();
+    let probe = probe_live(&cfg);
+    match select_broker_kind(&probe) {
+        BrokerChoice::MutterDirect | BrokerChoice::Portal => Ok(()),
+        BrokerChoice::Unsupported { reason, fix } => Err(format!("{reason}\n  fix: {fix}")),
     }
-    Ok(())
 }
 
 pub fn caps() -> Caps {
-    let caps = nexa_media::linux::caps();
-    if caps.encode.is_empty() {
-        eprintln!("nexa-agent: warning: no hardware video encoder passed probe");
+    let report = nexa_media::linux::probe_report();
+    if report.caps.encode.is_empty() {
+        eprintln!("nexa-agent: warning: no video encoder passed probe");
+    } else if let Some(ref reason) = report.degraded_reason {
+        eprintln!(
+            "nexa-agent: DEGRADED video encoder={} ({} profile(s), max_fps={}): {reason}",
+            report.primary.as_str(),
+            report.caps.encode.len(),
+            report.caps.max_fps,
+        );
     } else {
         eprintln!(
-            "nexa-agent: Linux video encoder ready ({} codec profiles, rfi={}, max_fps={})",
-            caps.encode.len(),
-            caps.rfi,
-            caps.max_fps
+            "nexa-agent: Linux video encoder={} ({} codec profiles, cuda_pci={}, rfi={}, ltr={}, max_fps={})",
+            report.primary.as_str(),
+            report.caps.encode.len(),
+            report.selected_cuda_pci.as_deref().unwrap_or("n/a"),
+            report.caps.rfi,
+            report.caps.ltr,
+            report.caps.max_fps,
         );
     }
-    caps
+    report.caps
+}
+
+/// Full Linux desktop/GPU diagnostics (`nexa-agent doctor`).
+/// Never reads or prints any secret file contents.
+pub fn run_doctor(data_dir: &Path, unattended: bool, virtual_monitor: bool) -> Result<(), String> {
+    use nexa_media::preflight::{CheckStatus, run_basic};
+
+    let mut report = run_basic(Some(data_dir));
+
+    // Live D-Bus session broker check
+    let mut bcfg = BrokerConfig::default();
+    bcfg.unattended = unattended;
+    bcfg.use_virtual_monitor = virtual_monitor;
+    let bprobe = probe_live(&bcfg);
+    match select_broker_kind(&bprobe) {
+        BrokerChoice::MutterDirect => report.push(
+            "broker",
+            CheckStatus::Ok {
+                detail: format!(
+                    "mutter-direct (portal_rd={:?}, unattended={unattended})",
+                    bprobe.portal_rd_version
+                ),
+            },
+        ),
+        BrokerChoice::Portal => report.push(
+            "broker",
+            CheckStatus::Ok {
+                detail: format!(
+                    "xdg-desktop-portal (RemoteDesktop v{}, sandbox={})",
+                    bprobe.portal_rd_version.unwrap_or(0),
+                    bprobe.in_sandbox
+                ),
+            },
+        ),
+        BrokerChoice::Unsupported { reason, fix } => {
+            report.push("broker", CheckStatus::Unsupported { reason, fix });
+        }
+    }
+
+    // Encoder registry probe (NVENC -> OpenH264)
+    let enc = nexa_media::linux::probe_report();
+    if enc.caps.encode.is_empty() {
+        report.push(
+            "video-encoder",
+            CheckStatus::Unsupported {
+                reason: enc
+                    .degraded_reason
+                    .unwrap_or_else(|| "no video encoder passed 1-frame probe".into()),
+                fix: report.distro.hw_encode_hint(enc.drm_driver.as_deref()),
+            },
+        );
+    } else if enc.primary.is_hardware() {
+        report.push(
+            "video-encoder",
+            CheckStatus::Ok {
+                detail: format!(
+                    "{} ({} profiles, rfi={}, max_fps={}, cuda_pci={}, render_pci={})",
+                    enc.primary.as_str(),
+                    enc.caps.encode.len(),
+                    enc.caps.rfi,
+                    enc.caps.max_fps,
+                    enc.selected_cuda_pci.as_deref().unwrap_or("n/a"),
+                    enc.render_node_pci.as_deref().unwrap_or("n/a"),
+                ),
+            },
+        );
+    } else {
+        report.push(
+            "video-encoder",
+            CheckStatus::Degraded {
+                reason: enc
+                    .degraded_reason
+                    .unwrap_or_else(|| "running on CPU OpenH264 software fallback".into()),
+                impact: "Software H.264 capped at 1080p30; higher CPU usage than hardware encode."
+                    .into(),
+                fix: report.distro.hw_encode_hint(enc.drm_driver.as_deref()),
+            },
+        );
+    }
+
+    // PipeWire system audio availability (gracefully degrades without blocking video)
+    match nexa_media::linux::probe_audio_available() {
+        Ok(()) => report.push(
+            "audio",
+            CheckStatus::Ok {
+                detail: "PipeWire sink monitor available (48 kHz stereo -> Opus)".into(),
+            },
+        ),
+        Err(e) => report.push(
+            "audio",
+            CheckStatus::Degraded {
+                reason: format!("{e}"),
+                impact: "System audio streaming disabled; video and input still work normally."
+                    .into(),
+                fix: "Start PipeWire + WirePlumber user services (`systemctl --user enable --now pipewire wireplumber`) if audio streaming is desired.".into(),
+            },
+        ),
+    }
+
+    print!("{}", report.render());
+    if report.has_unsupported() {
+        Err("one or more required Linux host checks are unsupported (see above)".into())
+    } else {
+        Ok(())
+    }
 }
 
 pub fn platform() -> Arc<dyn Platform> {
-    Arc::new(crate::real::RealPlatform::new(use_virtual_monitor()))
+    let cfg = broker_config();
+    let broker = open_broker(cfg.clone()).unwrap_or_else(|e| {
+        eprintln!("nexa-agent: warning: broker selection failed ({e}); falling back to MutterDirect");
+        nexa_media::linux::MutterDirectBroker::new(cfg.use_virtual_monitor)
+    });
+    eprintln!("nexa-agent: Linux session broker = {}", broker.kind().as_str());
+    Arc::new(crate::real::RealPlatform::from_broker(broker))
 }
 
 pub async fn stop_signal() {

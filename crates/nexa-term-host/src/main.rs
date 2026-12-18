@@ -36,6 +36,7 @@ usage: nexa-term-host --signal <wss://server[:port]> [--signal-ca <pem>] [--data
        nexa-term-host set-password [--data-dir <dir>]     (the password on stdin)
        nexa-term-host clear-password [--data-dir <dir>]
        nexa-term-host reset-device-id [--data-dir <dir>]
+       nexa-term-host doctor [--data-dir <dir>]
 
   --signal     the nexa-signal server browsers open; this machine registers there and
                gets a device ID
@@ -61,6 +62,7 @@ fn main() {
         Some("clear-password") => data_dir_of(&args[1..])
             .and_then(|d| password_store(&d).delete().map_err(|e| e.to_string())),
         Some("reset-device-id") => data_dir_of(&args[1..]).and_then(|d| reset_device_id(&d)),
+        Some("doctor") => data_dir_of(&args[1..]).and_then(|d| run_doctor(&d)),
         Some("-h" | "--help") => {
             println!("{USAGE}");
             return;
@@ -125,6 +127,25 @@ fn set_password(dir: &std::path::Path) -> Result<(), String> {
         .map_err(|e| format!("saving the password: {e}"))?;
     println!("fixed password saved");
     Ok(())
+}
+
+fn run_doctor(dir: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let report = nexa_media::preflight::run_basic(Some(dir));
+        print!("{}", report.render());
+        println!("Note: nexa-term-host provides CLI-only shell access and requires no Wayland/PipeWire stack.");
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        println!(
+            "nexa-term-host doctor: running on {} (data dir: {})",
+            std::env::consts::OS,
+            dir.display()
+        );
+        Ok(())
+    }
 }
 
 fn reset_device_id(dir: &std::path::Path) -> Result<(), String> {

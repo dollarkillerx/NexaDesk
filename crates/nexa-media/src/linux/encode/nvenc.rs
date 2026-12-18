@@ -421,64 +421,118 @@ impl Encoder for NvencEncoder {
     }
 }
 
-/// Real-frame capability probe (§3.5): tries encoding one real frame per codec/chroma.
-pub fn probe_caps() -> Caps {
-    static PROBED: OnceLock<Caps> = OnceLock::new();
+#[derive(Clone, Debug)]
+pub struct NvencProbeResult {
+    pub caps: Caps,
+    pub selected_cuda_pci: Option<String>,
+    pub skip_reason: Option<String>,
+}
+
+/// Real-frame NVENC capability probe returning codecs, selected CUDA PCI bus ID,
+/// and exact skip reason if unavailable or failed.
+pub fn probe_detailed() -> NvencProbeResult {
+    static PROBED: OnceLock<NvencProbeResult> = OnceLock::new();
     PROBED
         .get_or_init(|| {
             let mut encode = Vec::new();
             let mut any_rfi = false;
-            if NvencEncoder::available() {
-                let sample = CapturedFrame {
-                    image: NativeImage::Bgra(std::sync::Arc::new(BgraFrame::from_vec(
-                        256,
-                        256,
-                        256 * 4,
-                        1,
-                        vec![0x80; 256 * 256 * 4],
-                    ))),
-                    captured_at: std::time::Instant::now(),
-                    dirty: Vec::new(),
+            let mut selected_cuda_pci: Option<String> = None;
+            let mut last_err: Option<String> = None;
+
+            if !NvencEncoder::available() {
+                return NvencProbeResult {
+                    caps: Caps {
+                        encode: Vec::new(),
+                        decode: Vec::new(),
+                        rfi: false,
+                        ltr: false,
+                        max_fps: 120,
+                    },
+                    selected_cuda_pci: None,
+                    skip_reason: Some(
+                        "libcuda.so.1 / libnvidia-encode.so.1 not loadable (no proprietary NVIDIA driver)"
+                            .into(),
+                    ),
                 };
-                let candidates = [
-                    (Codec::Hevc, Chroma::Yuv444),
-                    (Codec::Hevc, Chroma::Yuv420),
-                    (Codec::H264, Chroma::Yuv420),
-                ];
-                let mut out = Vec::new();
-                for (codec, chroma) in candidates {
-                    let cfg = EncoderConfig {
-                        codec,
-                        chroma,
-                        mode: Mode::Office,
-                        width: 256,
-                        height: 256,
-                        fps: 60,
-                        bitrate_bps: 4_000_000,
-                    };
-                    if let Ok(mut enc) = NvencEncoder::new(cfg)
-                        && enc
+            }
+
+            let sample = CapturedFrame {
+                image: NativeImage::Bgra(std::sync::Arc::new(BgraFrame::from_vec(
+                    256,
+                    256,
+                    256 * 4,
+                    1,
+                    vec![0x80; 256 * 256 * 4],
+                ))),
+                captured_at: std::time::Instant::now(),
+                dirty: Vec::new(),
+            };
+            let candidates = [
+                (Codec::Hevc, Chroma::Yuv444),
+                (Codec::Hevc, Chroma::Yuv420),
+                (Codec::H264, Chroma::Yuv420),
+            ];
+            let mut out = Vec::new();
+            for (codec, chroma) in candidates {
+                let cfg = EncoderConfig {
+                    codec,
+                    chroma,
+                    mode: Mode::Office,
+                    width: 256,
+                    height: 256,
+                    fps: 60,
+                    bitrate_bps: 4_000_000,
+                };
+                match NvencEncoder::new(cfg) {
+                    Ok(mut enc) => {
+                        if selected_cuda_pci.is_none() && !enc.pci_bus_id().is_empty() {
+                            selected_cuda_pci = Some(enc.pci_bus_id().to_owned());
+                        }
+                        if enc
                             .encode(&sample, 0, EncodeOpts { force_key: true }, &mut out)
                             .is_ok()
-                        && !out.is_empty()
-                    {
-                        any_rfi |= enc.caps().rfi;
-                        encode.push(CodecCap {
-                            codec: codec as i32,
-                            chroma: chroma as i32,
-                            max_w: 4096,
-                            max_h: 2304,
-                        });
+                            && !out.is_empty()
+                        {
+                            any_rfi |= enc.caps().rfi;
+                            encode.push(CodecCap {
+                                codec: codec as i32,
+                                chroma: chroma as i32,
+                                max_w: 4096,
+                                max_h: 2304,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(e.to_string());
                     }
                 }
             }
-            Caps {
-                encode,
-                decode: Vec::new(),
-                rfi: any_rfi,
-                ltr: false,
-                max_fps: 120,
+
+            let skip_reason = if encode.is_empty() {
+                Some(last_err.unwrap_or_else(|| {
+                    "NVENC libraries loaded but 1-frame encode probe produced no supported codec"
+                        .into()
+                }))
+            } else {
+                None
+            };
+
+            NvencProbeResult {
+                caps: Caps {
+                    encode,
+                    decode: Vec::new(),
+                    rfi: any_rfi,
+                    ltr: false,
+                    max_fps: 120,
+                },
+                selected_cuda_pci,
+                skip_reason,
             }
         })
         .clone()
+}
+
+/// Real-frame capability probe (§3.5): tries encoding one real frame per codec/chroma.
+pub fn probe_caps() -> Caps {
+    probe_detailed().caps
 }

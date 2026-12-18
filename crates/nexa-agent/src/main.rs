@@ -39,6 +39,8 @@ fn main() {
         Some("set-password") => return finish(set_password()),
         Some("clear-password") => return finish(clear_password()),
         Some("reset-device-id") => return finish(reset_device_id()),
+        #[cfg(target_os = "linux")]
+        Some("doctor") => return finish(run_linux_doctor()),
         #[cfg(windows)]
         Some("run-in-session") => return finish(run_in_session()),
         // Run by the agent itself: TIS wants a main thread, and the agent's is taken.
@@ -228,6 +230,40 @@ fn reset_device_id() -> Result<(), String> {
         .map_err(|e| format!("saving the new device ID: {e}"))
 }
 
+#[cfg(target_os = "linux")]
+fn run_linux_doctor() -> Result<(), String> {
+    let mut args = std::env::args().skip(2);
+    let mut data_dir = None;
+    let mut unattended = false;
+    let mut virtual_monitor = false;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--data-dir" => {
+                let v = args.next().ok_or("--data-dir needs a value")?;
+                data_dir = Some(std::path::PathBuf::from(v));
+            }
+            "--unattended" => unattended = true,
+            "--virtual-monitor" => virtual_monitor = true,
+            "-h" | "--help" => {
+                println!(
+                    "usage: nexa-agent doctor [--data-dir <dir>] [--unattended] [--virtual-monitor]"
+                );
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "unknown option {other}\nusage: nexa-agent doctor [--data-dir <dir>] [--unattended] [--virtual-monitor]"
+                ));
+            }
+        }
+    }
+    let dir = match data_dir {
+        Some(d) => d,
+        None => default_data_dir()?,
+    };
+    os::run_doctor(&dir, unattended, virtual_monitor)
+}
+
 /// The seed saved by `reset-device-id`, or none.
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn load_id_seed(dir: &std::path::Path) -> Vec<u8> {
@@ -304,7 +340,8 @@ const USAGE: &str = "usage: nexa-agent --listen <ip:port> [--name <device name>]
 \n\
        nexa-agent set-password [--data-dir <dir>]    read a fixed password from stdin and keep it\n\
        nexa-agent clear-password [--data-dir <dir>]  forget the fixed password\n\
-       nexa-agent reset-device-id [--data-dir <dir>] rotate the signaling device ID";
+       nexa-agent reset-device-id [--data-dir <dir>] rotate the signaling device ID\n\
+       nexa-agent doctor [--data-dir <dir>] [--unattended] [--virtual-monitor]  (Linux) diagnose desktop/GPU/audio readiness";
 
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -569,7 +606,11 @@ fn run() -> Result<(), String> {
 
     let args = parse_args()?;
     #[cfg(target_os = "linux")]
-    os::set_virtual_monitor(args.virtual_monitor);
+    os::set_runtime_context(
+        args.virtual_monitor,
+        args.consent == ConsentMode::Unattended,
+        args.data_dir.clone(),
+    );
     os::check_permissions()?;
 
     check_bind_exposure("--listen", args.listen, args.consent, args.allow_public_bind)?;

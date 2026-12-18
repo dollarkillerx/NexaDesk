@@ -1,32 +1,53 @@
 # Linux Desktop Host (`nexa-agent`)
 
-`nexa-agent` supports Linux Wayland desktops (GNOME Shell / Mutter) alongside macOS and
-Windows, implementing the same [`Platform`](../crates/nexa-agent/src/lib.rs) boundary with
-no cross-crate coupling between `nexa-media`, `nexa-input`, and `nexa-clip`.
+`nexa-agent` supports modern Linux Wayland desktops (interactive GNOME Wayland, KDE Plasma 6
+Wayland, Flatpak/Snap sandboxes, and headless GNOME) alongside macOS and Windows, implementing
+the same [`Platform`](../crates/nexa-agent/src/lib.rs) boundary with strict feature decoupling
+so `nexa-term-host` builds and runs on minimal CLI-only servers with **zero `libpipewire`
+dependency**.
+
+## Modern-Only Support Cutline
+
+| Environment | Broker / Binary | Notes |
+|---|---|---|
+| Interactive GNOME Wayland & KDE Plasma 6 Wayland | `PortalBroker` (`org.freedesktop.portal.RemoteDesktop` v2 + `ScreenCast` + `Clipboard` + `PersistMode=2`) | Registers fixed `app_id`, rotates & stores single-use `restore_token` (`0600`) on every `Start`, bounded dialog timeout. |
+| Headless / `--consent unattended` GNOME | `MutterDirectBroker` (`org.gnome.Mutter.RemoteDesktop` + `ScreenCast` + `DisplayConfig`) | Zero dialogs; `--consent unattended` explicitly rejects `PortalBroker` so headless hosts never hang. |
+| Flatpak / Snap Sandbox | `PortalBroker` only | Auto-detected; never accesses private compositor D-Bus. |
+| CLI-Only Headless Server | `nexa-term-host` | Zero PipeWire/Wayland runtime deps; `nexa-term-host doctor` runs PipeWire-free host checks. |
+| X11 (Xorg) | Unsupported | Fails fast with Wayland switch guidance. |
 
 ## Architecture
 
 | Subsystem | Implementation | Location |
 |---|---|---|
-| Session lifecycle & monitors | Process-level `LinuxDesktopSession` (`org.gnome.Mutter.RemoteDesktop`, `ScreenCast`, `DisplayConfig`) on a dedicated non-Tokio `mutter-dbus` thread | `crates/nexa-media/src/linux/mutter.rs` |
-| Screen capture | PipeWire (`pipewire` 0.10) shared via `nexa_media::fanout::Fanout`, `cursor-mode = 2` (Metadata) with per-stream damage tracking & software cursor compositing | `crates/nexa-media/src/linux/pipewire.rs` |
-| Hardware video encode | Runtime `dlopen` NVIDIA NVENC (`libcuda.so.1` + `libnvidia-encode.so.1`) supporting H.264 4:2:0, HEVC 4:2:0, HEVC 4:4:4 (`NV_ENC_BUFFER_FORMAT_ARGB`), dirty-row upload, dynamic bitrate reconfigure, and `NvEncInvalidateRefFrames` (RFI) | `crates/nexa-media/src/linux/nvenc.rs`, `nvenc_shim.c` |
-| Input injection | Pure-Rust `reis` 0.7 EIS client (`RemoteDesktop.Session.ConnectToEIS`) with `ei_keyboard`, `ei_pointer_absolute`, `ei_pointer`, `ei_button`, `ei_scroll`, `ei_text`, and held-key watchdog | `crates/nexa-input/src/platform/linux/mod.rs` |
-| Keymaps | Complete HID <-> Linux evdev table (`keytable.rs`) and `macos->linux` (terminal-aware), `windows->linux`, `linux->*` rules | `crates/nexa-input/src/keytable.rs`, `default_keymap.toml` |
-| Clipboard | Mutter `RemoteDesktop.Session` Selection D-Bus bridge (`SelectionOwnerChanged`, `SelectionTransfer`, `SelectionRead`/`Write`) | `crates/nexa-clip/src/platform/linux.rs` |
-| System audio | PipeWire audio monitor capture (48 kHz stereo `f32`) + `nexa-opus` (10 ms frames) | `crates/nexa-media/src/linux/audio.rs` |
-| Browser WebRTC | `str0m` 0.25 with automatic HEVC (H.265) / H.264 video negotiation, Opus desktop audio track, epoch-synchronized progressive 4:4:4 lossless PNG tile refinement (`refine` DataChannel + `<canvas>` overlay), app-limited BWE decay freeze, `ModeChanged` geometry resync, and bounded `--web-udp-range` | `crates/nexa-web/src/{rtc.rs,media.rs,refine.rs,session.rs}`, `crates/nexa-web-page/web/refine.js` |
-| Apple 4:4:4 decode | Embedded 160x128 HEVC Main 4:4:4 Annex-B vertical-stripe fixture (`hevc444_fixture.bin`), hardware-required `444v` probe with chroma-contrast verification, iOS dynamic `444v`/`420v` output, and `PROBE_VERSION = 2` cache invalidation | `crates/nexa-media/src/macos/{mod.rs,bitstream.rs,decoder.rs,caps.rs,decode_caps.rs}` |
+| Session brokers | Unified `SessionBroker` trait (`PortalBroker` + `MutterDirectBroker`), deterministic `select_broker_kind`, rotating `restore_token` (`FileKeyStore` `0600`) | `crates/nexa-media/src/linux/broker/{mod.rs,mutter.rs,portal.rs}` |
+| Screen capture | PipeWire (`pipewire` 0.10) shared via `Fanout`, bounded `FramePool`, monotonic `seq` 3-way damage rule, per-Feed cursor dirty rects, `cursor-mode` Metadata | `crates/nexa-media/src/linux/pipewire.rs`, `crates/nexa-media/src/frame.rs` |
+| Video encode registry | `EncoderRegistry` 1-frame real probe + Linux `caps.json` cache (`render_node_pci`, `selected_cuda_pci`, driver versions, `PROBE_VERSION=3`): (1) `dlopen` NVIDIA NVENC (`HEVC 4:4:4/4:2:0`, `H.264`, RFI, PCI selection); (2) `[Phase 2]` `VaapiBackend`; (3) BSD-2-Clause `OpenH264Encoder` CPU fallback (`H.264 4:2:0` @ 1080p30 + LTR) | `crates/nexa-media/src/linux/encode/{mod.rs,nvenc.rs,openh264.rs}`, `nvenc_shim.c` |
+| Input injection | Pure-Rust `reis` 0.7 EIS client with `ei_device` v2 region geometry refinement, `libxkbcommon` reverse keymap lookup (`keysym -> (keycode, level)`), `ei_text` when available, dedicated synthetic clipboard slot for unmappable Unicode/CJK (no auto-`Ctrl+V` clobbering), and honest `input_available()` | `crates/nexa-input/src/platform/linux/mod.rs` |
+| Clipboard | Shared-peer D-Bus Selection bridge for both Mutter `RemoteDesktop.Session` and `org.freedesktop.portal.Clipboard`, non-blocking pipe handling, sensitive MIME suppression (`x-kde-passwordManagerHint` etc.) before read, and isolated synthetic text slot | `crates/nexa-clip/src/platform/linux.rs` |
+| System audio | PipeWire audio monitor capture (48 kHz stereo `f32`) + `nexa-opus` (10 ms frames); degrades gracefully to `AudioUnavailable` without blocking video | `crates/nexa-media/src/linux/audio.rs` |
+| Diagnostics (`doctor`) | PipeWire-free `nexa_media::preflight` (`/etc/os-release` distro-aware hints, `/dev/dri/renderD*` permissions, `0700`/`0600` storage hygiene with strict zero-secret-read redaction) exposed in `nexa-term-host doctor` and extended with live broker/GPU/audio probes in `nexa-agent doctor` | `crates/nexa-media/src/preflight.rs`, `crates/nexa-agent/src/os_linux.rs` |
+| Browser WebRTC | `str0m` 0.25 with automatic HEVC (H.265) / H.264 video negotiation, Opus desktop audio track, epoch-synchronized progressive 4:4:4 lossless PNG tile refinement, and bounded `--web-udp-range` | `crates/nexa-web/src/{rtc.rs,media.rs,refine.rs,session.rs}`, `crates/nexa-web-page/web/refine.js` |
+
+## Diagnostics (`doctor`)
+
+```bash
+# PipeWire-free host preflight (works on minimal CLI servers):
+nexa-term-host doctor [--data-dir <dir>]
+
+# Full desktop, Wayland broker, GPU encoder, and PipeWire audio diagnostics:
+nexa-agent doctor [--data-dir <dir>] [--unattended] [--virtual-monitor]
+```
 
 ## Headless & Unattended Mode
 
 Headless Linux servers without an interactive tray can run with `--consent unattended`:
 
 ```bash
-nexa-agent set-password   # reads fixed password from stdin (Argon2id verifier stored 0600)
+nexa-agent set-password [--data-dir <dir>]   # reads fixed password from stdin (Argon2id verifier stored 0600 in 0700 dir)
 nexa-agent \
-  --listen <ip>:47800 \
-  --web <ip>:47801 \
+  --listen <overlay-ip>:47800 \
+  --web <overlay-ip>:47801 \
   --web-udp-range 47802-47809 \
   --consent unattended
 ```
@@ -34,12 +55,20 @@ nexa-agent \
 Security invariants in `--consent unattended`:
 - Requires a fixed host password (`set-password`); startup fails closed if unset.
 - Refuses one-time codes (`code_asks = true`) and unverified device-ID requests.
-- Disables automatic browser shell (`terminal`) grants on password login.
+- Enforces `allow_terminal = false` in `AccessPolicy` across **both** native QUIC (`by_secret`) and browser WebRTC password logins.
+- Rejects `PortalBroker` (requires `MutterDirectBroker` on headless GNOME so startup never blocks on an invisible GUI dialog).
+- Refuses wildcard (`0.0.0.0` / `[::]`) or public IP binds unless `--allow-public-bind` is explicitly passed.
 
 By default, Linux attaches to the active Mutter monitor via `RecordMonitor` (avoiding any
 conflict with existing headless virtual monitors such as `gnome-remote-desktop`). Pass
 `--virtual-monitor` only when `nexa-agent` should create its own Mutter `RecordVirtual`
 display.
+
+## Environment Overrides (Testing & Multi-GPU)
+
+- `NEXA_LINUX_BROKER=mutter|portal` — force a specific session broker (`portal` still refused under `--consent unattended`).
+- `NEXA_LINUX_ENCODER=nvenc|openh264` — force hardware NVENC or CPU OpenH264 software fallback.
+- `NEXA_NVENC_PCI=0000:01:00.0` — pin NVENC CUDA device selection to a specific PCI bus ID.
 
 ## Measured Benchmarks (Hawk: NixOS, GNOME Shell 50.5, RTX 5060 Ti, PipeWire 1.6.6)
 
