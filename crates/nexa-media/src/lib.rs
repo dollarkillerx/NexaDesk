@@ -16,6 +16,7 @@ pub mod convert;
 pub mod diag;
 pub mod fanout;
 pub mod layout;
+pub mod sw_probe;
 /// VideoToolbox and Metal; the capture and host parts only on macOS.
 #[cfg(target_vendor = "apple")]
 pub mod macos;
@@ -50,6 +51,10 @@ pub enum MediaError {
     /// reference chain is intact, and the next frame can proceed normally.
     #[error("frame dropped")]
     FrameDropped,
+    /// The encoder requires a full pipeline rebuild (for example, mid-session HW -> SW
+    /// fallback so the host re-negotiates size and frame rate for the software tier).
+    #[error("pipeline rebuild required: {0}")]
+    NeedsRebuild(String),
 }
 
 pub type Result<T> = std::result::Result<T, MediaError>;
@@ -134,6 +139,8 @@ pub struct CaptureConfig {
 
 pub trait Capturer: Send {
     fn next(&mut self, timeout: Duration) -> Result<CaptureEvent>;
+    /// Updates the capturer's target frame-rate cap in place without rebuilding the pipeline.
+    fn set_fps(&mut self, _fps: u32) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -187,6 +194,9 @@ pub trait Encoder: Send {
         out: &mut Vec<u8>,
     ) -> Result<EncodedMeta>;
     fn set_bitrate(&mut self, bps: u32) -> Result<()>;
+    /// Updates the effective capture/submit frame rate so software CBR encoders can preserve
+    /// bits-per-frame when the host-wide CPU budget throttles FPS in place.
+    fn set_fps(&mut self, _fps: u32) {}
     fn invalidate_from(&mut self, first_lost: FrameId) -> Result<Recovery>;
     /// The viewer confirmed this frame arrived complete. LTR backends use it; others ignore it.
     fn on_frame_acked(&mut self, frame: FrameId);

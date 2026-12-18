@@ -6,17 +6,20 @@
 
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU32, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
 
-use nexa_media::{CaptureConfig, Capturer, Encoder, EncoderConfig, MediaError};
+use nexa_media::{
+    CaptureConfig, Capturer, Encoder, EncoderConfig, MediaError, sw_probe::SwEncodeProfile,
+};
 use nexa_net::rate::RateConfig;
 use nexa_session::rendezvous::link::Link;
 use nexa_session::{
     SessionError,
+    budget::EncodeBudget,
     bulk::BulkLimiter,
     clip::{ClipCallbacks, ClipChannel, ClipDirection, ClipProgress, ClipSession, ClipStage},
     cursor::{InjectHistory, StreamGeometry},
@@ -61,6 +64,8 @@ pub(crate) struct SessionEnv {
     pub files: FileSettings,
     /// Starts a shell for a viewer granted the terminal.
     pub shell: crate::shell::Spawner,
+    /// Shared host-wide CPU encode-budget controller across all active streams.
+    pub budget: Arc<EncodeBudget>,
 }
 
 /// The running session's transfers, for [`crate::Agent::send_files`] and friends.
@@ -138,6 +143,7 @@ struct Builder {
     /// does only outside game mode and only when its pointer drives this one.
     viewer_draws_cursor: bool,
     cursor: Arc<CursorControl>,
+    budget: Arc<EncodeBudget>,
 }
 
 /// What the viewer asked of the picture beyond mode, frame rate and display (§6.7):
@@ -231,6 +237,8 @@ impl Builder {
         fps: u32,
         display: u32,
         view: View,
+        degrade_rung: u8,
+        force_software: bool,
     ) -> nexa_media::Result<Pipeline> {
         let Chosen {
             codec,
@@ -241,16 +249,40 @@ impl Builder {
             .ok_or(MediaError::Unsupported("no common codec"))?;
         let screen = display_at(&*self.platform, display)?;
         let (bound_w, bound_h) = view.bound();
-        let (w, h) = negotiate::fit_size(
-            screen.size_pixels.0,
-            screen.size_pixels.1,
-            max_w.min(bound_w),
-            max_h.min(bound_h),
-        );
+        let use_sw = force_software || !self.platform.hardware_encoder_active();
+        let sw_profile = use_sw.then(|| {
+            let p = self
+                .platform
+                .sw_profile()
+                .unwrap_or_else(SwEncodeProfile::conservative_default);
+            self.budget.set_host_mpix_per_sec(p.host_mpix_per_sec);
+            p
+        });
+        let (w, h) = if let Some(ref p) = sw_profile {
+            let max_pixels = negotiate::degrade_rung_pixels(p.max_pixels, degrade_rung);
+            negotiate::fit_area(
+                screen.size_pixels.0,
+                screen.size_pixels.1,
+                max_pixels,
+                p.max_edge,
+                max_w.min(bound_w),
+                max_h.min(bound_h),
+            )
+        } else {
+            negotiate::fit_size(
+                screen.size_pixels.0,
+                screen.size_pixels.1,
+                max_w.min(bound_w),
+                max_h.min(bound_h),
+            )
+        };
+        let host_max_fps = sw_profile
+            .as_ref()
+            .map_or(self.host.max_fps, |p| self.host.max_fps.min(p.max_fps));
         let fps = negotiate::choose_fps(
             fps,
             mode,
-            self.host.max_fps,
+            host_max_fps,
             self.viewer.max_fps,
             screen.refresh_hz,
         );
@@ -267,15 +299,22 @@ impl Builder {
             show_cursor: !viewer_cursor,
             chroma,
         })?;
-        let encoder = self.platform.encoder(EncoderConfig {
-            codec,
-            chroma,
-            mode,
-            width: w,
-            height: h,
-            fps,
-            bitrate_bps: bitrate_for(w, h, fps).min(view.ceiling_bps() as u32),
-        })?;
+        let mut bitrate = bitrate_for(w, h, fps).min(view.ceiling_bps() as u32);
+        if let Some(ref p) = sw_profile {
+            bitrate = bitrate.min(p.max_bitrate_bps);
+        }
+        let encoder = self.platform.encoder_for(
+            EncoderConfig {
+                codec,
+                chroma,
+                mode,
+                width: w,
+                height: h,
+                fps,
+                bitrate_bps: bitrate,
+            },
+            force_software,
+        )?;
         let config = StreamConfig {
             display,
             codec: codec as i32,
@@ -307,6 +346,11 @@ struct Rebuilder {
     mode: Mode,
     fps: u32,
     display: u32,
+    /// Durable software CPU-budget degrade rung (preserved across `ModeChanged` /
+    /// `AccessLost` rebuilds; cleared only on explicit `RebuildReason::Overload` step-up).
+    degrade_rung: u8,
+    /// Durable per-stream software fallback latch set on `RebuildReason::EncoderFallback`.
+    force_software: bool,
     /// Quality and size: set by the session as the viewer asks, read at each rebuild.
     view: Arc<std::sync::Mutex<View>>,
     /// The streamed display's platform id, for audio capture.
@@ -320,19 +364,43 @@ struct Rebuilder {
 impl StreamRebuilder for Rebuilder {
     fn rebuild(&mut self, reason: RebuildReason) -> nexa_media::Result<Rebuilt> {
         let previous = (self.mode, self.fps, self.display);
-        if let RebuildReason::Requested { mode, fps, display } = reason {
-            self.mode = mode;
-            self.fps = fps;
-            self.display = display;
+        match reason {
+            RebuildReason::Requested { mode, fps, display } => {
+                self.mode = mode;
+                self.fps = fps;
+                self.display = display;
+            }
+            RebuildReason::EncoderFallback { .. } => {
+                self.force_software = true;
+                self.degrade_rung = 0;
+            }
+            RebuildReason::Overload { degrade_rung } => {
+                self.degrade_rung = degrade_rung;
+            }
+            RebuildReason::ModeChanged(_) | RebuildReason::AccessLost => {}
         }
         let view = *self.view.lock().unwrap_or_else(|e| e.into_inner());
-        let mut built = self.builder.build(self.mode, self.fps, self.display, view);
+        let mut built = self.builder.build(
+            self.mode,
+            self.fps,
+            self.display,
+            view,
+            self.degrade_rung,
+            self.force_software,
+        );
         let unavailable = matches!(built, Err(MediaError::Unavailable(_)));
         if built.is_err() && !unavailable && (self.mode, self.fps, self.display) != previous {
             // The viewer asked for something this host cannot do (a display that
             // went away, say): stay on what worked rather than end the session.
             (self.mode, self.fps, self.display) = previous;
-            built = self.builder.build(self.mode, self.fps, self.display, view);
+            built = self.builder.build(
+                self.mode,
+                self.fps,
+                self.display,
+                view,
+                self.degrade_rung,
+                self.force_software,
+            );
         }
         match built {
             Ok(p) => {
@@ -342,7 +410,7 @@ impl StreamRebuilder for Rebuilder {
                         since.elapsed().as_secs_f64()
                     );
                 }
-                let (mode, fps) = (self.mode, p.config.fps);
+                let (mode, fps, size) = (self.mode, p.config.fps, (p.config.w, p.config.h));
                 self.display_id.store(p.display_id, Relaxed);
                 let _ = self.control.send(ControlBody::Config(p.config));
                 Ok(Rebuilt {
@@ -350,6 +418,8 @@ impl StreamRebuilder for Rebuilder {
                     encoder: p.encoder,
                     mode,
                     fps,
+                    size,
+                    degrade_rung: self.degrade_rung,
                 })
             }
             // The capture thread tries again; the session stays on its last picture.
@@ -656,6 +726,7 @@ pub(crate) async fn run(
         geometry: geometry.clone(),
         viewer_draws_cursor: cursor_source.is_some(),
         cursor: cursor_control.clone(),
+        budget: env.budget.clone(),
     });
 
     let mut current = (mode_of(&request), request.fps, display);
@@ -664,7 +735,7 @@ pub(crate) async fn run(
     let mut built_key = View::of(&request).size_key();
     let pipeline = {
         let (b, mode, fps, v) = (builder.clone(), current.0, current.1, View::of(&request));
-        tokio::task::spawn_blocking(move || b.build(mode, fps, display, v)).await
+        tokio::task::spawn_blocking(move || b.build(mode, fps, display, v, 0, false)).await
     };
     let pipeline = match pipeline {
         Ok(Ok(p)) => p,
@@ -706,8 +777,18 @@ pub(crate) async fn run(
             ctl_tx.clone(),
         )
     });
+    let media_ref: Arc<OnceLock<Weak<HostMedia>>> = Arc::new(OnceLock::new());
     let on_pointer: Box<dyn Fn(nexa_wire::datagram::Pointer) + Send> = match &inject {
-        Some(thread) => thread.pointer_sink(),
+        Some(thread) => {
+            let sink = thread.pointer_sink();
+            let mr = Arc::clone(&media_ref);
+            Box::new(move |p| {
+                if let Some(m) = mr.get().and_then(Weak::upgrade) {
+                    m.note_input();
+                }
+                sink(p);
+            })
+        }
         None => Box::new(|_| {}),
     };
 
@@ -735,6 +816,8 @@ pub(crate) async fn run(
                 mode: current.0,
                 fps: request.fps,
                 display,
+                degrade_rung: 0,
+                force_software: false,
                 view: view.clone(),
                 display_id: display_id.clone(),
                 control: ctl_tx.clone(),
@@ -742,8 +825,11 @@ pub(crate) async fn run(
                 unavailable_since: None,
             })),
             thread_init: env.platform.thread_init(),
+            budget: Some(env.budget.clone()),
+            stream_size: (config.w, config.h),
         },
     ));
+    let _ = media_ref.set(Arc::downgrade(&media));
     // What the stream does, in the log every few seconds: what was encoded, skipped
     // for want of room and sent, against the rate controller's target. A blurry or
     // slow picture can then be traced to its cause after the fact.
@@ -1121,5 +1207,180 @@ mod tests {
     fn bitrate_stays_in_range() {
         assert_eq!(bitrate_for(100, 100, 1), MIN_BITRATE);
         assert_eq!(bitrate_for(7680, 4320, 120), MAX_BITRATE);
+    }
+
+    #[test]
+    fn rebuilder_preserves_degrade_rung_and_applies_sw_tier_on_encoder_fallback() {
+        use nexa_media::{CaptureEvent, EncodeOpts, EncodedMeta, EncoderCaps, FrameId, Recovery};
+        use nexa_wire::control::{Chroma, Codec, CodecCap};
+
+        struct DummyCap;
+        impl Capturer for DummyCap {
+            fn next(&mut self, _: Duration) -> nexa_media::Result<CaptureEvent> {
+                Ok(CaptureEvent::Idle)
+            }
+        }
+        struct DummyEnc(bool);
+        impl Encoder for DummyEnc {
+            fn caps(&self) -> EncoderCaps {
+                EncoderCaps {
+                    hardware: self.0,
+                    ..Default::default()
+                }
+            }
+            fn encode(
+                &mut self,
+                _: &nexa_media::CapturedFrame,
+                id: FrameId,
+                _: EncodeOpts,
+                _: &mut Vec<u8>,
+            ) -> nexa_media::Result<EncodedMeta> {
+                Ok(EncodedMeta {
+                    frame_id: id,
+                    key: true,
+                    recovery_point: true,
+                })
+            }
+            fn set_bitrate(&mut self, _: u32) -> nexa_media::Result<()> {
+                Ok(())
+            }
+            fn invalidate_from(&mut self, _: FrameId) -> nexa_media::Result<Recovery> {
+                Ok(Recovery::Idr)
+            }
+            fn on_frame_acked(&mut self, _: FrameId) {}
+            fn force_idr(&mut self) {}
+        }
+
+        struct FakePlatform {
+            forced_sw_calls: Mutex<Vec<(u32, u32, u32, bool)>>,
+        }
+        impl Platform for FakePlatform {
+            fn screen(&self) -> Result<ScreenInfo, String> {
+                Ok(ScreenInfo {
+                    display_id: 1,
+                    origin_points: (0.0, 0.0),
+                    size_points: (3840.0, 2160.0),
+                    size_pixels: (3840, 2160),
+                    refresh_hz: 120,
+                    name: "4K".into(),
+                })
+            }
+            fn capturer(&self, _: CaptureConfig) -> nexa_media::Result<Box<dyn Capturer>> {
+                Ok(Box::new(DummyCap))
+            }
+            fn encoder(&self, cfg: EncoderConfig) -> nexa_media::Result<Box<dyn Encoder>> {
+                self.encoder_for(cfg, false)
+            }
+            fn encoder_for(
+                &self,
+                cfg: EncoderConfig,
+                force_software: bool,
+            ) -> nexa_media::Result<Box<dyn Encoder>> {
+                self.forced_sw_calls
+                    .lock()
+                    .unwrap()
+                    .push((cfg.width, cfg.height, cfg.fps, force_software));
+                Ok(Box::new(DummyEnc(!force_software)))
+            }
+            fn hardware_encoder_active(&self) -> bool {
+                true
+            }
+            fn sw_profile(&self) -> Option<SwEncodeProfile> {
+                Some(SwEncodeProfile {
+                    tier: nexa_media::sw_probe::SwEncodeTier::B,
+                    max_pixels: 2560 * 1440,
+                    max_edge: 4096,
+                    max_fps: 30,
+                    host_mpix_per_sec: 110,
+                    max_bitrate_bps: 20_000_000,
+                    probed: true,
+                    probed_rungs: Vec::new(),
+                    override_applied: None,
+                })
+            }
+            fn input_available(&self) -> bool {
+                false
+            }
+            fn input_sink(&self) -> Result<Box<dyn nexa_session::input::InputSink>, String> {
+                Err("unused".into())
+            }
+            fn clipboard(&self) -> Result<Box<dyn nexa_session::clip::ClipPlatform>, String> {
+                Err("unused".into())
+            }
+        }
+
+        let plat = Arc::new(FakePlatform {
+            forced_sw_calls: Mutex::new(Vec::new()),
+        });
+        let cap = CodecCap {
+            codec: Codec::H264 as i32,
+            chroma: Chroma::Yuv420 as i32,
+            max_w: 4096,
+            max_h: 2304,
+        };
+        let caps = Caps {
+            encode: vec![cap.clone()],
+            decode: vec![cap],
+            rfi: false,
+            ltr: false,
+            max_fps: 120,
+        };
+        let geometry = Arc::new(Geometry {
+            state: Mutex::new((plat.screen().unwrap(), (3840, 2160), 0)),
+        });
+        let builder = Arc::new(Builder {
+            platform: plat.clone(),
+            host: caps.clone(),
+            viewer: caps,
+            geometry,
+            viewer_draws_cursor: false,
+            cursor: Arc::new(CursorControl::default()),
+            budget: Arc::new(EncodeBudget::new(250)),
+        });
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        let (fail_tx, _fail_rx) = mpsc::unbounded_channel();
+        let mut rebuilder = Rebuilder {
+            builder: builder.clone(),
+            mode: Mode::Office,
+            fps: 60,
+            display: 0,
+            degrade_rung: 0,
+            force_software: false,
+            view: Arc::new(Mutex::new(view(StreamQuality::Clear, 0, (0, 0)))),
+            display_id: Arc::new(AtomicU32::new(1)),
+            control: ctl_tx,
+            failed: fail_tx,
+            unavailable_since: None,
+        };
+
+        // 1. Transient HW -> SW fallback drops 4K@60 down to probed Tier B (2560x1440@30).
+        let r1 = rebuilder
+            .rebuild(RebuildReason::EncoderFallback { transient: true })
+            .unwrap();
+        assert_eq!(r1.size, (2560, 1440));
+        assert_eq!(r1.fps, 30);
+        assert_eq!(r1.degrade_rung, 0);
+
+        // 2. Stage 2 overload rung 1 steps 1440p -> 1080p.
+        let r2 = rebuilder
+            .rebuild(RebuildReason::Overload { degrade_rung: 1 })
+            .unwrap();
+        assert_eq!(r2.size, (1920, 1080));
+        assert_eq!(r2.degrade_rung, 1);
+
+        // 3. Subsequent AccessLost preserves both force_software and degrade_rung = 1.
+        let r3 = rebuilder.rebuild(RebuildReason::AccessLost).unwrap();
+        assert_eq!(r3.size, (1920, 1080));
+        assert_eq!(r3.degrade_rung, 1);
+
+        // 4. Explicit Overload step-up back to rung 0 restores 2560x1440.
+        let r4 = rebuilder
+            .rebuild(RebuildReason::Overload { degrade_rung: 0 })
+            .unwrap();
+        assert_eq!(r4.size, (2560, 1440));
+        assert_eq!(r4.degrade_rung, 0);
+
+        let calls = plat.forced_sw_calls.lock().unwrap();
+        assert!(calls.iter().all(|c| c.3), "all post-fallback builds must pass force_software=true");
     }
 }

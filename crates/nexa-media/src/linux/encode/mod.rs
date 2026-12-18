@@ -80,6 +80,7 @@ pub struct LinuxCapsKeyInputs {
     pub drm_driver: String,
     pub libva_driver_override: String,
     pub encoder_override: String,
+    pub sw_max_res_override: String,
 }
 
 /// Builds a complete Linux [`CapsKey`] capturing compositor render node PCI ID, full DRM
@@ -89,12 +90,13 @@ pub struct LinuxCapsKeyInputs {
 pub fn build_linux_caps_key(inp: &LinuxCapsKeyInputs) -> CapsKey {
     CapsKey {
         os_build: format!(
-            "linux|k={}|nv={}|drm={}|va={}|ov={}",
+            "linux|k={}|nv={}|drm={}|va={}|ov={}|sw={}",
             inp.kernel_release,
             inp.nvidia_driver,
             inp.drm_driver,
             inp.libva_driver_override,
-            inp.encoder_override
+            inp.encoder_override,
+            inp.sw_max_res_override,
         ),
         gpu: format!(
             "render={}|topo={}",
@@ -315,7 +317,8 @@ fn probe_live_uncached() -> EncoderReport {
         ));
     }
 
-    // 3. BSD-2-Clause OpenH264 CPU software fallback (capped at 1080p30 + LTR)
+    // 3. BSD-2-Clause OpenH264 CPU software fallback (probed adaptive tier + LTR)
+    let sw_profile = openh264::sw_profile();
     let sw_caps = openh264::probe_caps();
     let hw_summary = skipped
         .iter()
@@ -332,7 +335,8 @@ fn probe_live_uncached() -> EncoderReport {
         nvidia_driver,
         drm_driver,
         degraded_reason: Some(format!(
-            "software encoding via OpenH264 (capped at 1080p30; hardware skipped: {hw_summary})"
+            "software encoding via OpenH264 ({}; hardware skipped: {hw_summary})",
+            sw_profile.summary()
         )),
         skipped,
     }
@@ -372,6 +376,9 @@ fn pre_probe_key_inputs() -> LinuxCapsKeyInputs {
         drm_driver: detect_primary_drm_driver().unwrap_or_else(|| "none".into()),
         libva_driver_override: va_env,
         encoder_override: std::env::var("NEXA_LINUX_ENCODER").unwrap_or_else(|_| "auto".into()),
+        sw_max_res_override: crate::sw_probe::active_override()
+            .map(|o| o.raw)
+            .unwrap_or_else(|| "auto".into()),
     }
 }
 
@@ -506,7 +513,7 @@ pub fn create_encoder(config: EncoderConfig) -> Result<Box<dyn Encoder>> {
         }
     }
 
-    // 3. Software fallback (H.264 4:2:0 @ <= 1080p30)
+    // 3. Software fallback (H.264 4:2:0, adaptive tier via sw_probe)
     if config.codec == Codec::H264 && config.chroma == Chroma::Yuv420 {
         return Ok(Box::new(OpenH264Encoder::new(config)?));
     }
@@ -533,6 +540,7 @@ mod tests {
             drm_driver: "nvidia".into(),
             libva_driver_override: "auto".into(),
             encoder_override: "auto".into(),
+            sw_max_res_override: "auto".into(),
         };
         let k_base = build_linux_caps_key(&base);
 

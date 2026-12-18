@@ -18,6 +18,8 @@ mod present;
 mod priority;
 mod screenshot;
 
+use std::sync::OnceLock;
+
 use nexa_wire::control::{Caps, Chroma, Codec, CodecCap};
 use windows::{
     Win32::{
@@ -41,7 +43,7 @@ pub use desktop::follow_input_desktop;
 pub use priority::media_thread;
 pub use encoder::MfEncoder;
 pub use gpu::{GpuFrame, viewer_device};
-pub use hwenc::{HwEncoder, WinEncoder, encoder, hardware_h264};
+pub use hwenc::{HwEncoder, WinEncoder, encoder, encoder_with_policy, hardware_h264};
 pub use power::{DisplayAwake, wake_display};
 pub use present::D3dPresenter;
 pub use screenshot::screenshot_rgba;
@@ -147,14 +149,47 @@ fn h264(max_w: u32, max_h: u32) -> CodecCap {
     }
 }
 
+fn sw_coordinator() -> &'static crate::sw_probe::SwProbeCoordinator {
+    static COORD: OnceLock<crate::sw_probe::SwProbeCoordinator> = OnceLock::new();
+    COORD.get_or_init(crate::sw_probe::SwProbeCoordinator::new)
+}
+
+/// Starts the asynchronous Windows software-encoder probe in the background (only when
+/// no hardware encoder is active; hardware hosts defer software probing lazily until a
+/// real HW -> SW fallback occurs).
+pub fn start_sw_probe_async() {
+    if !hardware_h264() {
+        sw_coordinator().start_async(|| {
+            crate::sw_probe::run_bottom_up_probe(encoder::bench_rung_mf)
+        });
+    }
+}
+
+/// Returns the probed Windows software-encoder profile, running the bottom-up
+/// `bgra_to_nv12_into` + `MfEncoder` benchmark once on demand.
+pub fn sw_profile() -> crate::sw_probe::SwEncodeProfile {
+    sw_coordinator().get_or_probe_sync(|| {
+        crate::sw_probe::run_bottom_up_probe(encoder::bench_rung_mf)
+    })
+}
+
+/// Triggers an asynchronous bounded re-probe at most once if the initial startup probe
+/// landed on Tier C/D and sustained idle headroom is later observed.
+pub fn maybe_reprobe_sw_async() -> bool {
+    sw_coordinator().maybe_reprobe_async(|| {
+        crate::sw_probe::run_bottom_up_probe(encoder::bench_rung_mf)
+    })
+}
+
 /// What this computer sends as a host: H.264 4:2:0 through Media Foundation. With the
 /// GPU's encoder (tried once, [`hardware_h264`]) up to 4096×2304 at 120 fps; with the
-/// software one up to 1080p at 60. Decoded up to 4096×2304.
+/// software one driven dynamically by [`sw_profile`]. Decoded up to 4096×2304.
 pub fn caps() -> Caps {
     let (max_w, max_h, max_fps) = if hardware_h264() {
         (4096, 2304, 120)
     } else {
-        (1920, 1080, 60)
+        let p = sw_profile();
+        (p.max_edge, p.max_edge, p.max_fps)
     };
     Caps {
         encode: vec![h264(max_w, max_h)],

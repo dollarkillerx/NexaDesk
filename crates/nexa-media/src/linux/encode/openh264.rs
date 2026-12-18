@@ -4,11 +4,14 @@
 //! real probe (e.g. VMs, llvmpipe, Kepler/nouveau, stripped Mesa on stock Fedora),
 //! or when forced via `NEXA_LINUX_ENCODER=openh264`.
 //!
-//! Capped at **1080p30** (`MAX_WIDTH=1920`, `MAX_HEIGHT=1080`, `MAX_FPS=30`) with
-//! `ScreenContentRealTime` + `long_term_reference(true)` and paired with `nexa-web`'s
-//! static 4:4:4 idle refiner for crisp text.
+//! Capabilities (resolution, frame rate, bitrate ceiling) are determined dynamically
+//! via [`crate::sw_probe`] benchmarking the real `fill_i420_from_bgra` + OpenH264
+//! encode path, paired with `nexa-web`'s static 4:4:4 idle refiner for crisp text.
 
-use std::sync::OnceLock;
+use std::{
+    sync::OnceLock,
+    time::Instant,
+};
 
 use nexa_wire::control::{Caps, Chroma, Codec, CodecCap};
 use openh264::{
@@ -22,9 +25,12 @@ use openh264::{
 
 use crate::{
     CapturedFrame, CpuFrame, EncodeOpts, EncodedMeta, Encoder, EncoderCaps, EncoderConfig,
-    FrameId, MediaError, NativeImage, Recovery, Result, frame::BgraFrame,
+    FrameId, MediaError, NativeImage, Recovery, Result,
+    frame::BgraFrame,
+    sw_probe::{RungTiming, SwEncodeProfile, SwProbeCoordinator, run_bottom_up_probe},
 };
 
+/// Conservative fallback dimensions used before a probe completes or as safe lower bounds.
 pub const OPENH264_MAX_WIDTH: u32 = 1920;
 pub const OPENH264_MAX_HEIGHT: u32 = 1080;
 pub const OPENH264_MAX_FPS: u32 = 30;
@@ -34,26 +40,45 @@ pub struct OpenH264Encoder {
     width: u32,
     height: u32,
     fps: u32,
+    effective_fps: u32,
     bitrate_bps: u32,
+    max_bitrate_bps: u32,
     pending_bitrate_bps: Option<u32>,
     force_idr: bool,
     recovery_pending: bool,
     last_acked: Option<FrameId>,
-    frame_index: u64,
+    started_at: Instant,
+    last_ts_ms: Option<u64>,
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
     v_buf: Vec<u8>,
 }
 
-fn build_inner(fps: u32, bitrate_bps: u32) -> Result<O264Encoder> {
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 4) as u16)
-        .unwrap_or(2);
+fn thread_count_for(width: u32, height: u32) -> u16 {
+    let max_threads = if u64::from(width) * u64::from(height) > 1920 * 1080 {
+        8
+    } else {
+        4
+    };
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, max_threads) as u16)
+        .unwrap_or(2)
+}
+
+fn build_inner(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+    max_bitrate_bps: u32,
+) -> Result<O264Encoder> {
+    let threads = thread_count_for(width, height);
+    let max_bps = max_bitrate_bps.max(200_000);
     let cfg = O264Config::new()
         .usage_type(UsageType::ScreenContentRealTime)
         .rate_control_mode(RateControlMode::Bitrate)
-        .bitrate(BitRate::from_bps(bitrate_bps.clamp(200_000, 12_000_000)))
-        .max_frame_rate(FrameRate::from_hz(fps.clamp(1, OPENH264_MAX_FPS) as f32))
+        .bitrate(BitRate::from_bps(bitrate_bps.clamp(200_000, max_bps)))
+        .max_frame_rate(FrameRate::from_hz(fps.clamp(1, 120) as f32))
         .skip_frames(false)
         .adaptive_quantization(false)
         .background_detection(false)
@@ -70,18 +95,38 @@ fn build_inner(fps: u32, bitrate_bps: u32) -> Result<O264Encoder> {
 }
 
 impl OpenH264Encoder {
+    /// Creates an encoder bounded by the probed [`sw_profile()`].
     pub fn new(config: EncoderConfig) -> Result<Self> {
+        let profile = sw_profile();
+        let width = (config.width.min(profile.max_edge) & !1).max(16);
+        let height = (config.height.min(profile.max_edge) & !1).max(16);
+        let fps = config.fps.clamp(1, profile.max_fps.max(1));
+        Self::new_with_limits(
+            EncoderConfig {
+                width,
+                height,
+                fps,
+                ..config
+            },
+            profile.max_bitrate_bps,
+        )
+    }
+
+    /// Creates an encoder at exact `(config.width, config.height)` without querying
+    /// `sw_profile()` (used internally by the bottom-up capability probe).
+    fn new_with_limits(config: EncoderConfig, max_bitrate_bps: u32) -> Result<Self> {
         if config.codec != Codec::H264 || config.chroma != Chroma::Yuv420 {
             return Err(MediaError::Unsupported(
                 "OpenH264 software fallback supports H.264 4:2:0 only",
             ));
         }
-        let width = (config.width.min(OPENH264_MAX_WIDTH) & !1).max(16);
-        let height = (config.height.min(OPENH264_MAX_HEIGHT) & !1).max(16);
-        let fps = config.fps.clamp(1, OPENH264_MAX_FPS);
-        let bitrate_bps = config.bitrate_bps.clamp(200_000, 12_000_000);
+        let width = (config.width & !1).max(16);
+        let height = (config.height & !1).max(16);
+        let fps = config.fps.clamp(1, 120);
+        let max_bps = max_bitrate_bps.max(200_000);
+        let bitrate_bps = config.bitrate_bps.clamp(200_000, max_bps);
 
-        let inner = build_inner(fps, bitrate_bps)?;
+        let inner = build_inner(width, height, fps, bitrate_bps, max_bps)?;
         let y_len = (width as usize) * (height as usize);
         let uv_len = (width as usize / 2) * (height as usize / 2);
 
@@ -90,12 +135,15 @@ impl OpenH264Encoder {
             width,
             height,
             fps,
+            effective_fps: fps,
             bitrate_bps,
+            max_bitrate_bps: max_bps,
             pending_bitrate_bps: None,
             force_idr: true,
             recovery_pending: false,
             last_acked: None,
-            frame_index: 0,
+            started_at: Instant::now(),
+            last_ts_ms: None,
             y_buf: vec![16; y_len],
             u_buf: vec![128; uv_len],
             v_buf: vec![128; uv_len],
@@ -235,7 +283,13 @@ impl Encoder for OpenH264Encoder {
             // Reinitialize encoder only on meaningful bitrate shifts (>= 25%).
             if (i64::from(new_bps) - i64::from(self.bitrate_bps)).abs() * 4
                 >= i64::from(self.bitrate_bps)
-                && let Ok(rebuilt) = build_inner(self.fps, new_bps)
+                && let Ok(rebuilt) = build_inner(
+                    self.width,
+                    self.height,
+                    self.effective_fps,
+                    new_bps,
+                    self.max_bitrate_bps,
+                )
             {
                 self.inner = rebuilt;
                 self.bitrate_bps = new_bps;
@@ -264,8 +318,14 @@ impl Encoder for OpenH264Encoder {
             (w, w / 2, w / 2),
         );
 
-        let ts_ms = (self.frame_index * 1000) / u64::from(self.fps.max(1));
-        self.frame_index = self.frame_index.wrapping_add(1);
+        // Strictly monotonic encoder submit clock (never feeds `captured_at`, since
+        // idle-refresh REPEAT and recovery frames reuse the original capture timestamp).
+        let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        let ts_ms = match self.last_ts_ms {
+            Some(prev) => elapsed_ms.max(prev.saturating_add(1)),
+            None => elapsed_ms,
+        };
+        self.last_ts_ms = Some(ts_ms);
 
         let bs = self
             .inner
@@ -289,8 +349,18 @@ impl Encoder for OpenH264Encoder {
     }
 
     fn set_bitrate(&mut self, bps: u32) -> Result<()> {
-        self.pending_bitrate_bps = Some(bps.clamp(200_000, 12_000_000));
+        self.pending_bitrate_bps = Some(bps.clamp(200_000, self.max_bitrate_bps));
         Ok(())
+    }
+
+    fn set_fps(&mut self, fps: u32) {
+        let clamped = fps.clamp(1, self.fps.max(1));
+        if clamped != self.effective_fps {
+            self.effective_fps = clamped;
+            // Re-apply bitrate at the new effective frame rate when the shift is substantial
+            // so OpenH264 CBR allocates full bits-per-frame at the throttled FPS.
+            self.pending_bitrate_bps = Some(self.bitrate_bps);
+        }
     }
 
     fn invalidate_from(&mut self, _first_lost: FrameId) -> Result<Recovery> {
@@ -308,56 +378,97 @@ impl Encoder for OpenH264Encoder {
     }
 }
 
-/// Real 1-frame OpenH264 capability probe (verifies software H.264 4:2:0 @ 1080p30).
+fn probe_coordinator() -> &'static SwProbeCoordinator {
+    static COORD: OnceLock<SwProbeCoordinator> = OnceLock::new();
+    COORD.get_or_init(SwProbeCoordinator::new)
+}
+
+/// Benchmarks one `(w, h)` rung through the real Linux software path
+/// (`fill_i420_from_bgra` + `OpenH264Encoder::encode`).
+fn bench_rung_openh264(w: u32, h: u32, frame_a: &[u8], frame_b: &[u8]) -> Option<RungTiming> {
+    let cfg = EncoderConfig {
+        codec: Codec::H264,
+        chroma: Chroma::Yuv420,
+        mode: nexa_wire::control::Mode::Office,
+        width: w,
+        height: h,
+        fps: 30,
+        bitrate_bps: 12_000_000,
+    };
+    let mut enc = OpenH264Encoder::new_with_limits(cfg, 35_000_000).ok()?;
+    let mk = |bytes: &[u8], generation: u64| CapturedFrame {
+        image: NativeImage::Bgra(std::sync::Arc::new(BgraFrame::from_vec(
+            w,
+            h,
+            w * 4,
+            generation,
+            bytes.to_vec(),
+        ))),
+        captured_at: Instant::now(),
+        dirty: Vec::new(),
+    };
+    let fa = mk(frame_a, 1);
+    let fb = mk(frame_b, 2);
+    let mut out = Vec::with_capacity(256 * 1024);
+
+    // 1 warmup IDR (initializes OpenH264 thread pool and internal buffers).
+    enc.encode(&fa, 0, EncodeOpts { force_key: true }, &mut out).ok()?;
+    if out.is_empty() {
+        return None;
+    }
+
+    // 2 timed P-frames with shifted UI motion.
+    let mut p_ms = [0.0f64; 2];
+    for (i, f) in [&fb, &fa].iter().enumerate() {
+        let t0 = Instant::now();
+        enc.encode(f, (i + 1) as u32, EncodeOpts { force_key: false }, &mut out)
+            .ok()?;
+        p_ms[i] = t0.elapsed().as_secs_f64() * 1000.0;
+    }
+    let median_p_ms = p_ms[0].min(p_ms[1]) * 0.5 + p_ms[0].max(p_ms[1]) * 0.5;
+
+    // 1 timed IDR.
+    let t0 = Instant::now();
+    enc.encode(&fb, 3, EncodeOpts { force_key: true }, &mut out).ok()?;
+    let idr_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    Some(RungTiming { idr_ms, median_p_ms })
+}
+
+/// Returns the probed Linux OpenH264 [`SwEncodeProfile`], running the bottom-up
+/// micro-benchmark once on demand (lazily skipped on hosts that use NVENC or VA-API).
+pub fn sw_profile() -> SwEncodeProfile {
+    probe_coordinator().get_or_probe_sync(|| run_bottom_up_probe(bench_rung_openh264))
+}
+
+/// Triggers an asynchronous re-probe at most once if the initial startup probe landed
+/// on Tier C/D and sustained idle headroom is later observed.
+pub fn maybe_reprobe_async() -> bool {
+    probe_coordinator().maybe_reprobe_async(|| run_bottom_up_probe(bench_rung_openh264))
+}
+
+/// Real bottom-up OpenH264 capability probe driven by [`sw_profile()`].
 pub fn probe_caps() -> Caps {
-    static PROBED: OnceLock<Caps> = OnceLock::new();
-    PROBED
-        .get_or_init(|| {
-            let mut encode = Vec::new();
-            let cfg = EncoderConfig {
-                codec: Codec::H264,
-                chroma: Chroma::Yuv420,
-                mode: nexa_wire::control::Mode::Office,
-                width: 64,
-                height: 64,
-                fps: OPENH264_MAX_FPS,
-                bitrate_bps: 1_000_000,
-            };
-            let sample = CapturedFrame {
-                image: NativeImage::Bgra(std::sync::Arc::new(BgraFrame::from_vec(
-                    64,
-                    64,
-                    64 * 4,
-                    1,
-                    vec![0x70; 64 * 64 * 4],
-                ))),
-                captured_at: std::time::Instant::now(),
-                dirty: Vec::new(),
-            };
-            let mut out = Vec::new();
-            if let Ok(mut enc) = OpenH264Encoder::new(cfg)
-                && enc
-                    .encode(&sample, 0, EncodeOpts { force_key: true }, &mut out)
-                    .is_ok()
-                && !out.is_empty()
-            {
-                encode.push(CodecCap {
-                    codec: Codec::H264 as i32,
-                    chroma: Chroma::Yuv420 as i32,
-                    max_w: OPENH264_MAX_WIDTH,
-                    max_h: OPENH264_MAX_HEIGHT,
-                });
-            }
-            let ltr = !encode.is_empty();
-            Caps {
-                encode,
-                decode: Vec::new(),
-                rfi: false,
-                ltr,
-                max_fps: OPENH264_MAX_FPS,
-            }
-        })
-        .clone()
+    let profile = sw_profile();
+    let mut encode = Vec::new();
+    // If at least one rung passed (or an explicit override was set), advertise H.264 4:2:0
+    // using `max_edge x max_edge` on the wire while host `Builder::build` enforces `max_pixels`.
+    if !profile.probed_rungs.is_empty() || profile.override_applied.is_some() {
+        encode.push(CodecCap {
+            codec: Codec::H264 as i32,
+            chroma: Chroma::Yuv420 as i32,
+            max_w: profile.max_edge,
+            max_h: profile.max_edge,
+        });
+    }
+    let ltr = !encode.is_empty();
+    Caps {
+        encode,
+        decode: Vec::new(),
+        rfi: false,
+        ltr,
+        max_fps: profile.max_fps,
+    }
 }
 
 #[cfg(test)]
@@ -450,14 +561,18 @@ mod tests {
     }
 
     #[test]
-    fn openh264_probe_caps_reports_1080p30_h264_ltr() {
+    fn openh264_probe_caps_matches_probed_sw_profile_with_ltr() {
+        let profile = sw_profile();
+        assert!(profile.probed);
+        assert!(!profile.probed_rungs.is_empty());
+
         let caps = probe_caps();
         assert_eq!(caps.encode.len(), 1);
         assert_eq!(caps.encode[0].codec, Codec::H264 as i32);
         assert_eq!(caps.encode[0].chroma, Chroma::Yuv420 as i32);
-        assert_eq!(caps.encode[0].max_w, 1920);
-        assert_eq!(caps.encode[0].max_h, 1080);
+        assert_eq!(caps.encode[0].max_w, profile.max_edge);
+        assert_eq!(caps.encode[0].max_h, profile.max_edge);
         assert!(caps.ltr);
-        assert_eq!(caps.max_fps, 30);
+        assert_eq!(caps.max_fps, profile.max_fps);
     }
 }

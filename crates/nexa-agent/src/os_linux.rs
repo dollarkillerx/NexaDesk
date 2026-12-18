@@ -272,14 +272,16 @@ pub fn run_doctor(data_dir: &Path, unattended: bool, virtual_monitor: bool) -> R
             },
         );
     } else {
+        let sw_summary = nexa_media::linux::encode::openh264::sw_profile().summary();
         report.push(
             "video-encoder",
             CheckStatus::Degraded {
                 reason: enc
                     .degraded_reason
                     .unwrap_or_else(|| "running on CPU OpenH264 software fallback".into()),
-                impact: "Software H.264 capped at 1080p30; higher CPU usage than hardware encode."
-                    .into(),
+                impact: format!(
+                    "Software H.264 ({sw_summary}); higher CPU usage than hardware encode."
+                ),
                 fix: report.distro.hw_encode_hint(enc.drm_driver.as_deref()),
             },
         );

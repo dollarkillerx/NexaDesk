@@ -366,6 +366,26 @@ impl Platform for RealPlatform {
         create_encoder(config)
     }
 
+    fn encoder_for(
+        &self,
+        config: EncoderConfig,
+        force_software: bool,
+    ) -> nexa_media::Result<Box<dyn Encoder>> {
+        if force_software {
+            Ok(Box::new(nexa_media::linux::OpenH264Encoder::new(config)?))
+        } else {
+            create_encoder(config)
+        }
+    }
+
+    fn hardware_encoder_active(&self) -> bool {
+        nexa_media::linux::probe_report().primary.is_hardware()
+    }
+
+    fn sw_profile(&self) -> Option<nexa_media::sw_probe::SwEncodeProfile> {
+        Some(nexa_media::linux::encode::openh264::sw_profile())
+    }
+
     fn input_available(&self) -> bool {
         self.eis_available.load(Relaxed)
     }
