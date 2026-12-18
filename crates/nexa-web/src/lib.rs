@@ -147,6 +147,8 @@ pub struct BrowserAnswer {
     pub input: bool,
     /// Text copied on either side reaches the other.
     pub clipboard: bool,
+    /// System audio from the host, over WebRTC Opus.
+    pub audio: bool,
     /// A shell on the host, in the page.
     pub terminal: bool,
 }
@@ -156,6 +158,7 @@ impl BrowserAnswer {
         allow: false,
         input: false,
         clipboard: false,
+        audio: false,
         terminal: false,
     };
 }

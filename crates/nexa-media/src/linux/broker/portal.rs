@@ -718,6 +718,7 @@ mod tests {
 
         struct MockRemoteDesktop {
             saw_initial_token: Arc<Mutex<Option<String>>>,
+            eis_connected: std::sync::atomic::AtomicBool,
         }
 
         fn emit_response(
@@ -824,9 +825,18 @@ mod tests {
                 &self,
                 _session_handle: ObjectPath<'_>,
                 _options: HashMap<String, OwnedValue>,
-            ) -> zbus::zvariant::OwnedFd {
+            ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+                // Real xdg-desktop-portal allows ConnectToEIS only once per RemoteDesktop session.
+                if self
+                    .eis_connected
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Err(zbus::fdo::Error::Failed(
+                        "Session is already connected".into(),
+                    ));
+                }
                 let (a, _b) = UnixStream::pair().unwrap();
-                zbus::zvariant::OwnedFd::from(OwnedFd::from(a))
+                Ok(zbus::zvariant::OwnedFd::from(OwnedFd::from(a)))
             }
         }
 
@@ -912,6 +922,7 @@ mod tests {
                 PATH_PORTAL,
                 MockRemoteDesktop {
                     saw_initial_token: Arc::clone(&saw_initial),
+                    eis_connected: std::sync::atomic::AtomicBool::new(false),
                 },
             )
             .unwrap()
@@ -953,7 +964,11 @@ mod tests {
                 node_id: 42
             }
         ));
-        let _eis_fd = broker.connect_eis().expect("connect_eis");
+        let _eis_fd = broker.connect_eis().expect("first connect_eis");
+        assert!(
+            broker.connect_eis().is_err(),
+            "second ConnectToEIS on same portal session must fail like real xdg-desktop-portal"
+        );
         let clip = broker.clipboard_channel().expect("clipboard_channel");
         assert!(matches!(clip, ClipboardChannel::Portal { .. }));
         broker.shutdown();

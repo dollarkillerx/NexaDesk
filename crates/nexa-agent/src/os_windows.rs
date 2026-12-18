@@ -127,8 +127,8 @@ pub fn caps() -> Caps {
     caps
 }
 
-pub fn platform() -> Arc<dyn Platform> {
-    Arc::new(crate::real::RealPlatform)
+pub fn platform() -> Result<Arc<dyn Platform>, String> {
+    Ok(Arc::new(crate::real::RealPlatform))
 }
 
 /// Resolves on Ctrl+C (or the console closing).

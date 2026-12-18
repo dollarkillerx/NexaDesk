@@ -182,6 +182,7 @@ typedef EGLBoolean (*pfn_eglQueryDeviceAttribEXT)(EGLDeviceEXT device, EGLint at
 typedef EGLDisplay (*pfn_eglGetPlatformDisplayEXT)(EGLenum platform, void *native_display, const EGLint *attrib_list);
 typedef EGLImageKHR (*pfn_eglCreateImageKHR)(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list);
 typedef EGLBoolean (*pfn_eglDestroyImageKHR)(EGLDisplay dpy, EGLImageKHR image);
+typedef EGLBoolean (*pfn_eglQueryDmaBufModifiersEXT)(EGLDisplay dpy, EGLint format, EGLint max_modifiers, uint64_t *modifiers, EGLBoolean *external_only, EGLint *num_modifiers);
 
 typedef CUresult (CUDAAPI *pfn_cuInit)(unsigned int);
 typedef CUresult (CUDAAPI *pfn_cuDeviceGetByPCIBusId)(CUdevice *, const char *);
@@ -210,6 +211,7 @@ typedef struct {
     pfn_eglGetPlatformDisplayEXT eglGetPlatformDisplayEXT;
     pfn_eglCreateImageKHR eglCreateImageKHR;
     pfn_eglDestroyImageKHR eglDestroyImageKHR;
+    pfn_eglQueryDmaBufModifiersEXT eglQueryDmaBufModifiersEXT;
 
     pfn_cuInit cuInit;
     pfn_cuDeviceGetByPCIBusId cuDeviceGetByPCIBusId;
@@ -261,6 +263,7 @@ static int load_egl_cuda(void) {
     g_ec.eglGetPlatformDisplayEXT = (pfn_eglGetPlatformDisplayEXT)g_ec.eglGetProcAddress("eglGetPlatformDisplayEXT");
     g_ec.eglCreateImageKHR = (pfn_eglCreateImageKHR)g_ec.eglGetProcAddress("eglCreateImageKHR");
     g_ec.eglDestroyImageKHR = (pfn_eglDestroyImageKHR)g_ec.eglGetProcAddress("eglDestroyImageKHR");
+    g_ec.eglQueryDmaBufModifiersEXT = (pfn_eglQueryDmaBufModifiersEXT)g_ec.eglGetProcAddress("eglQueryDmaBufModifiersEXT");
 
     g_ec.cuInit = (pfn_cuInit)dlsym(g_ec.lib_cuda, "cuInit");
     g_ec.cuDeviceGetByPCIBusId = (pfn_cuDeviceGetByPCIBusId)dlsym(g_ec.lib_cuda, "cuDeviceGetByPCIBusId");
@@ -393,6 +396,41 @@ void *nexa_egl_cuda_open(const char *pci_bus_id, const char *drm_render_path) {
 int nexa_egl_cuda_drm_fd(void *ptr) {
     if (!ptr) return -1;
     return ((NexaEglCuda *)ptr)->drm_fd;
+}
+
+/*
+ * Queries supported DMA-BUF DRM modifiers for `drm_fourcc` on the opened EGLDisplay.
+ * Returns number of modifiers written to `out_mods` (0 if extension unavailable).
+ */
+int nexa_egl_cuda_query_modifiers(
+    void *ptr, uint32_t drm_fourcc, uint64_t *out_mods, int max_mods)
+{
+    if (!ptr || !out_mods || max_mods <= 0 || !g_ec.eglQueryDmaBufModifiersEXT) return 0;
+    NexaEglCuda *c = (NexaEglCuda *)ptr;
+    EGLint total = 0;
+    if (!g_ec.eglQueryDmaBufModifiersEXT(c->egl_dpy, (EGLint)drm_fourcc, 0, NULL, NULL, &total) ||
+        total <= 0) {
+        return 0;
+    }
+    if (total > max_mods) total = max_mods;
+    EGLBoolean *ext_only = (EGLBoolean *)calloc((size_t)total, sizeof(EGLBoolean));
+    uint64_t *raw_mods = (uint64_t *)calloc((size_t)total, sizeof(uint64_t));
+    if (!ext_only || !raw_mods) {
+        free(ext_only);
+        free(raw_mods);
+        return 0;
+    }
+    EGLint got = 0;
+    int written = 0;
+    if (g_ec.eglQueryDmaBufModifiersEXT(
+            c->egl_dpy, (EGLint)drm_fourcc, total, raw_mods, ext_only, &got)) {
+        for (EGLint i = 0; i < got && written < max_mods; i++) {
+            out_mods[written++] = raw_mods[i];
+        }
+    }
+    free(ext_only);
+    free(raw_mods);
+    return written;
 }
 
 int nexa_egl_cuda_alloc_bgra(

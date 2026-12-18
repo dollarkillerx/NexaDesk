@@ -154,6 +154,7 @@ mod demo {
                 allow: true,
                 input: true,
                 clipboard: true,
+                audio: true,
                 terminal: true,
             }
         }
