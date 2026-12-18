@@ -21,8 +21,8 @@ dependency**.
 | Subsystem | Implementation | Location |
 |---|---|---|
 | Session brokers | Unified `SessionBroker` trait (`PortalBroker` + `MutterDirectBroker`), deterministic `select_broker_kind`, rotating `restore_token` (`FileKeyStore` `0600`) | `crates/nexa-media/src/linux/broker/{mod.rs,mutter.rs,portal.rs}` |
-| Screen capture | PipeWire (`pipewire` 0.10) shared via `Fanout`, bounded `FramePool`, monotonic `seq` 3-way damage rule, per-Feed cursor dirty rects, `cursor-mode` Metadata | `crates/nexa-media/src/linux/pipewire.rs`, `crates/nexa-media/src/frame.rs` |
-| Video encode registry | `EncoderRegistry` 1-frame real probe + Linux `caps.json` cache (`render_node_pci`, `selected_cuda_pci`, driver versions, `PROBE_VERSION=3`): (1) `dlopen` NVIDIA NVENC (`HEVC 4:4:4/4:2:0`, `H.264`, RFI, PCI selection); (2) `[Phase 2]` `VaapiBackend`; (3) BSD-2-Clause `OpenH264Encoder` CPU fallback (`H.264 4:2:0` @ 1080p30 + LTR) | `crates/nexa-media/src/linux/encode/{mod.rs,nvenc.rs,openh264.rs}`, `nvenc_shim.c` |
+| Screen capture | PipeWire (`pipewire` 0.10) shared via `Fanout`, bounded `FramePool`, monotonic `seq` 3-way damage rule, per-Feed cursor dirty rects, safe in-callback `SPA_META_SyncTimeline` + `EGL_PLATFORM_DEVICE_EXT`/`cuGraphicsEGLRegisterImage` DMA-BUF zero-copy into owned `GpuSurfaceOps` (with Optimus hybrid-GPU mismatch lock to MemFd) | `crates/nexa-media/src/linux/{pipewire.rs,dmabuf.rs,dmabuf_shim.c}`, `crates/nexa-media/src/frame.rs` |
+| Video encode registry | `EncoderRegistry` 1-frame real probe + Linux `caps.json` cache (`render_node_pci`, `selected_cuda_pci`, driver/VA vendor, `PROBE_VERSION=3`): (1) `dlopen` NVIDIA NVENC (`HEVC 4:4:4/4:2:0`, `H.264`, RFI, PCI selection, zero-copy `CUdeviceptr` encode); (2) `dlopen` VA-API (`libva.so.2` + `libva-drm.so.2`: Intel `iHD` / AMD `radeonsi` H.264 + HEVC Main + Intel HEVC 4:4:4, 4-slot self-managed DPB RFI, VPP BGRA→NV12/AYUV, `DRM_PRIME_2` DMA-BUF import); (3) BSD-2-Clause `OpenH264Encoder` CPU fallback (`H.264 4:2:0` @ 1080p30 + LTR) | `crates/nexa-media/src/linux/encode/{mod.rs,nvenc.rs,vaapi.rs,vaapi_headers.rs,openh264.rs}`, `nvenc_shim.c`, `vaapi_shim.c` |
 | Input injection | Pure-Rust `reis` 0.7 EIS client with `ei_device` v2 region geometry refinement, `libxkbcommon` reverse keymap lookup (`keysym -> (keycode, level)`), `ei_text` when available, dedicated synthetic clipboard slot for unmappable Unicode/CJK (no auto-`Ctrl+V` clobbering), and honest `input_available()` | `crates/nexa-input/src/platform/linux/mod.rs` |
 | Clipboard | Shared-peer D-Bus Selection bridge for both Mutter `RemoteDesktop.Session` and `org.freedesktop.portal.Clipboard`, non-blocking pipe handling, sensitive MIME suppression (`x-kde-passwordManagerHint` etc.) before read, and isolated synthetic text slot | `crates/nexa-clip/src/platform/linux.rs` |
 | System audio | PipeWire audio monitor capture (48 kHz stereo `f32`) + `nexa-opus` (10 ms frames); degrades gracefully to `AudioUnavailable` without blocking video | `crates/nexa-media/src/linux/audio.rs` |
@@ -67,8 +67,10 @@ display.
 ## Environment Overrides (Testing & Multi-GPU)
 
 - `NEXA_LINUX_BROKER=mutter|portal` — force a specific session broker (`portal` still refused under `--consent unattended`).
-- `NEXA_LINUX_ENCODER=nvenc|openh264` — force hardware NVENC or CPU OpenH264 software fallback.
+- `NEXA_LINUX_ENCODER=nvenc|vaapi|openh264` — force hardware NVENC, hardware VA-API (Intel/AMD), or CPU OpenH264 software fallback.
 - `NEXA_NVENC_PCI=0000:01:00.0` — pin NVENC CUDA device selection to a specific PCI bus ID.
+- `NEXA_VAAPI_DEVICE=/dev/dri/renderD128` — pin VA-API to a specific DRM render node.
+- `NEXA_LINUX_ZEROCOPY=0` — disable DMA-BUF GPU zero-copy and force `FramePool` MemFd.
 
 ## Measured Benchmarks (Hawk: NixOS, GNOME Shell 50.5, RTX 5060 Ti, PipeWire 1.6.6)
 

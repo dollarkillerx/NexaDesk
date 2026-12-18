@@ -17,9 +17,12 @@ use crate::{
 
 pub mod nvenc;
 pub mod openh264;
+pub mod vaapi;
+pub mod vaapi_headers;
 
 pub use nvenc::{NvencEncoder, NvencProbeResult};
 pub use openh264::{OPENH264_MAX_FPS, OPENH264_MAX_HEIGHT, OPENH264_MAX_WIDTH, OpenH264Encoder};
+pub use vaapi::{VaapiEncoder, VaapiNode, VaapiProbeResult};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncoderKind {
@@ -50,6 +53,7 @@ pub struct EncoderReport {
     pub primary: EncoderKind,
     pub render_node_pci: Option<String>,
     pub selected_cuda_pci: Option<String>,
+    pub vaapi_vendor: Option<String>,
     pub nvidia_driver: Option<String>,
     pub drm_driver: Option<String>,
     /// Populated when running in degraded software mode (`OpenH264`).
@@ -143,6 +147,7 @@ fn encoder_override() -> Option<EncoderKind> {
     let val = std::env::var("NEXA_LINUX_ENCODER").ok()?;
     match val.trim().to_ascii_lowercase().as_str() {
         "nvenc" => Some(EncoderKind::Nvenc),
+        "vaapi" | "va-api" => Some(EncoderKind::Vaapi),
         "openh264" | "software" | "sw" => Some(EncoderKind::OpenH264),
         _ => None,
     }
@@ -156,7 +161,8 @@ fn probe_live_uncached() -> EncoderReport {
 
     let mut skipped = Vec::new();
 
-    if forced != Some(EncoderKind::OpenH264) {
+    // 1. NVIDIA NVENC (unless explicitly overridden to vaapi or openh264)
+    if forced.is_none() || forced == Some(EncoderKind::Nvenc) {
         let nv = nvenc::probe_detailed();
         if !nv.caps.encode.is_empty() {
             return EncoderReport {
@@ -164,6 +170,7 @@ fn probe_live_uncached() -> EncoderReport {
                 primary: EncoderKind::Nvenc,
                 render_node_pci,
                 selected_cuda_pci: nv.selected_cuda_pci,
+                vaapi_vendor: None,
                 nvidia_driver,
                 drm_driver,
                 degraded_reason: None,
@@ -174,58 +181,103 @@ fn probe_live_uncached() -> EncoderReport {
             .skip_reason
             .unwrap_or_else(|| "NVENC unavailable".to_owned());
         skipped.push((EncoderKind::Nvenc, reason));
+        if forced == Some(EncoderKind::Nvenc) {
+            return EncoderReport {
+                caps: Caps {
+                    encode: Vec::new(),
+                    decode: Vec::new(),
+                    rfi: false,
+                    ltr: false,
+                    max_fps: 60,
+                },
+                primary: EncoderKind::Nvenc,
+                render_node_pci,
+                selected_cuda_pci: None,
+                vaapi_vendor: None,
+                nvidia_driver,
+                drm_driver,
+                degraded_reason: Some(
+                    "NEXA_LINUX_ENCODER=nvenc was forced but NVENC probe failed".into(),
+                ),
+                skipped,
+            };
+        }
     } else {
         skipped.push((
             EncoderKind::Nvenc,
+            format!(
+                "skipped by NEXA_LINUX_ENCODER={} override",
+                forced.unwrap().as_str()
+            ),
+        ));
+    }
+
+    // 2. VA-API hardware encoder (Intel iHD / AMD radeonsi)
+    if forced.is_none() || forced == Some(EncoderKind::Vaapi) {
+        let va = vaapi::probe_detailed();
+        if !va.caps.encode.is_empty() {
+            return EncoderReport {
+                caps: va.caps,
+                primary: EncoderKind::Vaapi,
+                render_node_pci: va.pci_slot.or(render_node_pci),
+                selected_cuda_pci: None,
+                vaapi_vendor: va.vendor,
+                nvidia_driver,
+                drm_driver,
+                degraded_reason: None,
+                skipped,
+            };
+        }
+        let reason = va
+            .skip_reason
+            .unwrap_or_else(|| "VA-API unavailable".to_owned());
+        skipped.push((EncoderKind::Vaapi, reason));
+        if forced == Some(EncoderKind::Vaapi) {
+            return EncoderReport {
+                caps: Caps {
+                    encode: Vec::new(),
+                    decode: Vec::new(),
+                    rfi: false,
+                    ltr: false,
+                    max_fps: 60,
+                },
+                primary: EncoderKind::Vaapi,
+                render_node_pci,
+                selected_cuda_pci: None,
+                vaapi_vendor: va.vendor,
+                nvidia_driver,
+                drm_driver,
+                degraded_reason: Some(
+                    "NEXA_LINUX_ENCODER=vaapi was forced but VA-API 1-frame probe failed".into(),
+                ),
+                skipped,
+            };
+        }
+    } else {
+        skipped.push((
+            EncoderKind::Vaapi,
             "skipped by NEXA_LINUX_ENCODER=openh264 override".into(),
         ));
     }
 
-    // Phase 2 slot: VaapiBackend will probe Intel / AMD hardware here before falling back.
-    if forced != Some(EncoderKind::Nvenc) {
-        skipped.push((
-            EncoderKind::Vaapi,
-            "VA-API hardware backend scheduled for Phase 2".into(),
-        ));
-    }
-
-    if forced == Some(EncoderKind::Nvenc) {
-        return EncoderReport {
-            caps: Caps {
-                encode: Vec::new(),
-                decode: Vec::new(),
-                rfi: false,
-                ltr: false,
-                max_fps: 60,
-            },
-            primary: EncoderKind::Nvenc,
-            render_node_pci,
-            selected_cuda_pci: None,
-            nvidia_driver,
-            drm_driver,
-            degraded_reason: Some(
-                "NEXA_LINUX_ENCODER=nvenc was forced but NVENC probe failed".into(),
-            ),
-            skipped,
-        };
-    }
-
+    // 3. BSD-2-Clause OpenH264 CPU software fallback (capped at 1080p30 + LTR)
     let sw_caps = openh264::probe_caps();
-    let hw_reason = skipped
+    let hw_summary = skipped
         .iter()
-        .find(|(k, _)| *k == EncoderKind::Nvenc)
-        .map(|(_, r)| r.clone())
-        .unwrap_or_else(|| "no hardware encoder available".into());
+        .map(|(k, r)| format!("{}: {r}", k.as_str()))
+        .collect::<Vec<_>>()
+        .join("; ");
 
     EncoderReport {
         caps: sw_caps,
         primary: EncoderKind::OpenH264,
         render_node_pci,
         selected_cuda_pci: None,
+        vaapi_vendor: None,
         nvidia_driver,
         drm_driver,
         degraded_reason: Some(format!(
-            "software encoding via OpenH264 (capped at 1080p30; hardware skipped: {hw_reason})"
+            "software encoding via OpenH264 (capped at 1080p30; hardware skipped: {hw_summary})"
         )),
         skipped,
     }
@@ -254,8 +306,11 @@ pub fn probe_report() -> EncoderReport {
                     .clone()
                     .unwrap_or_else(|| "none".into()),
                 drm_driver: report.drm_driver.clone().unwrap_or_else(|| "none".into()),
-                libva_driver_override: std::env::var("LIBVA_DRIVER_NAME")
-                    .unwrap_or_else(|_| "auto".into()),
+                libva_driver_override: report
+                    .vaapi_vendor
+                    .clone()
+                    .or_else(|| std::env::var("LIBVA_DRIVER_NAME").ok())
+                    .unwrap_or_else(|| "auto".into()),
                 encoder_override: std::env::var("NEXA_LINUX_ENCODER")
                     .unwrap_or_else(|_| "auto".into()),
             });
@@ -275,36 +330,49 @@ pub fn probe_caps() -> Caps {
 }
 
 /// Creates the best matching Linux video encoder for `config` according to the active
-/// `EncoderRegistry` ladder (`NvencBackend` -> `OpenH264Backend`).
+/// `EncoderRegistry` ladder (`NvencBackend` -> `VaapiBackend` -> `OpenH264Backend`).
 pub fn create_encoder(config: EncoderConfig) -> Result<Box<dyn Encoder>> {
     let forced = encoder_override();
 
     if forced == Some(EncoderKind::OpenH264) {
         return Ok(Box::new(OpenH264Encoder::new(config)?));
     }
-
     if forced == Some(EncoderKind::Nvenc) {
         return Ok(Box::new(NvencEncoder::new(config)?));
     }
+    if forced == Some(EncoderKind::Vaapi) {
+        return Ok(Box::new(VaapiEncoder::new(config)?));
+    }
 
-    // Try hardware NVENC first when available.
+    // 1. Hardware NVENC
     if NvencEncoder::available() {
         match NvencEncoder::new(config) {
             Ok(enc) => return Ok(Box::new(enc)),
             Err(nv_err) => {
-                // Only fall back to OpenH264 when the negotiated stream is H.264 4:2:0.
-                if config.codec == Codec::H264 && config.chroma == Chroma::Yuv420 {
-                    eprintln!(
-                        "[nexa-media/linux] NVENC open failed ({nv_err}); falling back to OpenH264"
-                    );
-                    return Ok(Box::new(OpenH264Encoder::new(config)?));
-                }
-                return Err(nv_err);
+                eprintln!(
+                    "[nexa-media/linux] NVENC open failed ({nv_err}); trying VA-API / OpenH264"
+                );
             }
         }
     }
 
-    // Software fallback (H.264 4:2:0 @ <= 1080p30).
+    // 2. Hardware VA-API (Intel iHD / AMD radeonsi)
+    if VaapiEncoder::available() {
+        match VaapiEncoder::new(config) {
+            Ok(enc) => return Ok(Box::new(enc)),
+            Err(va_err) => {
+                if config.codec == Codec::H264 && config.chroma == Chroma::Yuv420 {
+                    eprintln!(
+                        "[nexa-media/linux] VA-API open failed ({va_err}); falling back to OpenH264"
+                    );
+                } else {
+                    return Err(va_err);
+                }
+            }
+        }
+    }
+
+    // 3. Software fallback (H.264 4:2:0 @ <= 1080p30)
     if config.codec == Codec::H264 && config.chroma == Chroma::Yuv420 {
         return Ok(Box::new(OpenH264Encoder::new(config)?));
     }

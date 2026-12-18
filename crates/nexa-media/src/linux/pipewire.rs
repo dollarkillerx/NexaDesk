@@ -19,10 +19,12 @@ use crate::{
     CaptureConfig, CaptureEvent, CapturedFrame, Capturer, CursorImage, CursorSample, CursorSource,
     DisplayMode, MediaError, NativeImage, Rect, Result,
     fanout::{Fanout, Feed, Source, Update},
-    frame::{BgraFrame, FrameBuf, FramePool},
+    frame::{BgraFrame, FrameBuf, FramePool, GpuSurfaceOps},
 };
 
 use super::broker::{SessionBroker, StreamTarget};
+use super::dmabuf::{DmaBufDecision, EglCudaImporter, SyncTimelineInfo, decide_dmabuf_mode};
+use super::encode::{EncoderKind, probe_report};
 
 #[derive(Clone, Default)]
 pub struct SharedCursor {
@@ -92,9 +94,24 @@ impl CursorSource for LinuxCursorSource {
 }
 
 #[derive(Clone)]
+enum PictureSurface {
+    Bgra(Arc<BgraFrame>),
+    Gpu(Arc<dyn GpuSurfaceOps>),
+}
+
+impl PictureSurface {
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Bgra(b) => (b.width, b.height),
+            Self::Gpu(g) => (g.width(), g.height()),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct CapturedPicture {
     seq: u64,
-    frame: Arc<BgraFrame>,
+    surface: PictureSurface,
     captured_at: Instant,
     dirty: Vec<Rect>,
     cursor: SharedCursor,
@@ -311,7 +328,7 @@ impl Capturer for LinuxCapturer {
             },
             Update::Picture(p) => p,
         };
-        let sz = (pic.frame.width, pic.frame.height);
+        let sz = pic.surface.dimensions();
         if self.last_size != (0, 0) && sz != self.last_size {
             self.last_size = sz;
             self.last_seq = 0;
@@ -346,19 +363,26 @@ impl Capturer for LinuxCapturer {
         self.last_seq = pic.seq;
         self.last_cursor_rect = cur_cursor_rect;
 
-        let frame = if self.config.show_cursor
+        let image = if self.config.show_cursor
             && pic.cursor.visible
             && let (Some((cx, cy)), Some(img)) = (pic.cursor.position, &pic.cursor.image)
         {
-            let mut blended = (*pic.frame).clone();
+            let base = match &pic.surface {
+                PictureSurface::Bgra(b) => Arc::clone(b),
+                PictureSurface::Gpu(g) => g.readback_bgra()?,
+            };
+            let mut blended = (*base).clone();
             blend_cursor_bgra(&mut blended, cx, cy, img);
-            Arc::new(blended)
+            NativeImage::Bgra(Arc::new(blended))
         } else {
-            Arc::clone(&pic.frame)
+            match &pic.surface {
+                PictureSurface::Bgra(b) => NativeImage::Bgra(Arc::clone(b)),
+                PictureSurface::Gpu(g) => NativeImage::Gpu(Arc::clone(g)),
+            }
         };
 
         Ok(CaptureEvent::Frame(CapturedFrame {
-            image: NativeImage::Bgra(frame),
+            image,
             captured_at: pic.captured_at,
             dirty,
         }))
@@ -460,6 +484,35 @@ fn run_video_loop(
     let fmt_param = Arc::clone(&fmt_state);
     let tx_state = tx.clone();
 
+    // Decide once at stream startup whether in-callback EGL-CUDA DMA-BUF zero-copy is eligible.
+    // On Optimus hybrid-GPU mismatches (compositor render PCI != CUDA PCI), locks cleanly to
+    // FramePool MemFd once — never thrashes at runtime.
+    let disabled_by_env = std::env::var("NEXA_LINUX_ZEROCOPY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "0" | "false" | "off"));
+    let enc_report = probe_report();
+    let egl_cuda: Option<EglCudaImporter> = if enc_report.primary == EncoderKind::Nvenc
+        && matches!(
+            decide_dmabuf_mode(
+                enc_report.primary,
+                enc_report.render_node_pci.as_deref(),
+                enc_report.selected_cuda_pci.as_deref(),
+                true,
+                disabled_by_env,
+            ),
+            DmaBufDecision::AllowGpuZeroCopy { .. }
+        ) {
+        if let Some(ref cuda_pci) = enc_report.selected_cuda_pci {
+            find_drm_render_node_for_pci(cuda_pci)
+                .and_then(|render_path| EglCudaImporter::open(cuda_pci, &render_path).ok())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut dmabuf_locked_off = egl_cuda.is_none();
+
     let _listener = match stream
         .add_local_listener_with_user_data(())
         .state_changed(move |_, _, _old, new| {
@@ -511,10 +564,11 @@ fn run_video_loop(
             };
             let captured_at = Instant::now();
 
-            // Extract SPA_META_Cursor & SPA_META_VideoDamage via raw spa_buffer.
+            // Extract SPA_META_Cursor, SPA_META_VideoDamage & SPA_META_SyncTimeline via raw spa_buffer.
             let raw_buf = unsafe { (*raw_pw).buffer };
             let mut dirty = Vec::new();
             let mut cursor_changed = false;
+            let mut sync_points: Option<(u64, u64)> = None;
             if !raw_buf.is_null() {
                 unsafe {
                     let metas = std::slice::from_raw_parts(
@@ -522,7 +576,14 @@ fn run_video_loop(
                         (*raw_buf).n_metas as usize,
                     );
                     for m in metas {
-                        if m.type_ == libspa::sys::SPA_META_VideoDamage && !m.data.is_null() {
+                        if m.type_ == libspa::sys::SPA_META_SyncTimeline
+                            && !m.data.is_null()
+                            && m.size as usize
+                                >= std::mem::size_of::<libspa::sys::spa_meta_sync_timeline>()
+                        {
+                            let tl = &*(m.data as *const libspa::sys::spa_meta_sync_timeline);
+                            sync_points = Some((tl.acquire_point, tl.release_point));
+                        } else if m.type_ == libspa::sys::SPA_META_VideoDamage && !m.data.is_null() {
                             let count = m.size as usize / std::mem::size_of::<libspa::sys::spa_meta_region>();
                             let regions = std::slice::from_raw_parts(
                                 m.data as *const libspa::sys::spa_meta_region,
@@ -655,6 +716,71 @@ fn run_video_loop(
                 return;
             }
 
+            // Safe in-callback DMA-BUF zero-copy path (NVIDIA EGL-CUDA):
+            // Requires SPA_META_SyncTimeline on NVIDIA; imports + GPU-copies into owned
+            // pooled CUDA surface synchronously before `_pw_guard` requeues `pw_buffer`.
+            if d0.type_ == libspa::sys::SPA_DATA_DmaBuf && !dmabuf_locked_off {
+                if let Some(ref importer) = egl_cuda {
+                    let sync_fds: Vec<i32> = datas
+                        .iter()
+                        .skip(1)
+                        .filter(|d| d.type_ == libspa::sys::SPA_DATA_SyncObj && d.fd >= 0)
+                        .map(|d| d.fd as i32)
+                        .collect();
+                    let timeline = sync_points.and_then(|(acq_pt, rel_pt)| {
+                        let acq_fd = *sync_fds.first()?;
+                        let rel_fd = *sync_fds.get(1).unwrap_or(&acq_fd);
+                        Some(SyncTimelineInfo {
+                            acquire_fd: acq_fd,
+                            acquire_point: acq_pt,
+                            release_fd: rel_fd,
+                            release_point: rel_pt,
+                        })
+                    });
+                    if timeline.is_none() {
+                        // Mandatory SPA_META_SyncTimeline absent on NVIDIA -> lock to FramePool MemFd.
+                        eprintln!(
+                            "[nexa-media/pipewire] NVIDIA DMA-BUF missing SPA_META_SyncTimeline; locking stream to FramePool MemFd"
+                        );
+                        dmabuf_locked_off = true;
+                    } else if d0.fd >= 0 {
+                        // DRM_FORMAT_XRGB8888 ('XR24') / DRM_FORMAT_XBGR8888 ('XB24')
+                        let fourcc: u32 = if fmt.2 { 0x3432_4258 } else { 0x3432_5258 };
+                        let content_epoch = epoch.fetch_add(1, Relaxed);
+                        match importer.import_in_callback(
+                            d0.fd as i32,
+                            fourcc,
+                            fmt.0,
+                            fmt.1,
+                            stride,
+                            offset as u32,
+                            0x00ff_ffff_ffff_ffffu64, // DRM_FORMAT_MOD_INVALID (implicit modifier)
+                            content_epoch,
+                            timeline,
+                        ) {
+                            Ok(gpu_surf) => {
+                                let seq = pic_seq.fetch_add(1, Relaxed);
+                                let pic = CapturedPicture {
+                                    seq,
+                                    surface: PictureSurface::Gpu(gpu_surf),
+                                    captured_at,
+                                    dirty: Vec::new(), // Drop dirty-row partial upload on GPU zero-copy path
+                                    cursor: cursor_hub.snapshot(),
+                                };
+                                let _ = tx.try_send(PwEvent::Picture(pic));
+                                return;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[nexa-media/pipewire] EGL-CUDA DMA-BUF import failed ({e}); locking stream to FramePool MemFd"
+                                );
+                                dmabuf_locked_off = true;
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut pixels: Option<FrameBuf> = None;
             let end_off = offset.checked_add(size);
             if !d0.data.is_null()
@@ -717,13 +843,13 @@ fn run_video_loop(
                     let seq = pic_seq.fetch_add(1, Relaxed);
                     let pic = CapturedPicture {
                         seq,
-                        frame: Arc::new(BgraFrame {
+                        surface: PictureSurface::Bgra(Arc::new(BgraFrame {
                             width: fmt.0,
                             height: fmt.1,
                             stride,
                             content_epoch,
                             data,
-                        }),
+                        })),
                         captured_at,
                         dirty,
                         cursor: cursor_hub.snapshot(),
@@ -764,6 +890,27 @@ fn run_video_loop(
 
     let _ = ready.send(Ok(()));
     mainloop.run();
+}
+
+fn find_drm_render_node_for_pci(target_pci: &str) -> Option<String> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("renderD"))
+        .collect();
+    names.sort();
+    for name in names {
+        let uevent = std::fs::read_to_string(format!("/sys/class/drm/{name}/device/uevent")).ok()?;
+        for line in uevent.lines() {
+            if let Some(slot) = line.strip_prefix("PCI_SLOT_NAME=")
+                && slot.trim().eq_ignore_ascii_case(target_pci)
+            {
+                return Some(format!("/dev/dri/{name}"));
+            }
+        }
+    }
+    None
 }
 
 fn build_video_format_pod() -> Vec<u8> {

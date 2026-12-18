@@ -245,6 +245,10 @@ impl Encoder for OpenH264Encoder {
 
         match &frame.image {
             NativeImage::Bgra(bgra) => self.fill_i420_from_bgra(bgra)?,
+            NativeImage::Gpu(gpu) => {
+                let bgra = gpu.readback_bgra()?;
+                self.fill_i420_from_bgra(&bgra)?;
+            }
             NativeImage::Cpu(cpu) => self.fill_i420_from_cpu_nv12(cpu)?,
         }
 

@@ -226,16 +226,23 @@ pub fn run_doctor(data_dir: &Path, unattended: bool, virtual_monitor: bool) -> R
             },
         );
     } else if enc.primary.is_hardware() {
+        let extra = if let Some(ref vendor) = enc.vaapi_vendor {
+            format!("vendor={vendor}")
+        } else {
+            format!(
+                "cuda_pci={}",
+                enc.selected_cuda_pci.as_deref().unwrap_or("n/a")
+            )
+        };
         report.push(
             "video-encoder",
             CheckStatus::Ok {
                 detail: format!(
-                    "{} ({} profiles, rfi={}, max_fps={}, cuda_pci={}, render_pci={})",
+                    "{} ({} profiles, rfi={}, max_fps={}, {extra}, render_pci={})",
                     enc.primary.as_str(),
                     enc.caps.encode.len(),
                     enc.caps.rfi,
                     enc.caps.max_fps,
-                    enc.selected_cuda_pci.as_deref().unwrap_or("n/a"),
                     enc.render_node_pci.as_deref().unwrap_or("n/a"),
                 ),
             },

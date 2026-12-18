@@ -172,6 +172,30 @@ impl BgraFrame {
     }
 }
 
+/// GPU surface backend tag for owned Linux zero-copy surfaces carried through `Fanout`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuSurfaceBackend {
+    Cuda,
+    Vaapi,
+}
+
+/// Pure-Rust trait handle for an **owned, refcounted** GPU surface (CUDA device buffer or
+/// VA-API surface) copied synchronously inside PipeWire's `process` callback before returning
+/// `pw_buffer`.
+///
+/// Kept outside `linux-desktop` so `nexa-web` can perform a 1-shot idle D->H readback via
+/// `readback_bgra()` without linking PipeWire, CUDA, EGL, or libva.
+pub trait GpuSurfaceOps: Send + Sync {
+    fn width(&self) -> u32;
+    fn height(&self) -> u32;
+    fn content_epoch(&self) -> u64;
+    fn backend(&self) -> GpuSurfaceBackend;
+    fn as_any(&self) -> &dyn std::any::Any;
+    /// Performs a 1-shot D->H readback into an owned [`BgraFrame`] (used by `nexa-web`
+    /// idle 4:4:4 tile refinement or cross-GPU/software fallback).
+    fn readback_bgra(&self) -> crate::Result<Arc<BgraFrame>>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
