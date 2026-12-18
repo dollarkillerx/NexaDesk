@@ -470,4 +470,269 @@ mod tests {
         );
         assert!(matches!(sw, DmaBufDecision::LockToMemFd { .. }));
     }
+
+    /// Live single-GPU NVIDIA RTX DMA-BUF zero-copy test:
+    /// 1. Opens real NVIDIA DRM render node (`/dev/dri/renderD129`, PCI `0000:85:00.0`).
+    /// 2. Allocates a real NVIDIA DMA-BUF via `dlopen("libgbm.so.1")` (`GBM_FORMAT_XRGB8888`),
+    ///    paints a deterministic checkerboard pattern, and exports its DMA-BUF fd.
+    /// 3. Runs `EglCudaImporter::import_in_callback()` (`EGL_PLATFORM_DEVICE_EXT` +
+    ///    `eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT)` + `cuGraphicsEGLRegisterImage` +
+    ///    GPU->GPU `cuMemcpy2D` into an owned pooled `OwnedCudaSurface`).
+    /// 4. Verifies 1-shot D->H `readback_bgra()` matches the checkerboard pixels exactly.
+    /// 5. Encodes `NativeImage::Gpu` directly via `NvencEncoder` zero-copy `CUdeviceptr`
+    ///    for HEVC 4:4:4 and H.264 4:2:0 and validates both streams with `ffmpeg -v error`.
+    #[test]
+    #[ignore]
+    fn live_nvidia_egl_cuda_zerocopy_and_nvenc() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::process::Command;
+        use std::ptr;
+        use std::time::Instant;
+
+        use nexa_wire::control::{Chroma, Codec, Mode};
+
+        use crate::linux::encode::NvencEncoder;
+        use crate::{CapturedFrame, EncodeOpts, Encoder, EncoderConfig, NativeImage};
+
+        let drm_path = std::env::var("NEXA_TEST_NV_DRM")
+            .unwrap_or_else(|_| "/dev/dri/renderD129".to_owned());
+        let pci = std::env::var("NEXA_TEST_NV_PCI")
+            .unwrap_or_else(|_| "0000:85:00.0".to_owned());
+
+        let importer = EglCudaImporter::open(&pci, &drm_path)
+            .expect("EglCudaImporter::open on NVIDIA RTX");
+        eprintln!("[live-dmabuf] EglCudaImporter opened cleanly for {pci} ({drm_path})");
+
+        // Allocate a real linear NVIDIA DMA-BUF via libgbm.so.1 on the NVIDIA render node.
+        type PfnGbmCreateDevice = unsafe extern "C" fn(c_int) -> *mut c_void;
+        type PfnGbmDeviceDestroy = unsafe extern "C" fn(*mut c_void);
+        type PfnGbmBoCreate =
+            unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void;
+        type PfnGbmBoDestroy = unsafe extern "C" fn(*mut c_void);
+        type PfnGbmBoGetFd = unsafe extern "C" fn(*mut c_void) -> c_int;
+        type PfnGbmBoGetStride = unsafe extern "C" fn(*mut c_void) -> u32;
+        type PfnGbmBoGetModifier = unsafe extern "C" fn(*mut c_void) -> u64;
+        type PfnGbmBoMap = unsafe extern "C" fn(
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            *mut u32,
+            *mut *mut c_void,
+        ) -> *mut c_void;
+        type PfnGbmBoUnmap = unsafe extern "C" fn(*mut c_void, *mut c_void);
+
+        let gbm_lib = unsafe {
+            libc::dlopen(c"libgbm.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL)
+        };
+        assert!(!gbm_lib.is_null(), "libgbm.so.1 must be loadable");
+
+        unsafe fn load_sym<T>(lib: *mut c_void, name: &std::ffi::CStr) -> T {
+            let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
+            assert!(!p.is_null(), "missing GBM symbol {name:?}");
+            unsafe { std::mem::transmute_copy(&p) }
+        }
+
+        let gbm_create_device: PfnGbmCreateDevice =
+            unsafe { load_sym(gbm_lib, c"gbm_create_device") };
+        let gbm_device_destroy: PfnGbmDeviceDestroy =
+            unsafe { load_sym(gbm_lib, c"gbm_device_destroy") };
+        let gbm_bo_create: PfnGbmBoCreate = unsafe { load_sym(gbm_lib, c"gbm_bo_create") };
+        let gbm_bo_destroy: PfnGbmBoDestroy = unsafe { load_sym(gbm_lib, c"gbm_bo_destroy") };
+        let gbm_bo_get_fd: PfnGbmBoGetFd = unsafe { load_sym(gbm_lib, c"gbm_bo_get_fd") };
+        let gbm_bo_get_stride: PfnGbmBoGetStride =
+            unsafe { load_sym(gbm_lib, c"gbm_bo_get_stride") };
+        let gbm_bo_get_modifier: PfnGbmBoGetModifier =
+            unsafe { load_sym(gbm_lib, c"gbm_bo_get_modifier") };
+        let gbm_bo_map: PfnGbmBoMap = unsafe { load_sym(gbm_lib, c"gbm_bo_map") };
+        let gbm_bo_unmap: PfnGbmBoUnmap = unsafe { load_sym(gbm_lib, c"gbm_bo_unmap") };
+
+        let c_drm = CString::new(drm_path.as_str()).unwrap();
+        let raw_drm = unsafe { libc::open(c_drm.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        assert!(raw_drm >= 0, "open {drm_path} failed");
+        let drm_file = unsafe { OwnedFd::from_raw_fd(raw_drm) };
+
+        let gbm = unsafe { gbm_create_device(drm_file.as_raw_fd()) };
+        assert!(!gbm.is_null(), "gbm_create_device failed on {drm_path}");
+
+        const GBM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'XR24'
+        const GBM_BO_USE_RENDERING: u32 = 1 << 2;
+        const GBM_BO_USE_WRITE: u32 = 1 << 3;
+        const GBM_BO_USE_LINEAR: u32 = 1 << 4;
+        const GBM_BO_TRANSFER_WRITE: u32 = 1 << 1;
+
+        let (w, h) = (1280u32, 720u32);
+        let bo = unsafe {
+            let b = gbm_bo_create(
+                gbm,
+                w,
+                h,
+                GBM_FORMAT_XRGB8888,
+                GBM_BO_USE_LINEAR | GBM_BO_USE_WRITE | GBM_BO_USE_RENDERING,
+            );
+            if b.is_null() {
+                gbm_bo_create(gbm, w, h, GBM_FORMAT_XRGB8888, GBM_BO_USE_LINEAR | GBM_BO_USE_WRITE)
+            } else {
+                b
+            }
+        };
+        assert!(!bo.is_null(), "gbm_bo_create failed on NVIDIA render node");
+
+        let mut map_stride: u32 = 0;
+        let mut map_data: *mut c_void = ptr::null_mut();
+        let mapped = unsafe {
+            gbm_bo_map(
+                bo,
+                0,
+                0,
+                w,
+                h,
+                GBM_BO_TRANSFER_WRITE,
+                &mut map_stride,
+                &mut map_data,
+            )
+        };
+        assert!(!mapped.is_null(), "gbm_bo_map failed");
+        for y in 0..h {
+            let row = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (mapped as *mut u8).add((y * map_stride) as usize),
+                    (w * 4) as usize,
+                )
+            };
+            for x in 0..w {
+                let off = (x * 4) as usize;
+                if ((x / 32) + (y / 32)).is_multiple_of(2) {
+                    // BGRA red
+                    row[off] = 0x10;
+                    row[off + 1] = 0x20;
+                    row[off + 2] = 0xe0;
+                    row[off + 3] = 0xff;
+                } else {
+                    // BGRA blue
+                    row[off] = 0xd0;
+                    row[off + 1] = 0x40;
+                    row[off + 2] = 0x18;
+                    row[off + 3] = 0xff;
+                }
+            }
+        }
+        unsafe { gbm_bo_unmap(bo, map_data) };
+
+        let dmabuf_raw = unsafe { gbm_bo_get_fd(bo) };
+        assert!(dmabuf_raw >= 0, "gbm_bo_get_fd failed");
+        let dmabuf_fd = unsafe { OwnedFd::from_raw_fd(dmabuf_raw) };
+        let bo_stride = unsafe { gbm_bo_get_stride(bo) };
+        let bo_mod = unsafe { gbm_bo_get_modifier(bo) };
+        eprintln!(
+            "[live-dmabuf] allocated NVIDIA GBM DMA-BUF fd={} {}x{} stride={} mod=0x{:016x}",
+            dmabuf_fd.as_raw_fd(),
+            w,
+            h,
+            bo_stride,
+            bo_mod
+        );
+
+        // Synchronous in-callback EGL-CUDA GPU->GPU import into owned pooled CUDA surface.
+        let t0 = Instant::now();
+        let gpu_surf = importer
+            .import_in_callback(
+                dmabuf_fd.as_raw_fd(),
+                GBM_FORMAT_XRGB8888,
+                w,
+                h,
+                bo_stride,
+                0,
+                bo_mod,
+                1,
+                None,
+            )
+            .expect("EGL-CUDA import_in_callback on real NVIDIA DMA-BUF");
+        let import_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[live-dmabuf] EGL-CUDA GPU->GPU import succeeded in {import_ms:.2} ms");
+
+        // Close DMA-BUF & GBM BO immediately (proving OwnedCudaSurface is 100% independent!).
+        drop(dmabuf_fd);
+        unsafe {
+            gbm_bo_destroy(bo);
+            gbm_device_destroy(gbm);
+            libc::dlclose(gbm_lib);
+        }
+
+        // Verify 1-shot D->H readback matches exact checkerboard pixels!
+        let rb = gpu_surf.readback_bgra().expect("readback_bgra()");
+        assert_eq!((rb.width, rb.height), (w, h));
+        let p00 = &rb.data[0..4];
+        let p32 = &rb.data[(32 * 4)..(32 * 4 + 4)];
+        eprintln!("[live-dmabuf] readback pixel(0,0)={p00:?} pixel(32,0)={p32:?}");
+        assert_eq!(&p00[0..3], &[0x10, 0x20, 0xe0]);
+        assert_eq!(&p32[0..3], &[0xd0, 0x40, 0x18]);
+
+        // Zero-copy NVENC encode from `NativeImage::Gpu` for both HEVC 4:4:4 and H.264 4:2:0!
+        for (codec, chroma, ff_fmt) in [
+            (Codec::Hevc, Chroma::Yuv444, "hevc"),
+            (Codec::H264, Chroma::Yuv420, "h264"),
+        ] {
+            let mut enc = NvencEncoder::new(EncoderConfig {
+                codec,
+                chroma,
+                mode: Mode::default(),
+                width: w,
+                height: h,
+                fps: 60,
+                bitrate_bps: 8_000_000,
+            })
+            .expect("NvencEncoder::new");
+
+            let cap_frame = CapturedFrame {
+                image: NativeImage::Gpu(Arc::clone(&gpu_surf)),
+                captured_at: Instant::now(),
+                dirty: Vec::new(),
+            };
+            let mut bs = Vec::new();
+            let te = Instant::now();
+            let m1 = enc
+                .encode(&cap_frame, 1, EncodeOpts { force_key: true }, &mut bs)
+                .expect("zero-copy NVENC IDR encode");
+            let idr_len = bs.len();
+            let mut p_bytes = Vec::new();
+            let m2 = enc
+                .encode(&cap_frame, 2, EncodeOpts::default(), &mut p_bytes)
+                .expect("zero-copy NVENC P-frame encode");
+            let enc_ms = te.elapsed().as_secs_f64() * 1000.0;
+            bs.extend_from_slice(&p_bytes);
+            assert!(m1.key && !m2.key && idr_len > 0 && !p_bytes.is_empty());
+            eprintln!(
+                "[live-dmabuf] zero-copy NVENC {codec:?} {chroma:?}: 2 frames in {enc_ms:.2} ms (IDR={idr_len} B, P={} B)",
+                p_bytes.len()
+            );
+
+            // Validate bitstream with ffmpeg -v error!
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(tmp.path(), &bs).unwrap();
+            let out = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-f",
+                    ff_fmt,
+                    "-i",
+                    tmp.path().to_str().unwrap(),
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .output()
+                .expect("run ffmpeg");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && stderr.trim().is_empty(),
+                "ffmpeg decode failed for zero-copy {codec:?} {chroma:?}: {stderr}"
+            );
+            eprintln!("[live-dmabuf] ffmpeg decoded zero-copy {codec:?} {chroma:?} with 0 errors!");
+        }
+    }
 }

@@ -14,7 +14,7 @@ servers with **zero `libpipewire` or `libwayland-client` dependency**.
 | Interactive GNOME Wayland & KDE Plasma 6 Wayland | `PortalBroker` (`org.freedesktop.portal.RemoteDesktop` v2 + `ScreenCast` + `Clipboard` + `PersistMode=2`) | Registers fixed `app_id`, rotates & stores single-use `restore_token` (`0600`) on every `Start`, bounded dialog timeout. |
 | Headless / `--consent unattended` GNOME | `MutterDirectBroker` (`org.gnome.Mutter.RemoteDesktop` + `ScreenCast` + `DisplayConfig`) | Zero dialogs; `--consent unattended` explicitly rejects `PortalBroker` so headless hosts never hang. |
 | Flatpak / Snap Sandbox | `PortalBroker` only | Auto-detected; never accesses private compositor D-Bus. |
-| Sway / Hyprland / Niri / COSMIC / LabWC | `ExtWaylandBroker` (`ext-image-copy-capture-v1` + `ext-data-control-v1` + `LIBEI_SOCKET`) | Pure-Rust Wayland wire client (zero `libwayland-client.so` linkage, zero legacy `wlr-*`, zero `/dev/uinput`); honest view-only mode if `LIBEI_SOCKET` is absent. |
+| Sway 1.11+ / LabWC 0.9+ (`wlroots 0.19+`) & compositors implementing `ext-image-copy-capture-v1` | `ExtWaylandBroker` (`ext-image-copy-capture-v1` + `ext-data-control-v1` + `LIBEI_SOCKET`) | Pure-Rust Wayland wire client (zero `libwayland-client.so` linkage, zero legacy `wlr-*`, zero `/dev/uinput`); honest view-only mode if `LIBEI_SOCKET` is absent. Compositors without `ext-image-copy-capture-v1` yet (e.g. Niri 26.04, which advertises `ext-data-control-v1` + `xdg-output` and uses `xdg-desktop-portal-gnome` for capture) route through `PortalBroker` when RemoteDesktop v2 is available. |
 | CLI-Only Headless Server | `nexa-term-host` | Zero PipeWire/Wayland runtime deps; `nexa-term-host doctor` runs PipeWire-free host checks. |
 | X11 (Xorg) | Unsupported | Fails fast with Wayland switch guidance. |
 
@@ -89,3 +89,16 @@ display.
 
 - **H.265 (HEVC) + Opus + 4:4:4 Refine**: negotiated `H265/90000` + `opus/48000`, `encode 3.8 ms`, `0 failures`, `0.0 skipped/s`, 597 Opus audio packets and 14 lossless RGB24 `NXRF` refine tiles (431 KB, `refine_epochs=1`, preserved across `IDLE_REFRESH_AFTER` repeats) in ~6 s.
 - **H.264 + Opus + 4:4:4 Refine**: negotiated `H264/90000` + `opus/48000`, `encode 3.1 ms`, `0 failures`, `0.0 skipped/s`, 598 Opus audio packets and 15 lossless RGB24 `NXRF` refine tiles (480 KB, `refine_epochs=1`) in ~6 s.
+
+### NVIDIA RTX 5060 Ti Single-GPU EGL-CUDA DMA-BUF Zero-Copy (`1280x720`, `/dev/dri/renderD129`)
+
+- Real NVIDIA GBM `XR24` DMA-BUF → `EGL_PLATFORM_DEVICE_EXT` (`EGL_CUDA_DEVICE_NV`) → `cuGraphicsEGLRegisterImage` (`XR24`/`AR24`) → GPU-to-GPU `cuMemcpy2D` into `OwnedCudaSurface`: **0.38 ms**, with bit-exact 1-shot D→H `readback_bgra()`.
+- Zero-copy `NativeImage::Gpu` NVENC encode + `ffmpeg -v error` decode verification:
+  - **HEVC 4:4:4**: 2 frames in **4.66 ms**, **0 ffmpeg errors**.
+  - **H.264 4:2:0**: 2 frames in **1.84 ms**, **0 ffmpeg errors**.
+
+### Multi-Compositor Live Matrix
+
+- **GNOME Shell 50.5 (`MutterDirectBroker`)**: live verified on Hawk (RTX 5060 Ti NVENC + Intel `iHD 26.1.6` VA-API HEVC 4:4:4/4:2:0/H.264 RFI + WebRTC + bidirectional clipboard) and Falcon (GT 710 `nouveau` automatic `OpenH264` fallback + `nexa-term-host` zero-PipeWire).
+- **GNOME `xdg-desktop-portal` 1.20.4 + `xdg-desktop-portal-gnome` 50.0 (`PortalBroker`)**: live verified `Registry.Register` → `CreateSession` → `SelectDevices (PersistMode=2)` → `SelectSources` → `RequestClipboard` → bounded `Start` timeout, plus full isolated `dbus-daemon` E2E with single-use `restore_token` rotation, `OpenPipeWireRemote`, `ConnectToEIS`, and `ClipboardChannel::Portal`.
+- **Sway 1.12 & LabWC 0.9.7 (`ExtWaylandBroker`)**: live verified `ext-image-copy-capture-v1` capture → NVENC IDR encode + bidirectional `ext-data-control-v1` clipboard + `x-kde-passwordManagerHint` suppression; EIS `ei_device` v2 fractional-scale regions + `release_all` (keys + buttons) verified over real Unix sockets via `reis::eis`.

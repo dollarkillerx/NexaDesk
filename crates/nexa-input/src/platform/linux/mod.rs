@@ -103,6 +103,7 @@ pub struct Injector {
     last_serial: u32,
     sequence: u32,
     held: HashSet<u32>,
+    held_buttons: HashSet<u32>,
     last_sync: Instant,
 }
 
@@ -125,6 +126,7 @@ impl Injector {
             last_serial: 0,
             sequence: 1,
             held: HashSet::new(),
+            held_buttons: HashSet::new(),
             last_sync: now,
         };
 
@@ -401,7 +403,7 @@ impl Injector {
         }
     }
 
-    pub fn button(&mut self, button: u32, down: bool, at: Option<(f64, f64)>, _now: Instant) {
+    pub fn button(&mut self, button: u32, down: bool, at: Option<(f64, f64)>, now: Instant) {
         self.pump_events();
         let ev_btn = match button {
             0 => BTN_LEFT,
@@ -417,6 +419,12 @@ impl Injector {
             ptr.motion_absolute(x as f32, y as f32);
             self.finish_frame(&dev);
         }
+        if down {
+            self.held_buttons.insert(button);
+        } else {
+            self.held_buttons.remove(&button);
+        }
+        self.last_sync = now;
         if let Some((dev, btn)) = self.find_device::<ei::Button>() {
             let state = if down {
                 ei::button::ButtonState::Press
@@ -492,7 +500,9 @@ impl Injector {
 
     pub fn poll_timeout(&mut self, now: Instant) {
         self.pump_events();
-        if !self.held.is_empty() && now.duration_since(self.last_sync) >= KEY_SYNC_TIMEOUT {
+        if (!self.held.is_empty() || !self.held_buttons.is_empty())
+            && now.duration_since(self.last_sync) >= KEY_SYNC_TIMEOUT
+        {
             self.release_all(now);
         }
     }
@@ -501,6 +511,10 @@ impl Injector {
         let held: Vec<u32> = self.held.iter().copied().collect();
         for raw in held {
             self.key(Hid(raw), false, false, now);
+        }
+        let buttons: Vec<u32> = self.held_buttons.iter().copied().collect();
+        for b in buttons {
+            self.button(b, false, None, now);
         }
     }
 }
@@ -698,5 +712,165 @@ xkb_keymap {
         assert_eq!(map.lookup('Y'), Some((44, true)));
         // CJK is not in this keymap -> returns None (routes to synthetic clipboard slot).
         assert_eq!(map.lookup('你'), None);
+    }
+
+    /// Real end-to-end EIS Unix-socket integration test using `reis::eis`:
+    /// verifies full `Injector::from_eis_fd` handshake, `ei_device` v2 `region_mapping_id`
+    /// with fractional scale (`1.5`), `move_absolute`, HID->evdev `key`, `button`, and
+    /// `release_all` watchdog/disconnect cleanup over a real Unix socket.
+    #[test]
+    fn eis_injector_full_handshake_regions_and_input_roundtrip() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+        use std::thread;
+
+        use reis::eis;
+        use reis::handshake::EisHandshaker;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("eis-test.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (ev_tx, ev_rx) = mpsc::channel::<String>();
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(false).unwrap();
+            let ctx = eis::Context::new(stream).unwrap();
+            let mut handshaker = EisHandshaker::new(&ctx, 1);
+
+            let mut conn: Option<eis::Connection> = None;
+            let mut seat: Option<eis::Seat> = None;
+            let mut device_sent = false;
+            let mut serial = 2u32;
+
+            'outer: loop {
+                match ctx.read() {
+                    Ok(n) if n > 0 => {}
+                    Ok(_) => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+                while let Some(res) = ctx.pending_request() {
+                    let req = match res {
+                        PendingRequestResult::Request(r) => r,
+                        other => {
+                            eprintln!("[eis-test-server] pending_request={other:?}");
+                            break 'outer;
+                        }
+                    };
+                    if conn.is_none() {
+                        if let Ok(Some(resp)) = handshaker.handle_request(req) {
+                            let s = resp.connection.seat(1);
+                            s.name("test-seat");
+                            s.capability(1, "ei_keyboard");
+                            s.capability(2, "ei_pointer_absolute");
+                            s.capability(4, "ei_button");
+                            s.capability(8, "ei_scroll");
+                            s.done();
+                            let _ = ctx.flush();
+                            conn = Some(resp.connection);
+                            seat = Some(s);
+                        }
+                        continue;
+                    }
+
+                    match req {
+                        eis::Request::Connection(_, eis::connection::Request::Sync { callback }) => {
+                            callback.done(0);
+                            let _ = ctx.flush();
+                        }
+                        eis::Request::Seat(_, eis::seat::Request::Bind { .. }) if !device_sent => {
+                            if let Some(ref s) = seat {
+                                let dev = s.device(2);
+                                dev.name("virtual-input");
+                                dev.device_type(eis::device::DeviceType::Virtual);
+                                dev.region_mapping_id("HEADLESS-1");
+                                dev.region(100, 50, 1920, 1080, 1.5);
+                                let _kb = dev.interface::<eis::Keyboard>(1);
+                                let _pa = dev.interface::<eis::PointerAbsolute>(1);
+                                let _btn = dev.interface::<eis::Button>(1);
+                                dev.done();
+                                dev.resumed(serial);
+                                serial += 1;
+                                let _ = ctx.flush();
+                                device_sent = true;
+                            }
+                        }
+                        eis::Request::PointerAbsolute(
+                            _,
+                            eis::pointer_absolute::Request::MotionAbsolute { x, y },
+                        ) => {
+                            let _ = ev_tx.send(format!("abs:{x:.1},{y:.1}"));
+                        }
+                        eis::Request::Keyboard(_, eis::keyboard::Request::Key { key, state }) => {
+                            let _ = ev_tx.send(format!("key:{key}:{state:?}"));
+                        }
+                        eis::Request::Button(_, eis::button::Request::Button { button, state }) => {
+                            let _ = ev_tx.send(format!("btn:{button:#x}:{state:?}"));
+                        }
+                        eis::Request::Connection(_, eis::connection::Request::Disconnect) => {
+                            break 'outer;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let client_stream = UnixStream::connect(&sock_path).unwrap();
+        let mut inj = Injector::from_eis_fd(OwnedFd::from(client_stream))
+            .expect("Injector::from_eis_fd handshake");
+        assert!(inj.is_ready(), "EIS injector should be ready after handshake");
+        assert_eq!(
+            inj.regions(),
+            vec![EisRegion {
+                x: 100,
+                y: 50,
+                width: 1920,
+                height: 1080,
+                scale: 1.5,
+                mapping_id: Some("HEADLESS-1".into()),
+            }]
+        );
+
+        let now = Instant::now();
+        inj.move_absolute(500.0, 250.0);
+        // USB HID Keyboard/Keypad page 0x07, usage 0x04 = 'A' -> evdev 30 (KEY_A)
+        inj.key(Hid(0x0007_0004), true, false, now);
+        // button 0 -> BTN_LEFT (0x110)
+        inj.button(0, true, None, now);
+        // release_all must release held key (30) and button (0x110)
+        inj.release_all(now);
+        drop(inj);
+
+        let _ = server.join();
+        let events: Vec<String> = ev_rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| e == "abs:500.0,250.0"),
+            "missing absolute pointer event in {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e == "key:30:Press"),
+            "missing KEY_A press in {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e == "btn:0x110:Press"),
+            "missing BTN_LEFT press in {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e == "key:30:Released"),
+            "release_all must release held KEY_A; got {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e == "btn:0x110:Released"),
+            "release_all must release held BTN_LEFT; got {events:?}"
+        );
     }
 }
