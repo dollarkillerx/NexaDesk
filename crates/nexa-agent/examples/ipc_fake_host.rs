@@ -68,6 +68,7 @@ async fn main() {
                 downloads: dir.join("Downloads/NexaDesk"),
                 limits: Default::default(),
             },
+            display_resize: Default::default(),
         },
         identity,
         store,

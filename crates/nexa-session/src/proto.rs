@@ -129,6 +129,13 @@ pub struct StreamRequest {
     /// Must stay `false` when talking to a legacy host (`max_streams <= 1`).
     #[prost(bool, tag = "9")]
     pub close_stream: bool,
+    /// Viewer display scale factor × 100 (e.g. `100` = 1×, `200` = 2× Retina; `0` = unspecified).
+    #[prost(uint32, tag = "10")]
+    pub scale_x100: u32,
+    /// When `true`, requests the host to resize a `resizable` virtual display to match
+    /// `(window_w, window_h, scale_x100)` within encoder limits and host policy.
+    #[prost(bool, tag = "11")]
+    pub match_display: bool,
     /// Stable [`Display::uid`] to bind to this stream. When non-zero, strictly wins over
     /// `display` (tag 3) and rejects stale UIDs instead of falling back to a list index.
     #[prost(uint64, tag = "12")]
@@ -384,6 +391,8 @@ mod tests {
             window_h: 1440,
             stream_id: 1,
             close_stream: false,
+            scale_x100: 200,
+            match_display: true,
             display_uid: 0xDEAD_BEEF_CAFE_BABEu64,
         })
         .into();
@@ -417,6 +426,8 @@ mod tests {
                     name: "Display 1".into(),
                     refresh_hz: 60,
                     uid: 42,
+                    resizable: true,
+                    scale_x100: 200,
                 }],
             }),
             ControlBody::StreamClosed(StreamClosed {

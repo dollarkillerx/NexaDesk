@@ -123,6 +123,7 @@ async fn rig_with(fallback: Option<Arc<FakeUi>>, tweak: impl FnOnce(&mut IpcConf
                 downloads: dir.path().join("Downloads/NexaDesk"),
                 limits: Default::default(),
             },
+            display_resize: Default::default(),
         },
         identity,
         store,

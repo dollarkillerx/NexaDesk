@@ -241,6 +241,11 @@ fn describe(display_id: CGDirectDisplayID, index: usize) -> Result<ScreenInfo, S
     } else {
         format!("Display {}", index + 1)
     };
+    let scale = if bounds.size.width > 0.0 {
+        (f64::from(size_pixels.0) / bounds.size.width * 100.0).round() as u32
+    } else {
+        100
+    };
     Ok(ScreenInfo {
         display_id,
         uid: nexa_agent::stable_display_uid(&format!("macos:{display_id}")),
@@ -249,6 +254,8 @@ fn describe(display_id: CGDirectDisplayID, index: usize) -> Result<ScreenInfo, S
         size_pixels,
         refresh_hz: CGDisplayMode::refresh_rate(Some(&mode)).round() as u32,
         name,
+        resizable: false,
+        scale_x100: scale.max(100),
     })
 }
 

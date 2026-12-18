@@ -419,6 +419,8 @@ fn screen() -> ScreenInfo {
         size_pixels: (1920, 1080),
         refresh_hz: 60,
         name: "weak host".into(),
+        resizable: false,
+        scale_x100: 100,
     }
 }
 
@@ -519,6 +521,7 @@ async fn host() -> Host {
                 downloads: dir.path().join("Downloads"),
                 limits: Default::default(),
             },
+            display_resize: Default::default(),
         },
         identity,
         store,

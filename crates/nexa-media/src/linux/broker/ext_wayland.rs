@@ -408,6 +408,7 @@ fn build_linux_displays(outputs: &[RawOutputInfo]) -> Vec<LinuxDisplay> {
                 scale,
                 refresh_hz,
                 primary: i == 0,
+                resizable: false,
                 mapping_id: connector,
             }
         })

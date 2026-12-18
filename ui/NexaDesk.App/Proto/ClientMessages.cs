@@ -216,10 +216,16 @@ public abstract record SessionCommand
     {
         public override byte[] Encode() => new ProtoWriter().Message(28, w => w.Int32(1, 0)).ToArray();
     }
+
+    /// <summary>Toggle dynamic host virtual-display resolution matching for a stream.</summary>
+    public sealed record SetMatchDisplay(bool Enabled, uint StreamId = 0) : SessionCommand
+    {
+        public override byte[] Encode() => new ProtoWriter().Message(29, w => w.Bool(1, Enabled).UInt32(2, StreamId)).ToArray();
+    }
 }
 
 /// <summary>One of the host's displays, as listed in Connected or DisplaysChanged.</summary>
-public sealed record DisplayInfo(uint Id, string Name, uint Width, uint Height, ulong Uid = 0);
+public sealed record DisplayInfo(uint Id, string Name, uint Width, uint Height, ulong Uid = 0, bool Resizable = false, uint ScaleX100 = 100);
 
 public sealed record KnownHost(string Key, string Name, ulong LastSeen);
 
@@ -409,8 +415,9 @@ public static class ClientCodec
 
     static DisplayInfo Display(ReadOnlySpan<byte> data)
     {
-        uint id = 0, w = 0, h = 0;
+        uint id = 0, w = 0, h = 0, scaleX100 = 0;
         ulong uid = 0;
+        var resizable = false;
         var name = "";
         var r = new ProtoReader(data);
         while (r.Next(out var f))
@@ -422,10 +429,12 @@ public static class ClientCodec
                 case 3: w = r.UInt32(); break;
                 case 4: h = r.UInt32(); break;
                 case 5: uid = r.UInt64(); break;
+                case 6: resizable = r.Bool(); break;
+                case 7: scaleX100 = r.UInt32(); break;
                 default: r.Skip(); break;
             }
         }
-        return new DisplayInfo(id, name, w, h, uid);
+        return new DisplayInfo(id, name, w, h, uid, resizable, scaleX100 == 0 ? 100u : scaleX100);
     }
 
     static StreamChangedEvent Stream(ulong tag, ReadOnlySpan<byte> data)

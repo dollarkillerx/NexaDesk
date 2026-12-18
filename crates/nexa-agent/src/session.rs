@@ -70,6 +70,8 @@ pub(crate) struct SessionEnv {
     pub shell: crate::shell::Spawner,
     /// Shared host-wide CPU encode-budget controller across all active streams.
     pub budget: Arc<EncodeBudget>,
+    /// Shared host-wide virtual-display resize guard & crash-restore journal (Phase 3).
+    pub display_resize: Arc<crate::agent::DisplayResizeGuard>,
 }
 
 /// The running session's transfers, for [`crate::Agent::send_files`] and friends.
@@ -1019,6 +1021,132 @@ pub(crate) async fn run(
     ));
     let _ = transport_ref.set(Arc::downgrade(&transport));
 
+/// Attempts a guarded OS virtual-display resize when a viewer sets `match_display = true`.
+/// Enforces `perms.input`, host `DisplayResizePolicy`, per-display `resizable`, exclusive
+/// viewer ownership across every touched display (including browser sessions), and a 2 s
+/// per-display cooldown. Returns `true` when the OS display geometry actually changed.
+async fn maybe_resize_display(
+    env: &Arc<SessionEnv>,
+    session_id: u64,
+    perms_input: bool,
+    req: &StreamRequest,
+    current_uid: u64,
+    ctl_tx: &mpsc::UnboundedSender<ControlBody>,
+) -> bool {
+    if !req.match_display || !perms_input || req.window_w == 0 || req.window_h == 0 {
+        return false;
+    }
+    let env_c = env.clone();
+    let disp_idx = req.display;
+    let req_uid = if req.display_uid != 0 {
+        req.display_uid
+    } else {
+        current_uid
+    };
+    let req_w = req.window_w;
+    let req_h = req.window_h;
+    let scale_x100 = req.scale_x100;
+    let now = Instant::now();
+
+    let resized = tokio::task::spawn_blocking(move || -> Option<u64> {
+        let mut all = env_c.platform.displays().ok()?;
+        crate::disambiguate_display_uids(&mut all);
+        let target = if req_uid != 0 {
+            all.iter().find(|d| d.uid == req_uid)?.clone()
+        } else {
+            all.get(disp_idx as usize)?.clone()
+        };
+        if !env_c
+            .display_resize
+            .can_touch_display(session_id, perms_input, &target)
+        {
+            return None;
+        }
+        if !env_c.display_resize.cooldown_ready(target.uid, now) {
+            return None;
+        }
+        let mut max_w = env_c
+            .caps
+            .encode
+            .iter()
+            .map(|c| c.max_w)
+            .max()
+            .unwrap_or(3840)
+            .max(640);
+        let mut max_h = env_c
+            .caps
+            .encode
+            .iter()
+            .map(|c| c.max_h)
+            .max()
+            .unwrap_or(2160)
+            .max(480);
+        if !env_c.platform.hardware_encoder_active()
+            && let Some(sw) = env_c.platform.sw_profile()
+        {
+            max_w = max_w.min(sw.max_edge);
+            max_h = max_h.min(sw.max_edge);
+        }
+        let can_touch = |uid: u64| -> bool {
+            all.iter()
+                .find(|d| d.uid == uid)
+                .is_some_and(|d| env_c.display_resize.can_touch_display(session_id, perms_input, d))
+        };
+        match env_c.platform.resize_display(
+            target.uid,
+            target.display_id,
+            req_w,
+            req_h,
+            scale_x100,
+            max_w,
+            max_h,
+            env_c.display_resize.config.allow_dpi_sync,
+            env_c.display_resize.journal.as_ref(),
+            &can_touch,
+        ) {
+            Ok(true) => {
+                env_c.display_resize.note_mutated(target.uid, Instant::now());
+                Some(target.uid)
+            }
+            Ok(false) => None,
+            Err(e) => {
+                eprintln!("nexa-agent: session {session_id}: display resize skipped: {e}");
+                None
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if resized.is_some() {
+        let displays =
+            crate::agent::describe_displays_with_guard(&*env.platform, Some(&env.display_resize));
+        let _ = ctl_tx.send(ControlBody::DisplaysChanged(DisplaysChanged { displays }));
+        true
+    } else {
+        false
+    }
+}
+
+async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) {
+    if !should_restore {
+        return;
+    }
+    let env_c = env.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(e) = env_c
+            .platform
+            .restore_displays(env_c.display_resize.journal.as_ref())
+        {
+            eprintln!("nexa-agent: display restore failed: {e}");
+        } else {
+            env_c.display_resize.clear_mutated();
+        }
+    })
+    .await;
+}
+
     struct StreamSlotState {
         handle: HostStreamHandle,
         current: (Mode, u32, u32, u64),
@@ -1069,6 +1197,8 @@ pub(crate) async fn run(
         (config.w, config.h, config.fps),
     ))));
     let mut streams: HashMap<u8, StreamSlotState> = HashMap::new();
+    env.display_resize
+        .register_watcher(session_id, initial_stream_id, config.display_uid);
     streams.insert(
         initial_stream_id,
         StreamSlotState {
@@ -1157,6 +1287,9 @@ pub(crate) async fn run(
                             geometry.remove_stream(sid);
                             let t = transport.clone();
                             let _ = tokio::task::spawn_blocking(move || t.remove_stream(sid)).await;
+                            let should_restore =
+                                env.display_resize.unregister_watcher(session_id, sid);
+                            maybe_restore_displays(&env, should_restore).await;
                         }
                         let _ = ctl_tx.send(ControlBody::StreamClosed(StreamClosed {
                             stream_id: sid_u32,
@@ -1173,15 +1306,37 @@ pub(crate) async fn run(
                             && resolve_display(&*env.platform, r.display, r.display_uid).is_err()
                         {
                             let _ = ctl_tx.send(ControlBody::DisplaysChanged(DisplaysChanged {
-                                displays: crate::agent::describe_displays(&*env.platform),
+                                displays: crate::agent::describe_displays_with_guard(
+                                    &*env.platform,
+                                    Some(&env.display_resize),
+                                ),
                             }));
                             continue;
                         }
+                        let cur_uid = *slot.display_uid.lock().unwrap_or_else(|e| e.into_inner());
+                        let os_resized = maybe_resize_display(
+                            &env,
+                            session_id,
+                            perms.input,
+                            &r,
+                            cur_uid,
+                            &ctl_tx,
+                        )
+                        .await;
+                        let slot = streams.get_mut(&sid).expect("slot still present");
                         *slot.view.lock().unwrap_or_else(|e| e.into_inner()) = asked;
                         *slot.display_uid.lock().unwrap_or_else(|e| e.into_inner()) = r.display_uid;
+                        if r.display_uid != 0 && r.display_uid != cur_uid {
+                            env.display_resize
+                                .register_watcher(session_id, sid, r.display_uid);
+                        }
                         let next = (mode, r.fps, r.display, r.display_uid);
-                        let resize = asked.size_key() != slot.built_key;
+                        let resize = asked.size_key() != slot.built_key || os_resized;
                         slot.deferred = (next != slot.current || resize).then_some(next);
+                        if os_resized {
+                            // Trigger rebuild promptly after our own OS resize so the new mode flows immediately.
+                            slot.last_rebuild = Instant::now() - MIN_REBUILD_INTERVAL;
+                        }
                         let max_bps = streams
                             .values()
                             .map(|s| s.view.lock().unwrap_or_else(|e| e.into_inner()).ceiling_bps())
@@ -1241,6 +1396,8 @@ pub(crate) async fn run(
                                     session_id,
                                     (cfg.w, cfg.h, cfg.fps),
                                 ))));
+                                env.display_resize
+                                    .register_watcher(session_id, sid, cfg.display_uid);
                                 streams.insert(
                                     sid,
                                     StreamSlotState {
@@ -1263,7 +1420,10 @@ pub(crate) async fn run(
                             }
                             Ok(Err(e)) => {
                                 let _ = ctl_tx.send(ControlBody::DisplaysChanged(DisplaysChanged {
-                                    displays: crate::agent::describe_displays(&*env.platform),
+                                    displays: crate::agent::describe_displays_with_guard(
+                                        &*env.platform,
+                                        Some(&env.display_resize),
+                                    ),
                                 }));
                                 let _ = ctl_tx.send(ControlBody::StreamClosed(StreamClosed {
                                     stream_id: sid_u32,
@@ -1310,8 +1470,13 @@ pub(crate) async fn run(
                 geometry.remove_stream(failed_sid);
                 let t = transport.clone();
                 let _ = tokio::task::spawn_blocking(move || t.remove_stream(failed_sid)).await;
+                let should_restore = env.display_resize.unregister_watcher(session_id, failed_sid);
+                maybe_restore_displays(&env, should_restore).await;
                 let _ = ctl_tx.send(ControlBody::DisplaysChanged(DisplaysChanged {
-                    displays: crate::agent::describe_displays(&*env.platform),
+                    displays: crate::agent::describe_displays_with_guard(
+                        &*env.platform,
+                        Some(&env.display_resize),
+                    ),
                 }));
                 if failed_sid == 0 && streams.is_empty() {
                     break (CloseReason::PipelineFailed, format!("capture failed: {err_reason}"));
@@ -1389,6 +1554,10 @@ pub(crate) async fn run(
             },
         }
     };
+
+    // Restore any virtual displays mutated by this session once no watchers remain.
+    let should_restore = env.display_resize.unregister_session(session_id);
+    maybe_restore_displays(&env, should_restore).await;
 
     // No transfer outlives its session; partial files are deleted by their tasks.
     *files.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1499,6 +1668,8 @@ mod tests {
             size_pixels: (3024, 1964),
             refresh_hz: 120,
             name: "test".into(),
+            resizable: false,
+            scale_x100: 200,
         }
     }
 
@@ -1564,6 +1735,8 @@ mod tests {
             size_pixels: (1920, 1080),
             refresh_hz: 60,
             name: "Left".into(),
+            resizable: false,
+            scale_x100: 100,
         };
         let d1 = ScreenInfo {
             display_id: 2,
@@ -1573,6 +1746,8 @@ mod tests {
             size_pixels: (2560, 1440),
             refresh_hz: 60,
             name: "Right".into(),
+            resizable: false,
+            scale_x100: 100,
         };
         let g = Geometry::new(true, vec![d0.clone(), d1.clone()]);
         g.set_stream(0, d0, (1920, 1080), 0, None);
@@ -1701,6 +1876,8 @@ mod tests {
                     size_pixels: (3840, 2160),
                     refresh_hz: 120,
                     name: "4K".into(),
+                    resizable: false,
+                    scale_x100: 100,
                 })
             }
             fn capturer(&self, _: CaptureConfig) -> nexa_media::Result<Box<dyn Capturer>> {
@@ -1825,5 +2002,71 @@ mod tests {
 
         let calls = plat.forced_sw_calls.lock().unwrap();
         assert!(calls.iter().all(|c| c.3), "all post-fallback builds must pass force_software=true");
+    }
+
+    #[test]
+    fn display_resize_guard_enforces_input_policy_and_exclusive_viewer() {
+        use crate::agent::{DisplayResizeConfig, DisplayResizeGuard};
+        use nexa_media::display_mode::DisplayResizePolicy;
+
+        let guard = DisplayResizeGuard::new(DisplayResizeConfig {
+            policy: DisplayResizePolicy::Virtual,
+            extra_resizable: vec!["OptInMonitor".into()],
+            allow_dpi_sync: false,
+            restore_dir: None,
+        });
+
+        let vdd = ScreenInfo {
+            display_id: 1,
+            uid: 111,
+            origin_points: (0.0, 0.0),
+            size_points: (1920.0, 1080.0),
+            size_pixels: (1920, 1080),
+            refresh_hz: 60,
+            name: "Virtual Display".into(),
+            resizable: true,
+            scale_x100: 100,
+        };
+        let phys = ScreenInfo {
+            uid: 222,
+            name: "DELL P2425D".into(),
+            resizable: false,
+            ..vdd.clone()
+        };
+        let opt_in = ScreenInfo {
+            uid: 333,
+            name: "OptInMonitor".into(),
+            resizable: false,
+            ..vdd.clone()
+        };
+
+        // View-only session (perms_input = false) is ALWAYS denied.
+        assert!(!guard.can_touch_display(1, false, &vdd));
+        // Physical monitor is denied under default Virtual policy; opt-in monitor is allowed.
+        assert!(!guard.can_touch_display(1, true, &phys));
+        assert!(guard.can_touch_display(1, true, &opt_in));
+        // Exclusive owner with input permission is allowed on virtual display.
+        guard.register_watcher(1, 0, vdd.uid);
+        assert!(guard.can_touch_display(1, true, &vdd));
+        // Second viewer joining the same display locks OS resize.
+        guard.register_watcher(2, 0, vdd.uid);
+        assert!(!guard.can_touch_display(1, true, &vdd));
+        assert!(!guard.can_touch_display(2, true, &vdd));
+        // Active browser session also locks OS resize.
+        guard.unregister_session(2);
+        assert!(guard.can_touch_display(1, true, &vdd));
+        let browsers = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let b2 = browsers.clone();
+        guard.set_browser_counter(Arc::new(move || b2.load(Relaxed)));
+        assert!(!guard.can_touch_display(1, true, &vdd));
+        browsers.store(0, Relaxed);
+        assert!(guard.can_touch_display(1, true, &vdd));
+        // Cooldown enforces 2s minimum spacing and unregister triggers restore once mutated.
+        let t0 = Instant::now();
+        assert!(guard.cooldown_ready(vdd.uid, t0));
+        guard.note_mutated(vdd.uid, t0);
+        assert!(!guard.cooldown_ready(vdd.uid, t0 + Duration::from_secs(1)));
+        assert!(guard.cooldown_ready(vdd.uid, t0 + Duration::from_secs(2)));
+        assert!(guard.unregister_session(1));
     }
 }

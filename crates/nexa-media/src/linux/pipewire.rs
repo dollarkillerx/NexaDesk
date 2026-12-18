@@ -117,10 +117,15 @@ pub(crate) struct CapturedPicture {
     pub(crate) cursor: SharedCursor,
 }
 
+enum PwControl {
+    Quit,
+    Resize(u32, u32),
+}
+
 struct PwSource {
     rx: Receiver<PwEvent>,
     stop: Arc<AtomicBool>,
-    quit: Option<pipewire::channel::Sender<()>>,
+    ctrl: Option<pipewire::channel::Sender<PwControl>>,
     thread: Option<JoinHandle<()>>,
     info: StreamTarget,
 }
@@ -132,34 +137,45 @@ pub(crate) enum PwEvent {
 }
 
 impl PwSource {
-    fn open(target: StreamTarget, cursor_hub: CursorHub) -> Result<Self> {
+    fn open(
+        target: StreamTarget,
+        cursor_hub: CursorHub,
+        ctrl_slot: Arc<Mutex<Option<pipewire::channel::Sender<PwControl>>>>,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<PwEvent>(2);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let info = target.clone();
+        let initial_virtual_size = if target.connector == "__virtual__" {
+            Some((target.width, target.height))
+        } else {
+            None
+        };
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
 
-        let (quit, thread) = match target.backend {
+        let (ctrl, thread) = match target.backend {
             StreamBackend::PipeWire {
                 pipewire_fd,
                 node_id,
             } => {
-                let (quit_tx, quit_rx) = pipewire::channel::channel::<()>();
+                let (ctrl_tx, ctrl_rx) = pipewire::channel::channel::<PwControl>();
+                *ctrl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctrl_tx.clone());
                 let thread = thread::Builder::new()
                     .name(format!("pw-vid-{node_id}"))
                     .spawn(move || {
                         run_video_loop(
                             node_id,
                             pipewire_fd,
+                            initial_virtual_size,
                             tx,
-                            quit_rx,
+                            ctrl_rx,
                             stop_bg,
                             cursor_hub,
                             ready_tx,
                         );
                     })
                     .map_err(|e| MediaError::Other(format!("spawn pw-vid: {e}")))?;
-                (Some(quit_tx), thread)
+                (Some(ctrl_tx), thread)
             }
             StreamBackend::ExtWayland {
                 wayland_display,
@@ -186,7 +202,7 @@ impl PwSource {
             Ok(Ok(())) => Ok(Self {
                 rx,
                 stop,
-                quit,
+                ctrl,
                 thread: Some(thread),
                 info,
             }),
@@ -196,8 +212,8 @@ impl PwSource {
             }
             Err(_) => {
                 stop.store(true, Relaxed);
-                if let Some(q) = quit {
-                    let _ = q.send(());
+                if let Some(q) = ctrl {
+                    let _ = q.send(PwControl::Quit);
                 }
                 let _ = thread.join();
                 Err(MediaError::Other("Linux video capture stream init timed out".into()))
@@ -209,8 +225,8 @@ impl PwSource {
 impl Drop for PwSource {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
-        if let Some(q) = self.quit.take() {
-            let _ = q.send(());
+        if let Some(q) = self.ctrl.take() {
+            let _ = q.send(PwControl::Quit);
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -239,10 +255,14 @@ impl Source for PwSource {
 
 static PW_FANOUT: Fanout<PwSource> = Fanout::new();
 
+type PwCtrlSlot = Arc<Mutex<Option<pipewire::channel::Sender<PwControl>>>>;
+
 /// Shared capture hub across all Linux sessions (`MAX_SESSIONS = 4`).
 pub struct LinuxCaptureHub {
     broker: Arc<dyn SessionBroker>,
     cursor: CursorHub,
+    /// Latest PipeWire control sender per `display_id` for live virtual-monitor resize.
+    controls: Mutex<std::collections::HashMap<u32, PwCtrlSlot>>,
 }
 
 impl LinuxCaptureHub {
@@ -250,6 +270,7 @@ impl LinuxCaptureHub {
         Arc::new(Self {
             broker,
             cursor: CursorHub::default(),
+            controls: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -260,7 +281,16 @@ impl LinuxCaptureHub {
     pub fn open_capturer(&self, config: CaptureConfig) -> Result<Box<dyn Capturer>> {
         let target = self.broker.ensure_stream(config.display)?;
         let cursor = self.cursor.clone();
-        let feed = PW_FANOUT.subscribe(config.display, || PwSource::open(target.clone(), cursor))?;
+        let ctrl_slot = {
+            let mut map = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(config.display)
+                    .or_insert_with(|| Arc::new(Mutex::new(None))),
+            )
+        };
+        let feed = PW_FANOUT.subscribe(config.display, || {
+            PwSource::open(target.clone(), cursor, ctrl_slot)
+        })?;
         let init_size = (feed.info().width, feed.info().height);
         Ok(Box::new(LinuxCapturer {
             feed,
@@ -269,6 +299,48 @@ impl LinuxCaptureHub {
             last_seq: 0,
             last_cursor_rect: None,
         }))
+    }
+
+    /// Resizes a Mutter virtual monitor live by renegotiating PipeWire `SPA_FORMAT_VIDEO_size`
+    /// and applying a temporary (`method = 1`, non-persistent) HiDPI scale via DisplayConfig.
+    pub fn resize_display(
+        &self,
+        display_id: u32,
+        width: u32,
+        height: u32,
+        scale_x100: u32,
+    ) -> Result<(u32, u32, f64)> {
+        let (eff_w, eff_h, _) = self
+            .broker
+            .resize_display(display_id, width, height, scale_x100)?;
+        let sender = {
+            let map = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&display_id)
+                .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        };
+        if let Some(tx) = sender {
+            let _ = tx.send(PwControl::Resize(eff_w, eff_h));
+            // Give PipeWire/Mutter a short window to create the new virtual mode before
+            // applying the temporary DisplayConfig scale.
+            thread::sleep(Duration::from_millis(120));
+        }
+        let applied_scale = self.broker.apply_virtual_scale(scale_x100).unwrap_or(1.0);
+        Ok((eff_w, eff_h, applied_scale))
+    }
+
+    /// Restores any dynamically resized virtual monitor back to its default geometry.
+    pub fn restore_displays(&self) -> Result<()> {
+        self.broker.restore_displays()?;
+        let senders: Vec<_> = {
+            let map = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            map.values()
+                .filter_map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .collect()
+        };
+        for tx in senders {
+            let _ = tx.send(PwControl::Resize(1920, 1080));
+        }
+        Ok(())
     }
 }
 
@@ -575,18 +647,20 @@ fn inspect_format_modifier(param: &libspa::pod::Pod) -> (bool, bool, Option<u64>
 }
 
 fn renegotiate_stream_to_memfd(stream: &pipewire::stream::Stream) {
-    let memfd_fmt = build_video_format_pod(None, None);
+    let memfd_fmt = build_video_format_pod(None, None, None);
     if let Some(pod) = libspa::pod::Pod::from_bytes(&memfd_fmt) {
         let mut params = [pod];
         let _ = stream.update_params(&mut params);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_video_loop(
     node_id: u32,
     pw_fd: Option<Arc<std::os::fd::OwnedFd>>,
+    initial_size: Option<(u32, u32)>,
     tx: SyncSender<PwEvent>,
-    quit_rx: pipewire::channel::Receiver<()>,
+    ctrl_rx: pipewire::channel::Receiver<PwControl>,
     stop: Arc<AtomicBool>,
     cursor_hub: CursorHub,
     ready: mpsc::Sender<Result<()>>,
@@ -596,20 +670,20 @@ fn run_video_loop(
         let _ = ready.send(Err(MediaError::Other("pw MainLoop::new failed".into())));
         return;
     };
-    let Ok(context) = pipewire::context::ContextBox::new(mainloop.loop_(), None) else {
+    let Ok(context) = pipewire::context::ContextRc::new(&mainloop, None) else {
         let _ = ready.send(Err(MediaError::Other("pw Context::new failed".into())));
         return;
     };
     let core = if let Some(ref fd) = pw_fd {
         match fd.try_clone() {
-            Ok(dup_fd) => context.connect_fd(dup_fd, None),
+            Ok(dup_fd) => context.connect_fd_rc(dup_fd, None),
             Err(e) => {
                 let _ = ready.send(Err(MediaError::Other(format!("dup PipeWire fd: {e}"))));
                 return;
             }
         }
     } else {
-        context.connect(None)
+        context.connect_rc(None)
     };
     let Ok(core) = core else {
         let _ = ready.send(Err(MediaError::Other("pw Context::connect failed".into())));
@@ -622,7 +696,7 @@ fn run_video_loop(
         *pipewire::keys::MEDIA_ROLE => "Screen",
     };
 
-    let Ok(stream) = pipewire::stream::StreamBox::new(&core, "nexadesk-video", props) else {
+    let Ok(stream) = pipewire::stream::StreamRc::new(core, "nexadesk-video", props) else {
         let _ = ready.send(Err(MediaError::Other("pw Stream::new failed".into())));
         return;
     };
@@ -710,9 +784,12 @@ fn run_video_loop(
                 // unfixated choice of modifiers, reply with the fixated EnumFormat pod
                 // (plus MemFd fallback) and wait for the fixated `param_changed` callback.
                 if allow_dmabuf && modifier_is_choice {
-                    let fixated_pod =
-                        build_video_format_pod(None, Some((size.width, size.height, info.format(), modifier)));
-                    let memfd_pod = build_video_format_pod(None, None);
+                    let fixated_pod = build_video_format_pod(
+                        None,
+                        Some((size.width, size.height, info.format(), modifier)),
+                        None,
+                    );
+                    let memfd_pod = build_video_format_pod(None, None, None);
                     if let (Some(p1), Some(p2)) = (
                         libspa::pod::Pod::from_bytes(&fixated_pod),
                         libspa::pod::Pod::from_bytes(&memfd_pod),
@@ -1116,9 +1193,9 @@ fn run_video_loop(
     // Build SPA_PARAM_EnumFormat negotiating BGRx / BGRA / RGBx / RGBA up to 4K@120.
     // When EGL-CUDA DMA-BUF zero-copy is enabled, offer a modifier-bearing EnumFormat first
     // followed by a MemFd fallback EnumFormat so compositors can negotiate explicit-sync DMA-BUF.
-    let memfd_pod = build_video_format_pod(None, None);
+    let memfd_pod = build_video_format_pod(None, None, initial_size);
     let dmabuf_pod = if !dmabuf_locked_off.load(Relaxed) && !egl_modifiers.is_empty() {
-        Some(build_video_format_pod(Some(&egl_modifiers), None))
+        Some(build_video_format_pod(Some(&egl_modifiers), None, initial_size))
     } else {
         None
     };
@@ -1139,9 +1216,34 @@ fn run_video_loop(
     }
 
     let loop_weak = mainloop.downgrade();
-    let _attached = quit_rx.attach(mainloop.loop_(), move |_| {
-        if let Some(ml) = loop_weak.upgrade() {
-            ml.quit();
+    let stream_ctrl = stream.clone();
+    let dmabuf_ctrl = Arc::clone(&dmabuf_locked_off);
+    let mods_ctrl = egl_modifiers.clone();
+    let _attached = ctrl_rx.attach(mainloop.loop_(), move |msg| match msg {
+        PwControl::Quit => {
+            if let Some(ml) = loop_weak.upgrade() {
+                ml.quit();
+            }
+        }
+        PwControl::Resize(w, h) => {
+            let memfd_pod = build_video_format_pod(None, None, Some((w, h)));
+            let dmabuf_pod = if !dmabuf_ctrl.load(Relaxed) && !mods_ctrl.is_empty() {
+                Some(build_video_format_pod(Some(&mods_ctrl), None, Some((w, h))))
+            } else {
+                None
+            };
+            let mut pods: Vec<&libspa::pod::Pod> = Vec::with_capacity(2);
+            if let Some(ref dp) = dmabuf_pod
+                && let Some(p) = libspa::pod::Pod::from_bytes(dp)
+            {
+                pods.push(p);
+            }
+            if let Some(p) = libspa::pod::Pod::from_bytes(&memfd_pod) {
+                pods.push(p);
+            }
+            if !pods.is_empty() {
+                let _ = stream_ctrl.update_params(&mut pods);
+            }
         }
     });
 
@@ -1176,6 +1278,7 @@ fn find_drm_render_node_for_pci(target_pci: &str) -> Option<String> {
 fn build_video_format_pod(
     modifiers: Option<&[u64]>,
     fixated: Option<(u32, u32, libspa::param::video::VideoFormat, u64)>,
+    exact_size: Option<(u32, u32)>,
 ) -> Vec<u8> {
     use libspa::pod::{ChoiceValue, Object, Property, PropertyFlags, Value, ValueArray};
     use libspa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
@@ -1247,27 +1350,38 @@ fn build_video_format_pod(
                 ))),
             });
         }
-        properties.push(Property {
-            key: libspa::param::format::FormatProperties::VideoSize.as_raw(),
-            flags: PropertyFlags::empty(),
-            value: Value::Choice(ChoiceValue::Rectangle(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Range {
-                    default: Rectangle {
-                        width: 1920,
-                        height: 1080,
+        if let Some((w, h)) = exact_size {
+            properties.push(Property {
+                key: libspa::param::format::FormatProperties::VideoSize.as_raw(),
+                flags: PropertyFlags::empty(),
+                value: Value::Rectangle(Rectangle {
+                    width: w,
+                    height: h,
+                }),
+            });
+        } else {
+            properties.push(Property {
+                key: libspa::param::format::FormatProperties::VideoSize.as_raw(),
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Rectangle(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: Rectangle {
+                            width: 1920,
+                            height: 1080,
+                        },
+                        min: Rectangle {
+                            width: 64,
+                            height: 64,
+                        },
+                        max: Rectangle {
+                            width: 7680,
+                            height: 4320,
+                        },
                     },
-                    min: Rectangle {
-                        width: 64,
-                        height: 64,
-                    },
-                    max: Rectangle {
-                        width: 7680,
-                        height: 4320,
-                    },
-                },
-            ))),
-        });
+                ))),
+            });
+        }
     }
 
     properties.push(Property {
@@ -1462,12 +1576,12 @@ mod tests {
 
     #[test]
     fn spa_format_buffers_and_meta_pods_serialize_and_inspect_modifiers() {
-        let memfd_pod = build_video_format_pod(None, None);
+        let memfd_pod = build_video_format_pod(None, None, None);
         let p_mem = libspa::pod::Pod::from_bytes(&memfd_pod).expect("memfd pod");
         assert_eq!(inspect_format_modifier(p_mem), (false, false, None));
 
         let mods = [0x0300_0000_0060_6014u64, 0u64];
-        let dmabuf_pod = build_video_format_pod(Some(&mods), None);
+        let dmabuf_pod = build_video_format_pod(Some(&mods), None, None);
         let p_dma = libspa::pod::Pod::from_bytes(&dmabuf_pod).expect("dmabuf choice pod");
         assert_eq!(
             inspect_format_modifier(p_dma),
@@ -1477,9 +1591,14 @@ mod tests {
         let fixated_pod = build_video_format_pod(
             None,
             Some((1920, 1080, libspa::param::video::VideoFormat::BGRx, 0u64)),
+            None,
         );
         let p_fix = libspa::pod::Pod::from_bytes(&fixated_pod).expect("fixated pod");
         assert_eq!(inspect_format_modifier(p_fix), (true, false, Some(0u64)));
+
+        // Exact virtual-monitor resize pod serializes cleanly.
+        let resized_pod = build_video_format_pod(None, None, Some((2560, 1440)));
+        assert!(libspa::pod::Pod::from_bytes(&resized_pod).is_some());
 
         assert!(libspa::pod::Pod::from_bytes(&build_buffers_param_pod(true)).is_some());
         assert!(libspa::pod::Pod::from_bytes(&build_buffers_param_pod(false)).is_some());

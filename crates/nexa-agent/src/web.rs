@@ -362,6 +362,8 @@ mod tests {
             size_pixels: (3840, 2160),
             refresh_hz: 60,
             name: "DELL U2720Q".into(),
+            resizable: false,
+            scale_x100: 200,
         };
         assert_eq!(
             web_screen(&s),

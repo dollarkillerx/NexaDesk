@@ -438,6 +438,8 @@ mod tests {
             size_pixels: (2880, 1800),
             refresh_hz: 60,
             name: "Built-in".into(),
+            resizable: false,
+            scale_x100: 200,
         }
     }
 

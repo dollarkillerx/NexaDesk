@@ -314,6 +314,8 @@ mod demo {
             size_pixels: d.size,
             refresh_hz: 60,
             name: d.name.into(),
+            resizable: false,
+            scale_x100: 100,
         }
     }
 
@@ -644,6 +646,7 @@ mod demo {
                     password: Some(Arc::new(HostPassword::create(PASSWORD).expect("password"))),
                     code_asks: false,
                     allow_terminal: true,
+                    display_resize: Default::default(),
                 },
                 identity,
                 store,

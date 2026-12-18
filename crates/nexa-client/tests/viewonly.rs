@@ -51,11 +51,14 @@ impl Platform for RealScreen {
         );
         Ok(ScreenInfo {
             display_id: id,
+            uid: 0,
             origin_points: (0.0, 0.0),
             size_points: (f64::from(w) / 2.0, f64::from(h) / 2.0),
             size_pixels: (w, h),
             refresh_hz: 60,
             name: "main".into(),
+            resizable: false,
+            scale_x100: 200,
         })
     }
     fn capturer(&self, config: CaptureConfig) -> nexa_media::Result<Box<dyn Capturer>> {
@@ -176,6 +179,7 @@ async fn view_only_real_pipeline_on_loopback() {
                 downloads: dir.path().join("Downloads/NexaDesk"),
                 limits: Default::default(),
             },
+            display_resize: Default::default(),
         },
         identity,
         store,

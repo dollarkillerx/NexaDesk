@@ -10,6 +10,7 @@ mod capture;
 mod cursor;
 mod decoder;
 mod desktop;
+pub mod display_mode;
 mod encoder;
 mod gpu;
 mod hwenc;
@@ -56,6 +57,12 @@ pub struct Display {
     /// Stable adapter LUID (`HighPart`, `LowPart`) from `DXGI_ADAPTER_DESC1`, used with
     /// `name` to derive a topology-stable `Display.uid` across hotplugs.
     pub adapter_luid: (i32, u32),
+    /// Windows CCD `targetInfo.id` (0 when unavailable).
+    pub target_id: u32,
+    /// True when matched by the explicit virtual-display PnP/hardware allowlist (Plan H5).
+    pub resizable: bool,
+    /// Logical display scale factor × 100 (`100` = 100% DPI).
+    pub scale_x100: u32,
     /// Its place on the virtual desktop: x, y, width, height.
     pub rect: (i32, i32, u32, u32),
     pub refresh_hz: u32,
@@ -69,6 +76,7 @@ pub fn displays() -> Result<Vec<Display>, String> {
     // SAFETY: a plain factory constructor.
     let factory: IDXGIFactory1 =
         unsafe { CreateDXGIFactory1() }.map_err(|e| format!("DXGI: {e}"))?;
+    let ccd_meta = display_mode::query_ccd_metadata();
     let mut found = Vec::new();
     for a in 0..16u32 {
         // SAFETY: enumerating until the factory says there are no more.
@@ -97,9 +105,14 @@ pub fn displays() -> Result<Vec<Display>, String> {
                 .position(|&c| c == 0)
                 .unwrap_or(desc.DeviceName.len());
             let device = String::from_utf16_lossy(&desc.DeviceName[..name_end]);
+            let short_name = device.trim_start_matches(r"\\.\").to_owned();
+            let meta = ccd_meta.get(&short_name);
             found.push(Display {
                 id: ((a << 8) | o) + 1,
                 adapter_luid,
+                target_id: meta.map_or(0, |m| m.target_id),
+                resizable: meta.is_some_and(|m| m.resizable),
+                scale_x100: 100,
                 rect: (
                     r.left,
                     r.top,
@@ -107,7 +120,7 @@ pub fn displays() -> Result<Vec<Display>, String> {
                     (r.bottom - r.top).max(0) as u32,
                 ),
                 refresh_hz: refresh_of(&desc.DeviceName),
-                name: device.trim_start_matches(r"\\.\").to_owned(),
+                name: short_name,
                 primary: r.left == 0 && r.top == 0,
             });
         }

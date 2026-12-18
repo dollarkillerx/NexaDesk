@@ -212,6 +212,17 @@ pub enum Command {
     Key(KeyPress),
     #[prost(message, tag = "28")]
     System(SystemCommand),
+    #[prost(message, tag = "29")]
+    MatchDisplay(SetMatchDisplay),
+}
+
+/// Enable or disable dynamic host virtual-display resolution matching for a stream.
+#[derive(Clone, PartialEq, Message)]
+pub struct SetMatchDisplay {
+    #[prost(bool, tag = "1")]
+    pub enabled: bool,
+    #[prost(uint32, tag = "2")]
+    pub stream_id: u32,
 }
 
 /// Asks the host's system for something keys cannot (`nexa_session::proto::SystemAction`):
@@ -226,7 +237,7 @@ pub struct SystemCommand {
 pub struct SessionCommand {
     #[prost(
         oneof = "Command",
-        tags = "1, 2, 3, 4, 5, 6, 20, 21, 22, 23, 24, 25, 26, 27, 28"
+        tags = "1, 2, 3, 4, 5, 6, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
     )]
     pub cmd: Option<Command>,
 }
@@ -316,6 +327,12 @@ pub struct DisplayInfo {
     /// Stable hardware-topology display UID (`0` for legacy hosts).
     #[prost(uint64, tag = "5")]
     pub uid: u64,
+    /// True when the host permits dynamic virtual-display resolution matching on this display.
+    #[prost(bool, tag = "6")]
+    pub resizable: bool,
+    /// Display logical scale factor × 100 (`0` = unspecified/100%).
+    #[prost(uint32, tag = "7")]
+    pub scale_x100: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1078,6 +1095,8 @@ mod tests {
             w: 2,
             h: 3,
             uid: 0,
+            resizable: false,
+            scale_x100: 0,
         };
         let connected = Connected {
             host_name: "n".into(),

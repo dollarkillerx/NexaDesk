@@ -147,7 +147,26 @@ public sealed partial class SessionViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(AudioText), nameof(MuteLabel))]
     private bool _isMuted;
 
-    [ObservableProperty] private DisplayChoice? _selectedDisplay;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanMatchDisplay))]
+    private DisplayChoice? _selectedDisplay;
+
+    /// <summary>True when the current host display is a resizable virtual monitor and the
+    /// session has input permission (view-only sessions can never mutate host display state).</summary>
+    public bool CanMatchDisplay => CanControl && (SelectedDisplay?.Resizable ?? false);
+
+    [ObservableProperty] private bool _matchDisplay;
+
+    partial void OnMatchDisplayChanged(bool value)
+    {
+        if (IsEnded) return;
+        if (value && !CanMatchDisplay)
+        {
+            MatchDisplay = false;
+            return;
+        }
+        Session.Send(new SessionCommand.SetMatchDisplay(value, 0));
+    }
 
     /// <summary>The latency overlay over the video (toolbar → HUD).</summary>
     [ObservableProperty] private bool _isHudVisible;
@@ -250,6 +269,8 @@ public sealed partial class SessionViewModel : ObservableObject
 
     partial void OnSelectedDisplayChanged(DisplayChoice? value)
     {
+        if (MatchDisplay && (value == null || !value.Resizable))
+            MatchDisplay = false;
         if (_displayFromHost || IsEnded || value == null) return;
         Session.Send(new SessionCommand.SelectDisplay(value.Id, 0, value.Uid));
     }
@@ -610,10 +631,10 @@ public sealed record StreamChoice(string Key, string Label)
 }
 
 /// <summary>A display in the toolbar's picker.</summary>
-public sealed record DisplayChoice(uint Id, string Label, ulong Uid = 0)
+public sealed record DisplayChoice(uint Id, string Label, ulong Uid = 0, bool Resizable = false, uint ScaleX100 = 100)
 {
     public static DisplayChoice Of(DisplayInfo d) =>
-        new(d.Id, string.IsNullOrWhiteSpace(d.Name) ? L.Format("Session.Display", d.Id + 1) : $"{d.Name} · {d.Width}×{d.Height}", d.Uid);
+        new(d.Id, string.IsNullOrWhiteSpace(d.Name) ? L.Format("Session.Display", d.Id + 1) : $"{d.Name} · {d.Width}×{d.Height}", d.Uid, d.Resizable, d.ScaleX100);
 
     public override string ToString() => Label;
 }

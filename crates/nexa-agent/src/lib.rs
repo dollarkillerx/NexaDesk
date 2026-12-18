@@ -27,7 +27,8 @@ use nexa_media::{
 use nexa_session::{clip::ClipPlatform, handshake::Consent, input::InputSink};
 use nexa_wire::control::Permissions;
 
-pub use agent::{Agent, AgentConfig, AgentError, FileSettings, start};
+pub use agent::{Agent, AgentConfig, AgentError, DisplayResizeConfig, FileSettings, start};
+pub use nexa_media::display_mode::{DisplayResizePolicy, DisplayRestoreJournal};
 pub use signal::{SignalSetup, SignalState, SignalStatus};
 pub use ui_host::{UiChain, UiHost, UiHostError, start_with_ui};
 
@@ -45,6 +46,11 @@ pub struct ScreenInfo {
     pub size_pixels: (u32, u32),
     pub refresh_hz: u32,
     pub name: String,
+    /// True when this display is an allowlisted virtual display (e.g. MttVDD / Mutter
+    /// `MetaVirtualMonitor`) safe for dynamic resolution matching.
+    pub resizable: bool,
+    /// Display logical scale factor × 100 (`0` or `100` = 1.0×, `200` = 2.0×).
+    pub scale_x100: u32,
 }
 
 /// Deterministic 64-bit FNV-1a hash for stable display UIDs (never returns `0`).
@@ -142,6 +148,30 @@ pub trait Platform: Send + Sync + 'static {
     /// it looks, holds this for as long as it lasts.
     fn keep_display_awake(&self) -> Option<Box<dyn Send>> {
         None
+    }
+    /// Resizes a virtual display (within encoder caps `(max_w, max_h)`) to match a
+    /// viewer's `(req_w, req_h, scale_x100)`. `can_touch(uid)` MUST return `true` for
+    /// every display whose mode or virtual-desktop origin the reflow will modify.
+    #[allow(clippy::too_many_arguments)]
+    fn resize_display(
+        &self,
+        _display_uid: u64,
+        _display_id: u32,
+        _req_w: u32,
+        _req_h: u32,
+        _scale_x100: u32,
+        _max_w: u32,
+        _max_h: u32,
+        _allow_dpi_sync: bool,
+        _journal: Option<&DisplayRestoreJournal>,
+        _can_touch: &dyn Fn(u64) -> bool,
+    ) -> Result<bool, String> {
+        Err("dynamic display resize is not supported on this host".into())
+    }
+    /// Restores any displays mutated via [`Platform::resize_display`] back to their
+    /// original pre-session geometry (replaying `journal` if present).
+    fn restore_displays(&self, _journal: Option<&DisplayRestoreJournal>) -> Result<(), String> {
+        Ok(())
     }
 }
 

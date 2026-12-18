@@ -315,6 +315,8 @@ fn describe(d: &LinuxDisplay, regions: &[EisRegion]) -> ScreenInfo {
         size_pixels: d.size_pixels,
         refresh_hz: d.refresh_hz,
         name: d.name.clone(),
+        resizable: d.resizable,
+        scale_x100: (d.scale * 100.0).round().clamp(50.0, 400.0) as u32,
     }
 }
 
@@ -429,6 +431,53 @@ impl Platform for RealPlatform {
         *self.clipboard_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&shared));
         Ok(Box::new(SharedClipboard(shared)))
     }
+
+    fn resize_display(
+        &self,
+        _display_uid: u64,
+        display_id: u32,
+        req_w: u32,
+        req_h: u32,
+        scale_x100: u32,
+        max_w: u32,
+        max_h: u32,
+        _allow_dpi_sync: bool,
+        _journal: Option<&nexa_agent::DisplayRestoreJournal>,
+        _can_touch: &dyn Fn(u64) -> bool,
+    ) -> Result<bool, String> {
+        use nexa_media::display_mode::{compute_target_pixels, is_significant_resize};
+        let (target_w, target_h) =
+            compute_target_pixels(req_w, req_h, scale_x100, true, max_w, max_h);
+        if let Ok(list) = self.broker.displays()
+            && let Some(cur) = list.iter().find(|d| d.display_id == display_id)
+        {
+            let cur_scale_x100 = (cur.scale * 100.0).round() as u32;
+            let want_scale = if scale_x100 >= 100 { scale_x100 } else { 100 };
+            if !is_significant_resize(cur.size_pixels.0, cur.size_pixels.1, target_w, target_h)
+                && cur_scale_x100.abs_diff(want_scale) < 15
+            {
+                return Ok(false);
+            }
+        }
+        let (eff_w, eff_h, eff_scale) = self
+            .capture
+            .resize_display(display_id, target_w, target_h, scale_x100)
+            .map_err(|e| e.to_string())?;
+        if self.broker.kind() == nexa_media::linux::BrokerKind::MutterDirect {
+            let _ = self.connect_fresh_eis();
+        }
+        eprintln!(
+            "nexa-agent: resized Linux virtual display #{display_id} to {eff_w}x{eff_h} @ {eff_scale:.2}x"
+        );
+        Ok(true)
+    }
+
+    fn restore_displays(
+        &self,
+        _journal: Option<&nexa_agent::DisplayRestoreJournal>,
+    ) -> Result<(), String> {
+        self.capture.restore_displays().map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -448,6 +497,7 @@ mod tests {
             refresh_hz: 60,
             name: "Primary".into(),
             primary: true,
+            resizable: false,
         };
         let regs = vec![
             EisRegion {
@@ -842,6 +892,7 @@ mod tests {
                     scale: 1.0,
                     refresh_hz: 60,
                     primary: true,
+                    resizable: false,
                     name: "Portal-0".into(),
                     mapping_id: "portal-0".into(),
                 }])
@@ -910,6 +961,7 @@ mod tests {
                     scale: 1.0,
                     refresh_hz: 60,
                     primary: true,
+                    resizable: false,
                     name: "Meta-0".into(),
                     mapping_id: "meta-0".into(),
                 }])
