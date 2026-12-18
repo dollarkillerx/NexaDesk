@@ -878,14 +878,20 @@ async fn pointer_commands_map_view_pixels_and_clicks_carry_position() {
             abi::NEXA_OK
         );
     };
-    send(Command::Move(PointerMove { x: 960.0, y: 540.0 }));
+    send(Command::Move(PointerMove {
+        x: 960.0,
+        y: 540.0,
+        stream_id: 0,
+    }));
     send(Command::Button(PointerButton {
         button: 0,
         down: true,
+        stream_id: 0,
     }));
     send(Command::Button(PointerButton {
         button: 0,
         down: false,
+        stream_id: 0,
     }));
     until("click injected", WAIT, || {
         h.platform.injected.all().contains(&Injected::Button {

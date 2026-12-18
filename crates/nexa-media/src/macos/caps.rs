@@ -166,6 +166,7 @@ pub fn probe_caps() -> Caps {
         rfi: false,
         ltr: any_ltr,
         max_fps,
+        max_streams: 0,
     }
 }
 

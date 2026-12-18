@@ -18,6 +18,8 @@
   "Toolbar.Title": "NexaDesk 工具条",
   "Toolbar.Mode": "模式",
   "Toolbar.Display": "屏幕",
+  "Toolbar.NewWindow": "新窗口",
+  "Toolbar.NewWindowTip": "在独立窗口中打开另一块屏幕",
   "Toolbar.Resume": "继续控制",
   "Toolbar.SendFiles": "发送文件…",
   "Toolbar.SendFilesTip": "也可以把文件拖到会话窗口或工具条上",

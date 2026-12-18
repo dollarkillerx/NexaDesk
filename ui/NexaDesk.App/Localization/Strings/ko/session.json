@@ -18,6 +18,8 @@
   "Toolbar.Title": "NexaDesk 도구 막대",
   "Toolbar.Mode": "모드",
   "Toolbar.Display": "디스플레이",
+  "Toolbar.NewWindow": "새 창",
+  "Toolbar.NewWindowTip": "다른 디스플레이를 별도 창으로 엽니다",
   "Toolbar.Resume": "제어 재개",
   "Toolbar.SendFiles": "파일 보내기…",
   "Toolbar.SendFilesTip": "파일을 세션 창이나 도구 막대로 드래그해도 됩니다",

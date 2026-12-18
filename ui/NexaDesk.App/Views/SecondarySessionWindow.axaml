@@ -1,0 +1,17 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:NexaDesk.ViewModels"
+        xmlns:views="using:NexaDesk.Views"
+        x:Class="NexaDesk.Views.SecondarySessionWindow"
+        x:DataType="vm:SecondaryStreamViewModel"
+        Title="{Binding Title}"
+        Width="1280" Height="800" MinWidth="480" MinHeight="320"
+        Background="Black"
+        WindowStartupLocation="CenterScreen">
+  <Grid>
+    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="6">
+      <TextBlock Text="{Binding StreamText}" Foreground="#9CA3AF" HorizontalAlignment="Center" FontSize="15" />
+    </StackPanel>
+    <views:VideoHost Name="Video" />
+  </Grid>
+</Window>

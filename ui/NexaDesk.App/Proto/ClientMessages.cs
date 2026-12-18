@@ -138,15 +138,15 @@ public abstract record SessionCommand
 {
     public abstract byte[] Encode();
 
-    public sealed record PointerMove(double X, double Y) : SessionCommand
+    public sealed record PointerMove(double X, double Y, uint StreamId = 0) : SessionCommand
     {
-        public override byte[] Encode() => new ProtoWriter().Message(1, w => w.Double(1, X).Double(2, Y)).ToArray();
+        public override byte[] Encode() => new ProtoWriter().Message(1, w => w.Double(1, X).Double(2, Y).UInt32(3, StreamId)).ToArray();
     }
 
     /// <summary>0 left, 1 right, 2+ others.</summary>
-    public sealed record PointerButton(uint Button, bool Down) : SessionCommand
+    public sealed record PointerButton(uint Button, bool Down, uint StreamId = 0) : SessionCommand
     {
-        public override byte[] Encode() => new ProtoWriter().Message(2, w => w.UInt32(1, Button).Bool(2, Down)).ToArray();
+        public override byte[] Encode() => new ProtoWriter().Message(2, w => w.UInt32(1, Button).Bool(2, Down).UInt32(3, StreamId)).ToArray();
     }
 
     /// <summary>1/120 of a notch; positive is right and up.</summary>
@@ -155,9 +155,9 @@ public abstract record SessionCommand
         public override byte[] Encode() => new ProtoWriter().Message(3, w => w.SInt32(1, Dx).SInt32(2, Dy)).ToArray();
     }
 
-    public sealed record SetMode(StreamMode Mode, uint Fps = 0) : SessionCommand
+    public sealed record SetMode(StreamMode Mode, uint Fps = 0, uint StreamId = 0) : SessionCommand
     {
-        public override byte[] Encode() => new ProtoWriter().Message(5, w => w.Int32(1, (int)Mode).UInt32(2, Fps)).ToArray();
+        public override byte[] Encode() => new ProtoWriter().Message(5, w => w.Int32(1, (int)Mode).UInt32(2, Fps).UInt32(3, StreamId)).ToArray();
     }
 
     public sealed record SetClipboardPolicy(bool Outbound, bool Inbound) : SessionCommand
@@ -172,23 +172,23 @@ public abstract record SessionCommand
     }
 
     /// <summary>How good the picture may be; the host applies the ceiling at once.</summary>
-    public sealed record SetQuality(StreamQuality Quality) : SessionCommand
+    public sealed record SetQuality(StreamQuality Quality, uint StreamId = 0) : SessionCommand
     {
-        public override byte[] Encode() => new ProtoWriter().Message(25, w => w.UInt32(1, (uint)Quality)).ToArray();
+        public override byte[] Encode() => new ProtoWriter().Message(25, w => w.UInt32(1, (uint)Quality).UInt32(2, StreamId)).ToArray();
     }
 
     /// <summary>How many lines the host sends: <see cref="FitView"/>, <see cref="Native"/>, or a cap such as 1080.</summary>
-    public sealed record SetResolution(uint Lines) : SessionCommand
+    public sealed record SetResolution(uint Lines, uint StreamId = 0) : SessionCommand
     {
         public const uint FitView = 0;
         public const uint Native = 1;
-        public override byte[] Encode() => new ProtoWriter().Message(26, w => w.UInt32(1, Lines)).ToArray();
+        public override byte[] Encode() => new ProtoWriter().Message(26, w => w.UInt32(1, Lines).UInt32(2, StreamId)).ToArray();
     }
 
-    /// <summary>Stream another of the host's displays (DisplayInfo.Id).</summary>
-    public sealed record SelectDisplay(uint Display) : SessionCommand
+    /// <summary>Stream another of the host's displays (DisplayInfo.Id / stable Uid).</summary>
+    public sealed record SelectDisplay(uint Display, uint StreamId = 0, ulong DisplayUid = 0) : SessionCommand
     {
-        public override byte[] Encode() => new ProtoWriter().Message(21, w => w.UInt32(1, Display)).ToArray();
+        public override byte[] Encode() => new ProtoWriter().Message(21, w => w.UInt32(1, Display).UInt32(2, StreamId).UInt64(3, DisplayUid)).ToArray();
     }
 
     /// <summary>Send this Mac's files to the host. Needs Permissions.File; absolute paths, at most 100.</summary>
@@ -218,8 +218,8 @@ public abstract record SessionCommand
     }
 }
 
-/// <summary>One of the host's displays, as listed in Connected.</summary>
-public sealed record DisplayInfo(uint Id, string Name, uint Width, uint Height);
+/// <summary>One of the host's displays, as listed in Connected or DisplaysChanged.</summary>
+public sealed record DisplayInfo(uint Id, string Name, uint Width, uint Height, ulong Uid = 0);
 
 public sealed record KnownHost(string Key, string Name, ulong LastSeen);
 
@@ -241,8 +241,9 @@ public abstract record ClientEvent(ulong Tag);
 public sealed record ReadyEvent(ulong Tag, string ThisDeviceKey, IReadOnlyList<KnownHost> Hosts, string Error) : ClientEvent(Tag);
 public sealed record ConnectingEvent(ulong Tag, ConnectStage Stage = ConnectStage.Quic) : ClientEvent(Tag);
 public sealed record ConnectedEvent(ulong Tag, string HostKey, string HostName, Permissions Perms, uint HostOs, bool PairedNow,
-    IReadOnlyList<DisplayInfo>? Displays = null) : ClientEvent(Tag);
-public sealed record StreamChangedEvent(ulong Tag, uint Codec, StreamMode Mode, uint Width, uint Height, uint Fps, uint Display = 0) : ClientEvent(Tag);
+    IReadOnlyList<DisplayInfo>? Displays = null, uint MaxStreams = 1) : ClientEvent(Tag);
+public sealed record StreamChangedEvent(ulong Tag, uint Codec, StreamMode Mode, uint Width, uint Height, uint Fps, uint Display = 0,
+    uint StreamId = 0, ulong DisplayUid = 0) : ClientEvent(Tag);
 public sealed record InputCaptureEvent(ulong Tag, CaptureState State) : ClientEvent(Tag);
 public sealed record PasteGateEvent(ulong Tag, uint WaitedMs, bool TimedOut) : ClientEvent(Tag);
 /// <summary>Clipboard status. Text is English; Code lets the UI word it. Kind is "text", "html", "rtf" or "png".
@@ -279,6 +280,8 @@ public sealed record LanDevice(string Name, string Address, string Os, string De
 /// <summary>Tag 0: the whole current list.</summary>
 public sealed record LanDevicesEvent(ulong Tag, IReadOnlyList<LanDevice> Devices) : ClientEvent(Tag);
 public sealed record TransferEvent(ulong Tag, TransferInfo Info) : ClientEvent(Tag);
+public sealed record DisplaysChangedEvent(ulong Tag, IReadOnlyList<DisplayInfo> Displays) : ClientEvent(Tag);
+public sealed record StreamClosedEvent(ulong Tag, uint StreamId, string Reason) : ClientEvent(Tag);
 public sealed record UnknownEvent(ulong Tag) : ClientEvent(Tag);
 
 public static class ClientCodec
@@ -292,7 +295,7 @@ public static class ClientCodec
         while (r.Next(out var field))
         {
             if (field == 20) tag = r.UInt64();
-            else if (field is >= 1 and <= 11 or 40 or 41 or 42 or 43) { body = field; payload = r.Bytes(); }
+            else if (field is >= 1 and <= 11 or 40 or 41 or 42 or 43 or 44 or 45) { body = field; payload = r.Bytes(); }
             else r.Skip();
         }
         return body switch
@@ -312,6 +315,8 @@ public static class ClientCodec
             41 => Tailnet(tag, payload),
             42 => Transfer(tag, payload),
             43 => Lan(tag, payload),
+            44 => DisplaysChanged(tag, payload),
+            45 => StreamClosed(tag, payload),
             _ => new UnknownEvent(tag),
         };
     }
@@ -381,7 +386,7 @@ public static class ClientCodec
     {
         string key = "", name = "";
         var perms = Permissions.None;
-        uint os = 0;
+        uint os = 0, maxStreams = 0;
         var paired = false;
         var displays = new List<DisplayInfo>();
         var r = new ProtoReader(data);
@@ -395,15 +400,17 @@ public static class ClientCodec
                 case 4: os = r.UInt32(); break;
                 case 5: paired = r.Bool(); break;
                 case 20: displays.Add(Display(r.Bytes())); break;
+                case 21: maxStreams = r.UInt32(); break;
                 default: r.Skip(); break;
             }
         }
-        return new ConnectedEvent(tag, key, name, perms, os, paired, displays);
+        return new ConnectedEvent(tag, key, name, perms, os, paired, displays, maxStreams == 0 ? 1u : maxStreams);
     }
 
     static DisplayInfo Display(ReadOnlySpan<byte> data)
     {
         uint id = 0, w = 0, h = 0;
+        ulong uid = 0;
         var name = "";
         var r = new ProtoReader(data);
         while (r.Next(out var f))
@@ -414,15 +421,17 @@ public static class ClientCodec
                 case 2: name = r.String(); break;
                 case 3: w = r.UInt32(); break;
                 case 4: h = r.UInt32(); break;
+                case 5: uid = r.UInt64(); break;
                 default: r.Skip(); break;
             }
         }
-        return new DisplayInfo(id, name, w, h);
+        return new DisplayInfo(id, name, w, h, uid);
     }
 
     static StreamChangedEvent Stream(ulong tag, ReadOnlySpan<byte> data)
     {
-        uint codec = 0, w = 0, h = 0, fps = 0, display = 0;
+        uint codec = 0, w = 0, h = 0, fps = 0, display = 0, streamId = 0;
+        ulong displayUid = 0;
         var mode = StreamMode.Office;
         var r = new ProtoReader(data);
         while (r.Next(out var f))
@@ -435,10 +444,41 @@ public static class ClientCodec
                 case 4: h = r.UInt32(); break;
                 case 5: fps = r.UInt32(); break;
                 case 20: display = r.UInt32(); break;
+                case 21: streamId = r.UInt32(); break;
+                case 22: displayUid = r.UInt64(); break;
                 default: r.Skip(); break;
             }
         }
-        return new StreamChangedEvent(tag, codec, mode, w, h, fps, display);
+        return new StreamChangedEvent(tag, codec, mode, w, h, fps, display, streamId, displayUid);
+    }
+
+    static DisplaysChangedEvent DisplaysChanged(ulong tag, ReadOnlySpan<byte> data)
+    {
+        var displays = new List<DisplayInfo>();
+        var r = new ProtoReader(data);
+        while (r.Next(out var f))
+        {
+            if (f == 1) displays.Add(Display(r.Bytes()));
+            else r.Skip();
+        }
+        return new DisplaysChangedEvent(tag, displays);
+    }
+
+    static StreamClosedEvent StreamClosed(ulong tag, ReadOnlySpan<byte> data)
+    {
+        uint streamId = 0;
+        var reason = "";
+        var r = new ProtoReader(data);
+        while (r.Next(out var f))
+        {
+            switch (f)
+            {
+                case 1: streamId = r.UInt32(); break;
+                case 2: reason = r.String(); break;
+                default: r.Skip(); break;
+            }
+        }
+        return new StreamClosedEvent(tag, streamId, reason);
     }
 
     static PasteGateEvent PasteGate(ulong tag, ReadOnlySpan<byte> data)

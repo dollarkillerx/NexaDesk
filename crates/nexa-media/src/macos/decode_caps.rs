@@ -62,5 +62,6 @@ pub fn decode_caps() -> Caps {
         rfi: false,
         ltr: false,
         max_fps: MAX_FPS,
+        max_streams: 0,
     }
 }

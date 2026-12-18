@@ -174,6 +174,7 @@ impl Platform for Features {
 fn display(id: u32, x: f64, w: u32, h: u32) -> ScreenInfo {
     ScreenInfo {
         display_id: id,
+        uid: 0,
         origin_points: (x, 0.0),
         size_points: (f64::from(w) / 2.0, f64::from(h) / 2.0),
         size_pixels: (w, h),
@@ -675,7 +676,11 @@ async fn a_cursor_hidden_by_typing_comes_back_when_the_pointer_moves() {
     .await;
 
     assert_eq!(
-        v.command(Command::Move(PointerMove { x: 960.0, y: 540.0 })),
+        v.command(Command::Move(PointerMove {
+            x: 960.0,
+            y: 540.0,
+            stream_id: 0,
+        })),
         abi::NEXA_OK
     );
     until(
@@ -706,7 +711,11 @@ async fn only_moves_the_viewer_did_not_make_come_back() {
     until("input thread", WAIT, || lock(&v.probe.key_tx).is_some()).await;
     // The viewer moves to the middle of the view: stream (960, 540), host points (480, 270).
     assert_eq!(
-        v.command(Command::Move(PointerMove { x: 960.0, y: 540.0 })),
+        v.command(Command::Move(PointerMove {
+            x: 960.0,
+            y: 540.0,
+            stream_id: 0,
+        })),
         abi::NEXA_OK
     );
     until("move injected", WAIT, || {
@@ -740,6 +749,7 @@ async fn only_moves_the_viewer_did_not_make_come_back() {
     v.command(Command::Button(PointerButton {
         button: 0,
         down: true,
+        stream_id: 0,
     }));
     until("click at the warped position", WAIT, || {
         lock(&h.probe.injected).contains(&Hosted::Button(0, true, Some((100.0, 50.0))))
@@ -796,7 +806,8 @@ async fn game_mode_locks_the_pointer_sends_totals_and_every_exit_releases_it() {
     assert_eq!(
         v.command(Command::Mode(SetMode {
             mode: Mode::Game as i32,
-            fps: 0
+            fps: 0,
+            stream_id: 0,
         })),
         abi::NEXA_OK
     );
@@ -814,7 +825,11 @@ async fn game_mode_locks_the_pointer_sends_totals_and_every_exit_releases_it() {
         "locked before the pointer was in the picture"
     );
     // Back in the picture, the lock is taken.
-    v.command(Command::Move(PointerMove { x: 5.0, y: 5.0 }));
+    v.command(Command::Move(PointerMove {
+        x: 5.0,
+        y: 5.0,
+        stream_id: 0,
+    }));
     until("locked", WAIT, || v.probe.locks_held.load(SeqCst) == 1).await;
     until("local cursor hidden", WAIT, || {
         v.cursor_calls().last() == Some(&Shown::Hidden)
@@ -837,7 +852,11 @@ async fn game_mode_locks_the_pointer_sends_totals_and_every_exit_releases_it() {
             .count()
     };
     let before = absolute(&h);
-    v.command(Command::Move(PointerMove { x: 5.0, y: 5.0 }));
+    v.command(Command::Move(PointerMove {
+        x: 5.0,
+        y: 5.0,
+        stream_id: 0,
+    }));
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(relative_total(&h), (30, -10));
     assert_eq!(absolute(&h), before);
@@ -846,6 +865,7 @@ async fn game_mode_locks_the_pointer_sends_totals_and_every_exit_releases_it() {
     v.command(Command::Button(PointerButton {
         button: 0,
         down: true,
+        stream_id: 0,
     }));
     until("click in relative mode", WAIT, || {
         lock(&h.probe.injected).contains(&Hosted::Button(0, true, None))
@@ -871,6 +891,7 @@ async fn game_mode_locks_the_pointer_sends_totals_and_every_exit_releases_it() {
     v.command(Command::Button(PointerButton {
         button: 0,
         down: true,
+        stream_id: 0,
     }));
     until("locked again", WAIT, || {
         v.probe.locks_held.load(SeqCst) == 1
@@ -891,7 +912,11 @@ async fn game_mode_locks_the_pointer_sends_totals_and_every_exit_releases_it() {
     })
     .await;
     v.set_active(true);
-    v.command(Command::Move(PointerMove { x: 6.0, y: 6.0 }));
+    v.command(Command::Move(PointerMove {
+        x: 6.0,
+        y: 6.0,
+        stream_id: 0,
+    }));
     until("locked once more", WAIT, || {
         v.probe.locks_held.load(SeqCst) == 1
     })
@@ -901,6 +926,7 @@ async fn game_mode_locks_the_pointer_sends_totals_and_every_exit_releases_it() {
     v.command(Command::Mode(SetMode {
         mode: Mode::Balanced as i32,
         fps: 0,
+        stream_id: 0,
     }));
     v.wait_stream("balanced", |s| s.mode == Mode::Balanced as i32)
         .await;
@@ -923,10 +949,15 @@ async fn game_mode_locks_the_pointer_sends_totals_and_every_exit_releases_it() {
     v.command(Command::Mode(SetMode {
         mode: Mode::Game as i32,
         fps: 0,
+        stream_id: 0,
     }));
     // The pointer keeps moving in the picture while the host confirms the mode.
     until("locked for the last time", WAIT, || {
-        v.command(Command::Move(PointerMove { x: 7.0, y: 7.0 }));
+        v.command(Command::Move(PointerMove {
+            x: 7.0,
+            y: 7.0,
+            stream_id: 0,
+        }));
         v.probe.locks_held.load(SeqCst) == 1
     })
     .await;
@@ -957,6 +988,7 @@ async fn quick_mode_switches_are_deferred_not_lost() {
         v.command(Command::Mode(SetMode {
             mode: mode as i32,
             fps: 0,
+            stream_id: 0,
         }));
     }
     // The host's rate limit holds them back, but the last one still arrives.
@@ -1142,7 +1174,11 @@ async fn displays_are_listed_and_switching_rebuilds_capture_for_the_new_one() {
     assert_eq!(lock(&h.probe.captures)[0].display, 11);
 
     assert_eq!(
-        v.command(Command::Display(SelectDisplay { display: 1 })),
+        v.command(Command::Display(SelectDisplay {
+            display: 1,
+            stream_id: 0,
+            display_uid: 0,
+        })),
         abi::NEXA_OK
     );
     v.wait_stream("second display", |s| {
@@ -1154,7 +1190,11 @@ async fn displays_are_listed_and_switching_rebuilds_capture_for_the_new_one() {
     // Input now lands on the second display: its origin is 960 points to the right.
     v.set_active(true);
     until("input thread", WAIT, || lock(&v.probe.key_tx).is_some()).await;
-    v.command(Command::Move(PointerMove { x: 960.0, y: 540.0 }));
+    v.command(Command::Move(PointerMove {
+        x: 960.0,
+        y: 540.0,
+        stream_id: 0,
+    }));
     until("move on display 2", WAIT, || {
         lock(&h.probe.injected).contains(&Hosted::Abs(960.0 + 320.0, 180.0))
     })
@@ -1162,7 +1202,11 @@ async fn displays_are_listed_and_switching_rebuilds_capture_for_the_new_one() {
 
     // A display that does not exist leaves the stream where it was.
     let builds = lock(&h.probe.captures).len();
-    v.command(Command::Display(SelectDisplay { display: 9 }));
+    v.command(Command::Display(SelectDisplay {
+        display: 9,
+        stream_id: 0,
+        display_uid: 0,
+    }));
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert!(
         h.agent.session_active(),
@@ -1177,9 +1221,113 @@ async fn displays_are_listed_and_switching_rebuilds_capture_for_the_new_one() {
     v.command(Command::Mode(SetMode {
         mode: Mode::Office as i32,
         fps: 0,
+        stream_id: 0,
     }));
     v.wait_stream("office on display 2", |s| {
         s.mode == Mode::Office as i32 && s.display == 1
+    })
+    .await;
+    v.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multistream_opens_second_display_routes_input_and_closes_cleanly() {
+    let h = host(perms(true, true, false)).await;
+    let v = Viewer::connect(&h, Mode::Balanced).await;
+    let connected = v
+        .wait_event("connected", |b| matches!(b, EventBody::Connected(_)))
+        .await;
+    let EventBody::Connected(c) = connected else {
+        unreachable!()
+    };
+    assert!(c.max_streams >= 2, "host should advertise multi-stream");
+    assert_eq!(c.displays.len(), 2);
+    let uid0 = c.displays[0].uid;
+    let uid1 = c.displays[1].uid;
+    assert_ne!(uid0, 0);
+    assert_ne!(uid1, 0);
+    assert_ne!(uid0, uid1);
+
+    v.wait_stream("primary display", |s| {
+        s.stream_id == 0 && s.display == 0 && s.w == 1920
+    })
+    .await;
+
+    // Open a second concurrent stream for display 1 by stable UID.
+    let mut sid: u32 = 0;
+    // SAFETY: valid session handle and writable out pointer.
+    assert_eq!(
+        unsafe { abi::nexa_session_open_stream(v.session, 1, uid1, 1280, 720, &mut sid) },
+        abi::NEXA_OK
+    );
+    assert_eq!(sid, 1);
+    let mut dummy_view: u8 = 0;
+    // SAFETY: test fake view ignores the raw pointer.
+    assert_eq!(
+        unsafe {
+            abi::nexa_session_attach_stream_view(
+                v.session,
+                sid,
+                (&mut dummy_view as *mut u8).cast(),
+                0,
+                1280,
+                720,
+                2.0,
+            )
+        },
+        abi::NEXA_OK
+    );
+
+    v.wait_stream("secondary display", |s| {
+        s.stream_id == 1 && s.display == 1 && s.display_uid == uid1 && (s.w, s.h) == (1280, 720)
+    })
+    .await;
+
+    // Pointer events tagged with stream_id=1 resolve on Display 1's origin (960, 0).
+    v.set_active(true);
+    until("input thread", WAIT, || lock(&v.probe.key_tx).is_some()).await;
+    v.command(Command::Move(PointerMove {
+        x: 640.0,
+        y: 360.0,
+        stream_id: 1,
+    }));
+    until("move on secondary stream display 1", WAIT, || {
+        lock(&h.probe.injected).contains(&Hosted::Abs(960.0 + 320.0, 180.0))
+    })
+    .await;
+
+    // Stale display_uid on a new stream slot is rejected via StreamClosed (never falls back to index 0).
+    let mut stale_sid: u32 = 0;
+    assert_eq!(
+        unsafe {
+            abi::nexa_session_open_stream(v.session, 0, 0xDEAD_BEEF_CAFE, 1280, 720, &mut stale_sid)
+        },
+        abi::NEXA_OK
+    );
+    v.wait_event("stale uid closed", |b| {
+        matches!(b, EventBody::StreamClosed(sc) if sc.stream_id == stale_sid)
+    })
+    .await;
+
+    // Closing stream 1 keeps the session and primary stream 0 alive.
+    // SAFETY: valid session handle.
+    assert_eq!(
+        unsafe { abi::nexa_session_detach_stream_view(v.session, sid) },
+        abi::NEXA_OK
+    );
+    assert_eq!(
+        unsafe { abi::nexa_session_close_stream(v.session, sid) },
+        abi::NEXA_OK
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(h.agent.session_active(), "primary stream stays alive");
+    v.command(Command::Move(PointerMove {
+        x: 960.0,
+        y: 540.0,
+        stream_id: 0,
+    }));
+    until("primary stream input still works", WAIT, || {
+        lock(&h.probe.injected).contains(&Hosted::Abs(480.0, 270.0))
     })
     .await;
     v.close();

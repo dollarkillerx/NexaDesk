@@ -452,6 +452,7 @@ pub fn probe_caps() -> Caps {
         rfi: false,
         ltr,
         max_fps: profile.max_fps,
+        max_streams: 0,
     }
 }
 

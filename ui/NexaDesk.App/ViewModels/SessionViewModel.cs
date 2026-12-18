@@ -39,7 +39,9 @@ public interface IWindowService
 public sealed partial class SessionViewModel : ObservableObject
 {
     readonly Func<DateTimeOffset> _now;
-    bool _windowActive;
+    readonly HashSet<uint> _activeStreams = [];
+    readonly Dictionary<uint, SecondaryStreamViewModel> _secondaryStreams = new();
+    bool _windowActive => _activeStreams.Count > 0;
     bool? _inputSent;
     double _wheelX, _wheelY;
 
@@ -69,15 +71,22 @@ public sealed partial class SessionViewModel : ObservableObject
     }
     /// <summary>The host shared its sound: the toolbar offers mute.</summary>
     public bool CanHearAudio => Perms.Audio;
+    /// <summary>Effective concurrent streams supported by this host (`>= 1`).</summary>
+    public uint MaxStreams { get; }
     /// <summary>The host's displays, for the toolbar's picker.</summary>
-    public IReadOnlyList<DisplayChoice> Displays { get; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasManyDisplays), nameof(CanOpenNewWindow))]
+    private IReadOnlyList<DisplayChoice> _displays = [];
     public bool HasManyDisplays => Displays.Count > 1;
+    public bool CanOpenNewWindow => HasManyDisplays && MaxStreams > 1 && _secondaryStreams.Count + 1 < MaxStreams;
     public bool IsEnded { get; private set; }
 
     /// <summary>The session ended; the windows close. Not raised twice.</summary>
     public event Action<SessionViewModel, DisconnectReason, string>? Ended;
     /// <summary>The person wants control back: bring the session window to the front.</summary>
     public event Action? ActivateRequested;
+    /// <summary>User asked to open another host monitor in a secondary window.</summary>
+    public event Action<SecondaryStreamViewModel>? SecondaryWindowRequested;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsOffice), nameof(IsBalanced), nameof(IsGame), nameof(ModeText), nameof(CaptureText))]
@@ -159,9 +168,10 @@ public sealed partial class SessionViewModel : ObservableObject
         Diagnostics = new DiagnosticsViewModel(address);
         Transfers = new TransferListViewModel(new SessionTransfers(session));
         _clipboardText = Perms.Clipboard ? L.Get("Session.ClipboardSync") : L.Get("Session.ClipboardDenied");
-        Displays = (connected.Displays ?? []).Select(DisplayChoice.Of).ToList();
+        MaxStreams = Math.Max(1u, connected.MaxStreams);
+        _displays = (connected.Displays ?? []).Select(DisplayChoice.Of).ToList();
         _displayFromHost = true;
-        SelectedDisplay = Displays.FirstOrDefault();
+        SelectedDisplay = _displays.FirstOrDefault();
         _displayFromHost = false;
         // The last session's choices; the host starts on Auto, so only others are said.
         var saved = _prefs.Load();
@@ -241,7 +251,38 @@ public sealed partial class SessionViewModel : ObservableObject
     partial void OnSelectedDisplayChanged(DisplayChoice? value)
     {
         if (_displayFromHost || IsEnded || value == null) return;
-        Session.Send(new SessionCommand.SelectDisplay(value.Id));
+        Session.Send(new SessionCommand.SelectDisplay(value.Id, 0, value.Uid));
+    }
+
+    [RelayCommand]
+    private void OpenDisplayInNewWindow()
+    {
+        if (IsEnded || !CanOpenNewWindow) return;
+        var openIds = new HashSet<uint>();
+        if (SelectedDisplay != null) openIds.Add(SelectedDisplay.Id);
+        foreach (var sec in _secondaryStreams.Values) openIds.Add(sec.DisplayId);
+        var target = Displays.FirstOrDefault(d => !openIds.Contains(d.Id)) ?? Displays.FirstOrDefault();
+        if (target == null) return;
+        var (streamId, status) = Session.OpenStream(target.Id, target.Uid, 1280, 720);
+        if (status != NativeMethods.NEXA_OK || streamId == 0) return;
+        var secVm = new SecondaryStreamViewModel(this, streamId, target);
+        _secondaryStreams[streamId] = secVm;
+        OnPropertyChanged(nameof(CanOpenNewWindow));
+        SecondaryWindowRequested?.Invoke(secVm);
+    }
+
+    public void CloseSecondaryStream(uint streamId)
+    {
+        if (streamId == 0) return;
+        var removed = _secondaryStreams.Remove(streamId, out var sec);
+        _activeStreams.Remove(streamId);
+        UpdateCapture();
+        if (removed)
+        {
+            OnPropertyChanged(nameof(CanOpenNewWindow));
+            if (!IsEnded) Session.CloseStream(streamId);
+            sec?.MarkClosed();
+        }
     }
 
     public bool IsOffice { get => Mode == StreamMode.Office; set { if (value) Mode = StreamMode.Office; } }
@@ -270,15 +311,19 @@ public sealed partial class SessionViewModel : ObservableObject
 
     // ----- capture follows the window --------------------------------------------------
 
-    public void OnWindowActivated()
+    public void OnWindowActivated() => OnStreamWindowActivated(0);
+
+    public void OnWindowDeactivated() => OnStreamWindowDeactivated(0);
+
+    public void OnStreamWindowActivated(uint streamId)
     {
-        _windowActive = true;
+        _activeStreams.Add(streamId);
         UpdateCapture();
     }
 
-    public void OnWindowDeactivated()
+    public void OnStreamWindowDeactivated(uint streamId)
     {
-        _windowActive = false;
+        _activeStreams.Remove(streamId);
         UpdateCapture();
     }
 
@@ -335,14 +380,14 @@ public sealed partial class SessionViewModel : ObservableObject
         return true;
     }
 
-    public void PointerMoved(double x, double y)
+    public void PointerMoved(double x, double y, uint streamId = 0)
     {
-        if (InputActive) Session.Send(new SessionCommand.PointerMove(x, y));
+        if (InputActive) Session.Send(new SessionCommand.PointerMove(x, y, streamId));
     }
 
-    public void PointerButton(uint button, bool down)
+    public void PointerButton(uint button, bool down, uint streamId = 0)
     {
-        if (InputActive) Session.Send(new SessionCommand.PointerButton(button, down));
+        if (InputActive) Session.Send(new SessionCommand.PointerButton(button, down, streamId));
     }
 
     /// <summary>Wheel deltas in notches (Avalonia: +y is up, +x is left). Fractions accumulate.</summary>
@@ -373,16 +418,41 @@ public sealed partial class SessionViewModel : ObservableObject
     {
         switch (ev)
         {
+            case StreamChangedEvent s when s.StreamId > 0:
+                if (_secondaryStreams.TryGetValue(s.StreamId, out var sec))
+                    sec.OnStreamChanged(s, Displays);
+                break;
             case StreamChangedEvent s:
                 _modeFromHost = true;
                 Mode = s.Mode;
                 _modeFromHost = false;
                 // What the host streams is the truth, whoever asked for it.
                 _displayFromHost = true;
-                SelectedDisplay = Displays.FirstOrDefault(d => d.Id == s.Display) ?? SelectedDisplay;
+                SelectedDisplay = (s.DisplayUid != 0 ? Displays.FirstOrDefault(d => d.Uid == s.DisplayUid) : null)
+                    ?? Displays.FirstOrDefault(d => d.Id == s.Display)
+                    ?? SelectedDisplay;
                 _displayFromHost = false;
                 StreamText = $"{Texts.Codec(s.Codec)} · {s.Width}×{s.Height} · {s.Fps} fps";
                 Diagnostics.OnStream(s);
+                break;
+            case DisplaysChangedEvent d:
+                var prevUid = SelectedDisplay?.Uid ?? 0;
+                var prevId = SelectedDisplay?.Id ?? 0;
+                Displays = d.Displays.Select(DisplayChoice.Of).ToList();
+                _displayFromHost = true;
+                SelectedDisplay = (prevUid != 0 ? Displays.FirstOrDefault(x => x.Uid == prevUid) : null)
+                    ?? Displays.FirstOrDefault(x => x.Id == prevId)
+                    ?? Displays.FirstOrDefault();
+                _displayFromHost = false;
+                break;
+            case StreamClosedEvent sc:
+                if (sc.StreamId > 0 && _secondaryStreams.Remove(sc.StreamId, out var closedSec))
+                {
+                    _activeStreams.Remove(sc.StreamId);
+                    UpdateCapture();
+                    OnPropertyChanged(nameof(CanOpenNewWindow));
+                    closedSec.MarkClosed();
+                }
                 break;
             case InputCaptureEvent c:
                 Capture = c.State;
@@ -540,10 +610,59 @@ public sealed record StreamChoice(string Key, string Label)
 }
 
 /// <summary>A display in the toolbar's picker.</summary>
-public sealed record DisplayChoice(uint Id, string Label)
+public sealed record DisplayChoice(uint Id, string Label, ulong Uid = 0)
 {
     public static DisplayChoice Of(DisplayInfo d) =>
-        new(d.Id, string.IsNullOrWhiteSpace(d.Name) ? L.Format("Session.Display", d.Id + 1) : $"{d.Name} · {d.Width}×{d.Height}");
+        new(d.Id, string.IsNullOrWhiteSpace(d.Name) ? L.Format("Session.Display", d.Id + 1) : $"{d.Name} · {d.Width}×{d.Height}", d.Uid);
 
     public override string ToString() => Label;
+}
+
+/// <summary>One secondary monitor window attached to stream slot `StreamId >= 1`.</summary>
+public sealed partial class SecondaryStreamViewModel : ObservableObject
+{
+    bool _closed;
+
+    public SessionViewModel Parent { get; }
+    public uint StreamId { get; }
+    public uint DisplayId { get; private set; }
+    public ulong DisplayUid { get; private set; }
+
+    [ObservableProperty] private string _title;
+    [ObservableProperty] private string _streamText = L.Get("Session.WaitingForVideo");
+
+    public event Action? Closed;
+
+    public SecondaryStreamViewModel(SessionViewModel parent, uint streamId, DisplayChoice display)
+    {
+        Parent = parent;
+        StreamId = streamId;
+        DisplayId = display.Id;
+        DisplayUid = display.Uid;
+        _title = $"{parent.HostName} — {display.Label} — NexaDesk";
+    }
+
+    public void OnStreamChanged(StreamChangedEvent s, IReadOnlyList<DisplayChoice> displays)
+    {
+        DisplayId = s.Display;
+        if (s.DisplayUid != 0) DisplayUid = s.DisplayUid;
+        var label = (DisplayUid != 0 ? displays.FirstOrDefault(d => d.Uid == DisplayUid)?.Label : null)
+            ?? displays.FirstOrDefault(d => d.Id == DisplayId)?.Label
+            ?? L.Format("Session.Display", DisplayId + 1);
+        Title = $"{Parent.HostName} — {label} — NexaDesk";
+        StreamText = $"{Texts.Codec(s.Codec)} · {s.Width}×{s.Height} · {s.Fps} fps";
+    }
+
+    public void OnWindowClosing()
+    {
+        if (_closed) return;
+        Parent.CloseSecondaryStream(StreamId);
+    }
+
+    internal void MarkClosed()
+    {
+        if (_closed) return;
+        _closed = true;
+        Closed?.Invoke();
+    }
 }

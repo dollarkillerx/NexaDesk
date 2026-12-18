@@ -367,13 +367,31 @@ pub struct RateConfig {
     pub max_bps: u64,
 }
 
+/// Key identifying a video frame group across multiplexed streams on one connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameGroup {
+    pub stream: u8,
+    pub frame_id: u32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SentPacket {
     pub tx_seq: u32,
+    /// Video stream slot (`0..4`). Ignored when `frame_id` is `None`.
+    pub stream: u8,
     /// The frame this packet carries, FEC repair included. `None` for audio,
     /// which counts for loss and rate but is not part of a delay group.
     pub frame_id: Option<u32>,
     pub bytes: u32,
+}
+
+impl SentPacket {
+    fn group(self) -> Option<FrameGroup> {
+        self.frame_id.map(|frame_id| FrameGroup {
+            stream: self.stream,
+            frame_id,
+        })
+    }
 }
 
 /// §4.9 Encoder updates: at least 100 ms apart and at least a 5% change.
@@ -571,7 +589,7 @@ impl TrendDetector {
 
 #[derive(Debug, Clone, Copy)]
 struct SentRecord {
-    frame_id: Option<u32>,
+    group: Option<FrameGroup>,
     bytes: u32,
     sent_at: Instant,
     reported_lost: bool,
@@ -633,7 +651,7 @@ impl SendHistory {
 /// arrival.
 #[derive(Debug, Clone, Copy)]
 struct Group {
-    frame_id: u32,
+    group: FrameGroup,
     last_sent: Instant,
     first_arrival: i64,
     last_arrival: i64,
@@ -644,9 +662,9 @@ struct Group {
 }
 
 impl Group {
-    fn start(frame_id: u32, rec: &SentRecord, arrival: i64, owd: i64) -> Self {
+    fn start(group: FrameGroup, rec: &SentRecord, arrival: i64, owd: i64) -> Self {
         Self {
-            frame_id,
+            group,
             last_sent: rec.sent_at,
             first_arrival: arrival,
             last_arrival: arrival,
@@ -777,7 +795,7 @@ pub struct RateController {
     /// When each of the last frames began to go out (µs), for
     /// [`RECOVERY_PROBE_MIN_FRAMES`].
     frame_starts: VecDeque<i64>,
-    last_frame_sent: Option<u32>,
+    last_frame_sent: Option<FrameGroup>,
     /// Send time and arrival (µs) of the last packet reported received.
     last_rx: Option<(Instant, i64)>,
     /// Radio stalls seen (see [`STALL_GAP_US`]).
@@ -949,20 +967,21 @@ impl RateController {
     pub fn on_packet_sent(&mut self, p: SentPacket, now: Instant) {
         let at = self.micros(now);
         self.history.expire(now);
+        let group = p.group();
         self.history.push(
             p.tx_seq,
             SentRecord {
-                frame_id: p.frame_id,
+                group,
                 bytes: p.bytes,
                 sent_at: now,
                 reported_lost: false,
             },
         );
         self.send_meter.add(at, u64::from(p.bytes));
-        if p.frame_id.is_some() {
+        if group.is_some() {
             self.video_meter.add(at, u64::from(p.bytes));
-            if self.last_frame_sent != p.frame_id {
-                self.last_frame_sent = p.frame_id;
+            if self.last_frame_sent != group {
+                self.last_frame_sent = group;
                 self.frame_starts.push_back(at);
             }
         }
@@ -1145,9 +1164,9 @@ impl RateController {
                 self.previous_group = None;
             }
         }
-        let Some(frame) = rec.frame_id else { return };
+        let Some(frame) = rec.group else { return };
         let owd = arrival - self.micros(rec.sent_at);
-        if let Some(group) = self.current_group.as_mut().filter(|g| g.frame_id == frame) {
+        if let Some(group) = self.current_group.as_mut().filter(|g| g.group == frame) {
             group.extend(rec, arrival, owd);
             return;
         }
@@ -1941,6 +1960,7 @@ mod tests {
                     ctl.on_packet_sent(
                         SentPacket {
                             tx_seq: seq,
+                            stream: 0,
                             frame_id: group,
                             bytes,
                         },
@@ -3202,6 +3222,7 @@ mod tests {
                 c.on_packet_sent(
                     SentPacket {
                         tx_seq: seq,
+                        stream: 0,
                         frame_id: Some(f),
                         bytes: per_packet,
                     },
@@ -3270,6 +3291,7 @@ mod tests {
             c.on_packet_sent(
                 SentPacket {
                     tx_seq: 0x4000_0000 + i,
+                    stream: 0,
                     frame_id: None,
                     bytes: 1200,
                 },
@@ -3315,6 +3337,7 @@ mod tests {
                 c.on_packet_sent(
                     SentPacket {
                         tx_seq: seq,
+                        stream: 0,
                         frame_id: Some(f),
                         bytes: 2000,
                     },
@@ -3437,6 +3460,7 @@ mod tests {
             c.on_packet_sent(
                 SentPacket {
                     tx_seq: i,
+                    stream: 0,
                     frame_id: Some(i),
                     bytes: 3125,
                 },
@@ -3606,6 +3630,7 @@ mod tests {
                     c.on_packet_sent(
                         SentPacket {
                             tx_seq: seq,
+                            stream: 0,
                             frame_id: Some(id),
                             bytes: (bytes / f64::from(packets)) as u32,
                         },
@@ -3696,6 +3721,7 @@ mod tests {
             c.on_packet_sent(
                 SentPacket {
                     tx_seq: i,
+                    stream: 0,
                     frame_id: Some(1),
                     bytes: 1000,
                 },
@@ -3705,6 +3731,7 @@ mod tests {
         c.on_packet_sent(
             SentPacket {
                 tx_seq: 20,
+                stream: 0,
                 frame_id: Some(2),
                 bytes: 1000,
             },
@@ -3785,6 +3812,7 @@ mod tests {
             c.on_packet_sent(
                 SentPacket {
                     tx_seq: seq,
+                    stream: 0,
                     frame_id: None,
                     bytes: 100,
                 },
@@ -3811,7 +3839,7 @@ mod tests {
     fn send_history_handles_wrap_and_stale_sequence_numbers() {
         let t = Instant::now();
         let rec = SentRecord {
-            frame_id: None,
+            group: None,
             bytes: 1,
             sent_at: t,
             reported_lost: false,
@@ -3839,6 +3867,7 @@ mod tests {
             c.on_packet_sent(
                 SentPacket {
                     tx_seq: round as u32 ^ seq,
+                    stream: (rng.next() % 4) as u8,
                     frame_id: Some(rng.next() as u32 % 8),
                     bytes: rng.next() as u32 % 2000,
                 },
@@ -3899,5 +3928,61 @@ mod tests {
             overuses += u32::from(d.state == DelayState::Overuse);
         }
         assert_eq!(overuses, 0, "arrival jitter must not look like a trend");
+    }
+
+    #[test]
+    fn multistream_same_frame_id_forms_distinct_delay_groups() {
+        let t = Instant::now();
+        let mut c = controller(t, 10_000_000);
+        // Stream 0 sends a 10-packet frame_id=1, followed by stream 1 sending a 10-packet frame_id=1.
+        // Because frame groups are keyed by (stream, frame_id), stream 1 finishes stream 0's train
+        // instead of merging both streams into one bogus group.
+        for i in 0..10u32 {
+            c.on_packet_sent(
+                SentPacket {
+                    tx_seq: i,
+                    stream: 0,
+                    frame_id: Some(1),
+                    bytes: 1000,
+                },
+                t,
+            );
+        }
+        for i in 0..10u32 {
+            c.on_packet_sent(
+                SentPacket {
+                    tx_seq: 10 + i,
+                    stream: 1,
+                    frame_id: Some(1),
+                    bytes: 1000,
+                },
+                t + Duration::from_millis(5),
+            );
+        }
+        let mut statuses = vec![PacketStatus::Received { delta_ticks: 0 }];
+        statuses.extend(vec![PacketStatus::Received { delta_ticks: 1 }; 9]);
+        statuses.push(PacketStatus::Received { delta_ticks: 20 });
+        statuses.extend(vec![PacketStatus::Received { delta_ticks: 1 }; 9]);
+        c.on_feedback(
+            &TransportFeedback {
+                fb_seq: 1,
+                base_tx_seq: 0,
+                base_arrival_us: 1000,
+                statuses,
+            },
+            t + Duration::from_millis(10),
+        );
+        // Stream 0's frame_id=1 train must have been finalized by stream 1's frame_id=1 arrival.
+        assert!(
+            c.link_capacity_bps().is_some(),
+            "stream 1 frame_id=1 must finalize stream 0 frame_id=1 group"
+        );
+        assert_eq!(
+            c.current_group.map(|g| g.group),
+            Some(FrameGroup {
+                stream: 1,
+                frame_id: 1
+            })
+        );
     }
 }

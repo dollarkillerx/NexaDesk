@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicU32, Ordering::Relaxed},
 };
 
-use nexa_session::host::HostMedia;
+use nexa_session::host::HostTransport;
 use tokio::{sync::watch, task::JoinHandle};
 
 use crate::{AgentEvent, AgentUi, Platform};
@@ -21,7 +21,7 @@ impl AudioSwitch {
     pub fn spawn(
         platform: Arc<dyn Platform>,
         ui: Arc<dyn AgentUi>,
-        media: Arc<HostMedia>,
+        media: Arc<HostTransport>,
         display_id: Arc<AtomicU32>,
     ) -> Self {
         let (want, mut rx) = watch::channel(false);

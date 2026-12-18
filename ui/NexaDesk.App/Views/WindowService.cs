@@ -49,8 +49,18 @@ public sealed class WindowService : IWindowService
         HudWindow? hud = null;
         DiagnosticsWindow? diagnostics = null;
         TerminalWindow? terminal = null;
+        var secondaryWindows = new List<SecondarySessionWindow>();
         toolbar.Follow(window);
         handle.Follow(window);
+        session.SecondaryWindowRequested += secVm =>
+        {
+            var secWin = new SecondarySessionWindow { DataContext = secVm };
+            secondaryWindows.Add(secWin);
+            secVm.Closed += () => secWin.Close();
+            secWin.Closed += (_, _) => secondaryWindows.Remove(secWin);
+            Track(secWin);
+            secWin.Show();
+        };
         toolbar.TerminalRequested += () =>
         {
             if (terminal != null)
@@ -115,6 +125,7 @@ public sealed class WindowService : IWindowService
         session.ActivateRequested += () => window.Activate();
         session.Ended += (_, _, _) =>
         {
+            foreach (var secWin in secondaryWindows.ToArray()) secWin.Close();
             diagnostics?.Close();
             terminal?.Close();
             hud?.Close();
@@ -124,6 +135,7 @@ public sealed class WindowService : IWindowService
         };
         window.Closed += (_, _) =>
         {
+            foreach (var secWin in secondaryWindows.ToArray()) secWin.Close();
             diagnostics?.Close();
             terminal?.Close();
             hud?.Close();

@@ -717,6 +717,7 @@ pub async fn host_handshake_from(
             rfi: false,
             ltr: false,
             max_fps: 0,
+            max_streams: 0,
         }),
         warning,
     })

@@ -25,6 +25,13 @@ public interface ISession
     int AttachView(nint nsView, uint widthPx, uint heightPx, float scale);
     int ResizeView(uint widthPx, uint heightPx, float scale);
     int DetachView();
+    (uint StreamId, int Status) OpenStream(uint display, ulong displayUid, uint widthPx, uint heightPx) => (0, -1);
+    int CloseStream(uint streamId) => 0;
+    int AttachStreamView(uint streamId, nint nsView, uint widthPx, uint heightPx, float scale) =>
+        streamId == 0 ? AttachView(nsView, widthPx, heightPx, scale) : -1;
+    int ResizeStreamView(uint streamId, uint widthPx, uint heightPx, float scale) =>
+        streamId == 0 ? ResizeView(widthPx, heightPx, scale) : 0;
+    int DetachStreamView(uint streamId) => streamId == 0 ? DetachView() : 0;
     int SetInputActive(bool active);
     int Send(SessionCommand command);
     /// <summary>The host's command line, <paramref name="cols"/> × <paramref name="rows"/> cells to start

@@ -3,7 +3,7 @@
 //! `KeyStateSync`: a sync racing ahead of held keys would release them early.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -62,14 +62,18 @@ pub enum InputCmd {
     Focus(FocusClass),
     SetActive(bool),
     GameMode(bool),
-    /// View pixels.
+    /// View pixels on stream 0.
     Move(f64, f64),
+    /// View pixels on a specific stream slot (`stream_id`, `x`, `y`).
+    MoveOn(u8, f64, f64),
     /// Game mode: the pointer lock's running totals (`Pointer` x/y, relative).
     Relative(i32, i32),
     /// The host moved its cursor and the local one was moved to match: stream
     /// pixels, to carry on from without sending anything.
     Warped(i32, i32),
     Button(u32, bool),
+    /// Mouse button on a specific stream slot (`stream_id`, `button`, `down`).
+    ButtonOn(u8, u32, bool),
     Wheel(i32, i32),
     Text(String),
     GateRelease(Gen),
@@ -140,6 +144,20 @@ impl ViewGeometry {
         let sy = ((y - vy) * sh / vh).clamp(0.0, sh - 1.0);
         Some((sx as i32, sy as i32))
     }
+
+    /// Unclamped mapping used while a mouse button is held down so cross-monitor drags
+    /// pass out-of-bounds stream coordinates that the host resolves across its desktop.
+    pub fn to_stream_unclamped(&self, x: f64, y: f64) -> Option<(i32, i32)> {
+        if self.view_w == 0 || self.view_h == 0 || self.stream_w == 0 || self.stream_h == 0 {
+            return None;
+        }
+        let (vx, vy, vw, vh) =
+            fit_viewport((self.view_w, self.view_h), (self.stream_w, self.stream_h));
+        let (sw, sh) = (f64::from(self.stream_w), f64::from(self.stream_h));
+        let sx = ((x - vx) * sw / vw).clamp(-sw * 4.0, sw * 5.0);
+        let sy = ((y - vy) * sh / vh).clamp(-sh * 4.0, sh * 5.0);
+        Some((sx as i32, sy as i32))
+    }
 }
 
 // Every presenter (Metal on macOS and iOS, Direct3D on Windows) letterboxes the
@@ -208,6 +226,10 @@ pub struct InputThreadConfig {
     /// This thread's own command queue, for answers that come after their question.
     pub commands: Sender<InputCmd>,
     pub view: Arc<Mutex<ViewGeometry>>,
+    /// Per-stream view geometries for multi-monitor sessions (`stream_id -> ViewGeometry`).
+    pub stream_views: Arc<Mutex<HashMap<u8, Arc<Mutex<ViewGeometry>>>>>,
+    /// True when host & viewer negotiated `max_streams > 1` (wire `display` = `stream_id`).
+    pub multi_stream: bool,
     pub events: EventTx,
     pub tag: u64,
     pub start_active: bool,
@@ -231,6 +253,11 @@ struct InputState {
     on_fallback: bool,
     pointer: PointerSender<PointerTx>,
     pos: (i32, i32),
+    /// Wire `display` field for `ButtonEvent` (either `stream_id` when `multi_stream`, or
+    /// `view.display` on legacy hosts).
+    active_display: u32,
+    /// Bitmask of currently pressed mouse buttons (enables cross-monitor drag coordinates).
+    pressed_buttons: u32,
     sync_seq: u64,
     last_pressed: BTreeSet<Hid>,
     next_sync: Instant,
@@ -352,7 +379,11 @@ impl InputState {
                 }
                 Output::Button { button, down } => {
                     let (x, y) = self.pos;
-                    let display = lock(&self.cfg.view).display;
+                    let display = if self.cfg.multi_stream {
+                        self.active_display
+                    } else {
+                        lock(&self.cfg.view).display
+                    };
                     self.ordered(
                         InputBody::Button(ButtonEvent {
                             button,
@@ -510,7 +541,7 @@ impl InputState {
     }
 
     fn on_cmd(&mut self, cmd: InputCmd, now: Instant) -> bool {
-        if matches!(cmd, InputCmd::Move(..)) {
+        if matches!(cmd, InputCmd::Move(..) | InputCmd::MoveOn(..)) {
             // A cursor the host hid (typing on a Mac) shows again once the pointer moves.
             lock(&self.cfg.cursor).on_local_move();
         }
@@ -604,12 +635,25 @@ impl InputState {
                 self.event(EventBody::HostKey(crate::proto::HostKeyPressed {}))
             }
             // While locked the local cursor does not move; motion comes as Relative.
-            InputCmd::Move(x, y) if self.active && self.game.lock.is_none() => {
-                let (mapped, display) = {
+            InputCmd::Move(x, y) | InputCmd::MoveOn(0, x, y)
+                if self.active && self.game.lock.is_none() =>
+            {
+                let (mapped, wire_disp) = {
                     let view = lock(&self.cfg.view);
-                    (view.to_stream(x, y), view.display)
+                    let m = if self.pressed_buttons != 0 {
+                        view.to_stream_unclamped(x, y)
+                    } else {
+                        view.to_stream(x, y)
+                    };
+                    let d = if self.cfg.multi_stream {
+                        0
+                    } else {
+                        view.display
+                    };
+                    (m, d)
                 };
-                self.pointer.current.display = display.min(255) as u8;
+                self.active_display = wire_disp;
+                self.pointer.current.display = wire_disp.min(255) as u8;
                 if let Some((sx, sy)) = mapped {
                     self.pos = (sx, sy);
                     self.pointer.current.x = sx;
@@ -619,10 +663,57 @@ impl InputState {
                     self.arm_lock(now);
                 }
             }
+            InputCmd::MoveOn(stream_id, x, y) if self.active && self.game.lock.is_none() => {
+                let view_arc = lock(&self.cfg.stream_views).get(&stream_id).cloned();
+                if let Some(view_arc) = view_arc {
+                    let (mapped, wire_disp) = {
+                        let view = lock(&view_arc);
+                        let m = if self.pressed_buttons != 0 {
+                            view.to_stream_unclamped(x, y)
+                        } else {
+                            view.to_stream(x, y)
+                        };
+                        let d = if self.cfg.multi_stream {
+                            u32::from(stream_id)
+                        } else {
+                            view.display
+                        };
+                        (m, d)
+                    };
+                    self.active_display = wire_disp;
+                    self.pointer.current.display = wire_disp.min(255) as u8;
+                    if let Some((sx, sy)) = mapped {
+                        self.pos = (sx, sy);
+                        self.pointer.current.x = sx;
+                        self.pointer.current.y = sy;
+                        self.pointer.changed(now);
+                        self.arm_lock(now);
+                    }
+                }
+            }
             InputCmd::Button(button, down) if self.active => {
+                let bit = 1u32.checked_shl(button).unwrap_or(0);
                 if down {
+                    self.pressed_buttons |= bit;
                     // Buttons only come from the picture.
                     self.arm_lock(now);
+                } else {
+                    self.pressed_buttons &= !bit;
+                }
+                let outputs = self.cfg.rewriter.on_button(PhysButton { button, down });
+                self.emit(outputs, now);
+            }
+            InputCmd::ButtonOn(stream_id, button, down) if self.active => {
+                if self.cfg.multi_stream {
+                    self.active_display = u32::from(stream_id);
+                    self.pointer.current.display = stream_id;
+                }
+                let bit = 1u32.checked_shl(button).unwrap_or(0);
+                if down {
+                    self.pressed_buttons |= bit;
+                    self.arm_lock(now);
+                } else {
+                    self.pressed_buttons &= !bit;
                 }
                 let outputs = self.cfg.rewriter.on_button(PhysButton { button, down });
                 self.emit(outputs, now);
@@ -672,9 +763,11 @@ impl InputState {
             InputCmd::Key(_)
             | InputCmd::ExactKey(_)
             | InputCmd::Move(..)
+            | InputCmd::MoveOn(..)
             | InputCmd::Relative(..)
             | InputCmd::Warped(..)
             | InputCmd::Button(..)
+            | InputCmd::ButtonOn(..)
             | InputCmd::Wheel(..)
             | InputCmd::Text(_)
             | InputCmd::SwitchInputSource(_) => {}
@@ -842,6 +935,8 @@ pub fn spawn(cfg: InputThreadConfig, rx: Receiver<InputCmd>) -> JoinHandle<Recei
         on_fallback: false,
         pointer,
         pos: (0, 0),
+        active_display: 0,
+        pressed_buttons: 0,
         sync_seq: 0,
         last_pressed: BTreeSet::new(),
         next_sync,
