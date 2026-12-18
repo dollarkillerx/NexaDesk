@@ -16,13 +16,32 @@ public partial class HudWindow : Window
             MacWindows.IgnoreMouse(this);
             Place();
         };
+        Closed += (_, _) => Unfollow();
     }
+
+    void OnSessionPositionChanged(object? sender, PixelPointEventArgs e) => Place();
+    void OnSessionResized(object? sender, WindowResizedEventArgs e) => Place();
+    void OnSessionClosing(object? sender, WindowClosingEventArgs e) => Unfollow();
+    void OnSessionClosed(object? sender, EventArgs e) => Unfollow();
 
     public void Follow(Window session)
     {
+        Unfollow();
         _session = session;
-        session.PositionChanged += (_, _) => Place();
-        session.Resized += (_, _) => Place();
+        session.PositionChanged += OnSessionPositionChanged;
+        session.Resized += OnSessionResized;
+        session.Closing += OnSessionClosing;
+        session.Closed += OnSessionClosed;
+    }
+
+    void Unfollow()
+    {
+        if (_session is not { } session) return;
+        _session = null;
+        session.PositionChanged -= OnSessionPositionChanged;
+        session.Resized -= OnSessionResized;
+        session.Closing -= OnSessionClosing;
+        session.Closed -= OnSessionClosed;
     }
 
     public void Place()

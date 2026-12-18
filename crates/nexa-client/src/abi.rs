@@ -298,6 +298,7 @@ pub unsafe fn init_with_deps(
             downloads,
             signal_ca,
             EventTx::new(tx),
+            !config.disable_lan_discovery,
         )
         .map_err(|e| Abi(NEXA_E_INTERNAL, e.to_string()))?;
         let id = next_handle();
@@ -373,6 +374,18 @@ pub unsafe extern "C" fn nexa_init(
         remember("this platform is not supported yet".to_owned());
         NEXA_E_INTERNAL
     }
+}
+
+/// Enables or disables LAN mDNS discovery (§4.11) on a live client. Non-blocking.
+///
+/// # Safety
+/// `c` must be a handle from `nexa_init`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexa_set_lan_discovery(c: *mut NexaClient, enabled: bool) -> i32 {
+    guarded(|| {
+        client_of(c)?.core.set_lan_discovery(enabled);
+        Ok(())
+    })
 }
 
 fn close_session(id: usize) {
@@ -1352,6 +1365,10 @@ mod tests {
             assert_eq!(nexa_session_detach_view(bogus), NEXA_E_BAD_HANDLE);
             assert_eq!(
                 nexa_session_set_input_active(bogus, true),
+                NEXA_E_BAD_HANDLE
+            );
+            assert_eq!(
+                nexa_set_lan_discovery(987654usize as *mut NexaClient, false),
                 NEXA_E_BAD_HANDLE
             );
             nexa_session_close(bogus);

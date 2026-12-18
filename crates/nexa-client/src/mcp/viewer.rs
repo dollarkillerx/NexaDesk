@@ -345,6 +345,7 @@ impl Viewer {
             data_dir.join("downloads"),
             signal_ca,
             EventTx::new(tx),
+            true,
         )
         .map_err(|e| e.to_string())?;
         Ok(Self {

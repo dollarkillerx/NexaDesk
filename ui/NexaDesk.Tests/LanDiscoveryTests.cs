@@ -255,12 +255,55 @@ public class LanDiscoveryTests
             File.WriteAllText(path, """{ "signalServer": "wss://s.example" }""");
             var store = new SettingsStore(path);
             Assert.Equal(new AppSettings("wss://s.example", true), store.Load());
-            store.Save(new AppSettings("wss://s.example", false));
-            Assert.False(store.Load().AnnounceOnLan);
+            Assert.True(store.Load().DiscoverOnLan, "on by default for old settings files");
+            store.Save(new AppSettings("wss://s.example", false, DiscoverOnLan: false));
+            var reloaded = store.Load();
+            Assert.False(reloaded.AnnounceOnLan);
+            Assert.False(reloaded.DiscoverOnLan);
         }
         finally
         {
             Directory.Delete(dir, true);
         }
+    }
+
+    [Fact]
+    public void The_discover_setting_turns_off_lan_section_and_notifies_core()
+    {
+        var client = new FakeClient();
+        var settings = new MemorySettings();
+        var main = new MainViewModel(client, new MemoryRecent(), new FakeLink(), new FakeProcess(),
+            new FakePermissions(), new RecordingWindows(), new FakeAddresses(), "Mac", () => Samples.T0, settings);
+        Assert.True(main.Settings.DiscoverOnLan, "on by default");
+
+        client.Raise(new LanDevicesEvent(0, [new LanDevice("a", "192.168.1.6:47800", "", "")]));
+        Assert.True(main.Connect.ShowLan);
+        Assert.Single(main.Connect.Lan);
+
+        main.Settings.DiscoverOnLan = false;
+        Assert.False(settings.Current.DiscoverOnLan);
+        Assert.Equal([false], client.LanDiscoveryChanges);
+        Assert.False(main.Connect.ShowLan);
+        Assert.False(main.Connect.LanEmpty);
+        Assert.Empty(main.Connect.Lan);
+
+        // In-flight LAN events arriving while disabled are ignored.
+        client.Raise(new LanDevicesEvent(0, [new LanDevice("b", "192.168.1.7:47800", "", "")]));
+        Assert.False(main.Connect.ShowLan);
+        Assert.Empty(main.Connect.Lan);
+
+        main.Settings.DiscoverOnLan = true;
+        Assert.True(settings.Current.DiscoverOnLan);
+        Assert.Equal([false, true], client.LanDiscoveryChanges);
+        client.Raise(new LanDevicesEvent(0, []));
+        Assert.True(main.Connect.ShowLan);
+        Assert.True(main.Connect.LanEmpty);
+    }
+
+    [Fact]
+    public void ClientConfig_encodes_disable_lan_discovery()
+    {
+        Assert.Equal(Bytes("0a034d6163"), new ClientConfig("Mac").Encode());
+        Assert.Equal(Bytes("0a034d6163 2001"), new ClientConfig("Mac", DisableLanDiscovery: true).Encode());
     }
 }

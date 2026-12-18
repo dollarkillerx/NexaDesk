@@ -5,6 +5,8 @@
   "Main.AnnounceOnLan.Windows": "로컬 네트워크에 이 PC 표시",
   "Main.AnnounceOnLanTip": "같은 로컬 네트워크에 있는 NexaDesk가 직접 연결할 수 있도록 이 Mac을 목록에 표시합니다. 연결하려면 여전히 일회용 코드나 페어링이 필요합니다.",
   "Main.AnnounceOnLanTip.Windows": "같은 로컬 네트워크에 있는 NexaDesk가 직접 연결할 수 있도록 이 PC를 목록에 표시합니다. 연결하려면 여전히 일회용 코드나 페어링이 필요합니다.",
+  "Main.DiscoverOnLan": "로컬 네트워크에서 기기 찾기",
+  "Main.DiscoverOnLanTip": "연결 페이지에서 같은 로컬 네트워크의 NexaDesk 기기를 자동으로 찾습니다. 주소나 Tailscale로만 연결한다면 끌 수 있습니다.",
   "Main.LoginItem": "로그인 시 열기",
   "Main.OpenLoginItems": "로그인 항목 설정 열기",
   "Main.OpenLoginItems.Windows": "시작 프로그램 설정 열기",

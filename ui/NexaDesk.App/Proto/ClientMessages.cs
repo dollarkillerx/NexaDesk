@@ -69,9 +69,14 @@ public sealed record Permissions(bool View, bool Input, bool Clipboard, bool Fil
 }
 
 /// <summary>An empty DownloadsDir means ~/Downloads/NexaDesk.</summary>
-public sealed record ClientConfig(string DeviceName, string DataDir = "", string DownloadsDir = "")
+public sealed record ClientConfig(string DeviceName, string DataDir = "", string DownloadsDir = "", bool DisableLanDiscovery = false)
 {
-    public byte[] Encode() => new ProtoWriter().String(1, DeviceName).String(2, DataDir).String(3, DownloadsDir).ToArray();
+    public byte[] Encode() => new ProtoWriter()
+        .String(1, DeviceName)
+        .String(2, DataDir)
+        .String(3, DownloadsDir)
+        .Bool(4, DisableLanDiscovery)
+        .ToArray();
 }
 
 /// <summary>Where a file transfer is (§3.1 stream 4). Same numbers in the agent IPC and the client ABI.</summary>

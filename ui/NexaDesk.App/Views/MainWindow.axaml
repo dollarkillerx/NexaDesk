@@ -21,25 +21,25 @@
         <StackPanel Grid.Row="1" Spacing="2">
           <Button Name="NavConnectButton" Classes="nav" Classes.selected="{Binding IsConnectPage}" Command="{Binding ShowPageCommand}" CommandParameter="Connect">
             <StackPanel Orientation="Horizontal" Spacing="12">
-              <Path Classes="icon navIcon" Data="{StaticResource IconConnect}" />
+              <v:LucideIcon Classes="icon navIcon" Data="{StaticResource IconConnect}" />
               <TextBlock Text="{l:T Nav.Connect}" VerticalAlignment="Center" />
             </StackPanel>
           </Button>
           <Button Name="NavHostButton" Classes="nav" Classes.selected="{Binding IsHostPage}" Command="{Binding ShowPageCommand}" CommandParameter="Host">
             <StackPanel Orientation="Horizontal" Spacing="12">
-              <Path Classes="icon navIcon" Data="{StaticResource IconMonitor}" />
+              <v:LucideIcon Classes="icon navIcon" Data="{StaticResource IconMonitor}" />
               <TextBlock Text="{l:T Nav.Host}" VerticalAlignment="Center" />
             </StackPanel>
           </Button>
           <Button Name="NavPairedButton" Classes="nav" Classes.selected="{Binding IsPairedPage}" Command="{Binding ShowPageCommand}" CommandParameter="Paired">
             <StackPanel Orientation="Horizontal" Spacing="12">
-              <Path Classes="icon navIcon" Data="{StaticResource IconScreens}" />
+              <v:LucideIcon Classes="icon navIcon" Data="{StaticResource IconScreens}" />
               <TextBlock Text="{l:T Nav.Paired}" VerticalAlignment="Center" />
             </StackPanel>
           </Button>
           <Button Name="NavSettingsButton" Classes="nav" Classes.selected="{Binding IsSettingsPage}" Command="{Binding ShowPageCommand}" CommandParameter="Settings">
             <StackPanel Orientation="Horizontal" Spacing="12">
-              <Path Classes="icon navIcon" Data="{StaticResource IconSliders}" />
+              <v:LucideIcon Classes="icon navIcon" Data="{StaticResource IconSliders}" />
               <TextBlock Text="{l:T Nav.Settings}" VerticalAlignment="Center" />
             </StackPanel>
           </Button>
@@ -60,7 +60,7 @@
           <StackPanel Spacing="8">
             <StackPanel Orientation="Horizontal" Spacing="12">
               <Border Classes="iconTile">
-                <Path Classes="icon" Data="{StaticResource IconConnect}" />
+                <v:LucideIcon Classes="icon" Data="{StaticResource IconConnect}" />
               </Border>
               <TextBlock Classes="h2" Text="{l:T Nav.Connect}" VerticalAlignment="Center" />
             </StackPanel>
@@ -113,7 +113,7 @@
                     <Border Classes="item" Margin="0,0,0,6">
                       <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto">
                         <Border Classes="iconTile small" Margin="0,0,10,0">
-                          <Path Classes="icon" Data="{StaticResource IconMonitor}" />
+                          <v:LucideIcon Classes="icon" Data="{StaticResource IconMonitor}" />
                         </Border>
                         <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                           <StackPanel Orientation="Horizontal" Spacing="8">
@@ -154,7 +154,7 @@
                     <Border Classes="item" Margin="0,0,0,6">
                       <Grid ColumnDefinitions="Auto,*,Auto">
                         <Border Classes="iconTile small" Margin="0,0,10,0">
-                          <Path Classes="icon" Data="{StaticResource IconMonitor}" />
+                          <v:LucideIcon Classes="icon" Data="{StaticResource IconMonitor}" />
                         </Border>
                         <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                           <StackPanel Orientation="Horizontal" Spacing="8">
@@ -193,7 +193,7 @@
                   <Border Classes="item" Margin="0,0,0,6">
                     <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto">
                       <Border Classes="iconTile small" Margin="0,0,10,0">
-                        <Path Classes="icon" Data="{StaticResource IconMonitor}" />
+                        <v:LucideIcon Classes="icon" Data="{StaticResource IconMonitor}" />
                       </Border>
                       <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal" Spacing="8">
@@ -259,22 +259,22 @@
                          browser's MagicDNS URL) wraps at the card's edge instead of running off it. -->
                     <Grid ColumnDefinitions="*,Auto">
                       <Panel Grid.Column="1" VerticalAlignment="Center" Margin="8,0,0,0">
-                        <Path Classes="icon copyHint" Data="{StaticResource IconCopy}">
-                          <Path.IsVisible>
+                        <v:LucideIcon Classes="icon copyHint" Data="{StaticResource IconCopy}">
+                          <v:LucideIcon.IsVisible>
                             <MultiBinding Converter="{x:Static v:Same.Differ}">
                               <Binding Path="Address" />
                               <Binding Path="$parent[ItemsControl].((vm:HostViewModel)DataContext).Copied" />
                             </MultiBinding>
-                          </Path.IsVisible>
-                        </Path>
-                        <Path Classes="icon copied" Data="{StaticResource IconCheck}" ToolTip.Tip="{l:T Host.Copied}">
-                          <Path.IsVisible>
+                          </v:LucideIcon.IsVisible>
+                        </v:LucideIcon>
+                        <v:LucideIcon Classes="icon copied" Data="{StaticResource IconCheck}" ToolTip.Tip="{l:T Host.Copied}">
+                          <v:LucideIcon.IsVisible>
                             <MultiBinding Converter="{x:Static v:Same.Values}">
                               <Binding Path="Address" />
                               <Binding Path="$parent[ItemsControl].((vm:HostViewModel)DataContext).Copied" />
                             </MultiBinding>
-                          </Path.IsVisible>
-                        </Path>
+                          </v:LucideIcon.IsVisible>
+                        </v:LucideIcon>
                       </Panel>
                       <TextBlock Text="{Binding Address}" FontFamily="{DynamicResource MonoFont}" FontSize="15" TextWrapping="Wrap" />
                     </Grid>
@@ -288,7 +288,7 @@
             <Grid ColumnDefinitions="*,Auto">
               <StackPanel Orientation="Horizontal" Spacing="12">
                 <Border Classes="iconTile">
-                  <Path Classes="icon" Data="{StaticResource IconMonitor}" />
+                  <v:LucideIcon Classes="icon" Data="{StaticResource IconMonitor}" />
                 </Border>
                 <TextBlock Classes="h2" Text="{l:T Nav.Host}" VerticalAlignment="Center" />
               </StackPanel>
@@ -467,7 +467,7 @@
                   <Border Classes="item" Margin="0,0,0,6">
                     <Grid ColumnDefinitions="Auto,*,Auto">
                       <Border Classes="iconTile small" Margin="0,0,10,0" VerticalAlignment="Top">
-                        <Path Classes="icon" Data="{StaticResource IconMonitor}" />
+                        <v:LucideIcon Classes="icon" Data="{StaticResource IconMonitor}" />
                       </Border>
                       <StackPanel Grid.Column="1" Spacing="2">
                         <TextBlock Classes="itemTitle" Text="{Binding Name}" />
@@ -502,7 +502,7 @@
                               DataContext="{Binding Settings}" x:DataType="vm:SettingsViewModel">
                     <TextBlock Classes="muted" Name="LanguageRestartText" Text="{l:T Settings.LanguageRestart}" VerticalAlignment="Center"
                                IsVisible="{Binding LanguageRestartNeeded}" />
-                    <Path Classes="icon muted" Data="{StaticResource IconGlobe}" Width="16" Height="16" />
+                    <v:LucideIcon Classes="icon muted" Data="{StaticResource IconGlobe}" Width="16" Height="16" />
                     <TextBlock Classes="label" Text="{l:T Settings.Language}" VerticalAlignment="Center" />
                     <ComboBox Name="LanguageBox" ItemsSource="{Binding LanguageOptions}" SelectedItem="{Binding SelectedLanguage}" MinWidth="140"
                               MinHeight="32" VerticalAlignment="Center">
@@ -633,6 +633,10 @@
               <TextBlock Classes="settingsHeading" Text="{l:T Settings.Network}" />
               <Border Classes="card settingsGroup">
                 <StackPanel Spacing="14">
+                  <StackPanel Spacing="2" DataContext="{Binding Settings}" x:DataType="vm:SettingsViewModel">
+                    <CheckBox Name="DiscoverOnLanBox" Content="{l:T Main.DiscoverOnLan}" IsChecked="{Binding DiscoverOnLan}" />
+                    <TextBlock Classes="muted" TextWrapping="Wrap" Margin="28,0,0,0" Text="{l:T Main.DiscoverOnLanTip}" />
+                  </StackPanel>
                   <Expander Name="AdvancedExpander" Margin="0,2,0,0" HorizontalAlignment="Stretch"
                             DataContext="{Binding Settings}" x:DataType="vm:SettingsViewModel">
                     <Expander.Header>

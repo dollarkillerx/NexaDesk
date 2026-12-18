@@ -97,6 +97,7 @@ public sealed class FakeClient : IClientCore
 {
     public List<ConnectRequest> Requests { get; } = new();
     public List<FakeSession> Sessions { get; } = new();
+    public List<bool> LanDiscoveryChanges { get; } = new();
     public event Action<ClientEvent>? EventReceived;
 
     public ISession Connect(ConnectRequest request)
@@ -106,6 +107,8 @@ public sealed class FakeClient : IClientCore
         Sessions.Add(s);
         return s;
     }
+
+    public void SetLanDiscovery(bool enabled) => LanDiscoveryChanges.Add(enabled);
 
     public void Raise(ClientEvent e) => EventReceived?.Invoke(e);
     public void Dispose() { }

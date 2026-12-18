@@ -63,7 +63,7 @@ public class MainNavigationTests
         foreach (var name in new[]
         {
             "LanguageBox", "LoginItemBox", "EditPasswordButton", "AnnounceOnLanBox", "AllowBrowsersBox", "AllowAgentsBox",
-            "ListenExpander", "AdvancedExpander", "McpExpander", "ViewerPermissionsButton", "VersionText",
+            "DiscoverOnLanBox", "ListenExpander", "AdvancedExpander", "McpExpander", "ViewerPermissionsButton", "VersionText",
         })
             Assert.True(Shows(w, "SettingsPage", name), name);
         // …and none of them crowd the page for letting others in.

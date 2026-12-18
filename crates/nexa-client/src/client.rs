@@ -167,6 +167,12 @@ impl Device {
     }
 }
 
+struct LanState {
+    generation: u64,
+    enabled: bool,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
 pub struct Core {
     deps: Arc<dyn Deps>,
     rt: Mutex<Option<Runtime>>,
@@ -180,6 +186,7 @@ pub struct Core {
     signal_ca: PathBuf,
     device: OnceCell<Arc<Device>>,
     caps: OnceCell<Caps>,
+    lan: Mutex<LanState>,
 }
 
 impl Core {
@@ -190,6 +197,7 @@ impl Core {
         downloads: PathBuf,
         signal_ca: PathBuf,
         events: EventTx,
+        lan_discovery: bool,
     ) -> std::io::Result<Arc<Self>> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -208,14 +216,19 @@ impl Core {
             signal_ca,
             device: OnceCell::new(),
             caps: OnceCell::new(),
+            lan: Mutex::new(LanState {
+                generation: 0,
+                enabled: false,
+                task: None,
+            }),
         });
         // nexa_init must not block on the Keychain or the disk.
         if let Some(tailnet) = core.deps.tailnet() {
             core.handle
                 .spawn(report_tailnet(core.events.clone(), tailnet));
         }
-        if let Some(lan) = core.deps.lan() {
-            core.handle.spawn(report_lan(core.events.clone(), lan));
+        if lan_discovery {
+            core.set_lan_discovery(true);
         }
         let c = core.clone();
         core.handle.spawn(async move {
@@ -234,8 +247,53 @@ impl Core {
         Ok(core)
     }
 
+    /// Starts or stops LAN mDNS discovery (§4.11). Non-blocking; aborting drops the
+    /// mDNS browser so its UDP 5353 socket closes immediately.
+    pub fn set_lan_discovery(self: &Arc<Self>, enabled: bool) {
+        let (old_task, spawn_gen) = {
+            let mut st = lock(&self.lan);
+            if st.enabled == enabled {
+                return;
+            }
+            st.generation = st.generation.wrapping_add(1);
+            st.enabled = enabled;
+            let old = st.task.take();
+            if enabled {
+                let my_gen = st.generation;
+                let this = Arc::clone(self);
+                let task = self.handle.spawn(async move {
+                    let deps = Arc::clone(&this.deps);
+                    let browser = tokio::task::spawn_blocking(move || deps.lan())
+                        .await
+                        .ok()
+                        .flatten();
+                    let Some(browser) = browser else {
+                        return;
+                    };
+                    let still_active = {
+                        let st = lock(&this.lan);
+                        st.generation == my_gen && st.enabled
+                    };
+                    if !still_active {
+                        return;
+                    }
+                    report_lan(this.events.clone(), browser).await;
+                });
+                st.task = Some(task);
+                (old, Some(my_gen))
+            } else {
+                (old, None)
+            }
+        };
+        let _ = spawn_gen;
+        if let Some(task) = old_task {
+            task.abort();
+        }
+    }
+
     /// Stops the runtime in the background. Never blocks the caller.
-    pub fn shut_down(&self) {
+    pub fn shut_down(self: &Arc<Self>) {
+        self.set_lan_discovery(false);
         if let Some(rt) = lock(&self.rt).take() {
             let _ = std::thread::Builder::new()
                 .name("nexa-shutdown".into())

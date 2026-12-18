@@ -5,6 +5,8 @@
   "Main.AnnounceOnLan.Windows": "在局域网中显示本机",
   "Main.AnnounceOnLanTip": "让同一局域网里的 NexaDesk 列出这台 Mac，方便直接连接。对方连接时仍需一次性码或配对。",
   "Main.AnnounceOnLanTip.Windows": "让同一局域网里的 NexaDesk 列出这台电脑，方便直接连接。对方连接时仍需一次性码或配对。",
+  "Main.DiscoverOnLan": "在局域网中查找设备",
+  "Main.DiscoverOnLanTip": "在“连接”页面自动搜索同一局域网里的 NexaDesk 设备。如果只按地址或 Tailscale 连接，可以关闭。",
   "Main.LoginItem": "登录时启动",
   "Main.OpenLoginItems": "打开登录项设置",
   "Main.OpenLoginItems.Windows": "打开“启动应用”设置",

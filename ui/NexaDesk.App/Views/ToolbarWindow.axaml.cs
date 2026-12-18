@@ -25,6 +25,10 @@ public partial class ToolbarWindow : Window
         DragDrop.SetAllowDrop(this, true);
         AddHandler(DragDrop.DragOverEvent, (_, e) => FileDrop.Over(this, e));
         AddHandler(DragDrop.DropEvent, (_, e) => FileDrop.Drop(this, e));
+        Opened += (_, _) => Place();
+        // It sizes itself to what it shows: centred again whenever that changes.
+        SizeChanged += (_, _) => Place();
+        Closed += (_, _) => Unfollow();
     }
 
     SessionViewModel? Vm => DataContext as SessionViewModel;
@@ -41,18 +45,35 @@ public partial class ToolbarWindow : Window
         if (paths.Count > 0) vm.Transfers.SendFiles(paths);
     }
 
+    void OnSessionPositionChanged(object? sender, PixelPointEventArgs e) => Place();
+    void OnSessionResized(object? sender, WindowResizedEventArgs e) => Place();
+    void OnSessionPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == WindowStateProperty) Place();
+    }
+    void OnSessionClosing(object? sender, WindowClosingEventArgs e) => Unfollow();
+    void OnSessionClosed(object? sender, EventArgs e) => Unfollow();
+
     public void Follow(Window session)
     {
+        Unfollow();
         _session = session;
-        session.PositionChanged += (_, _) => Place();
-        session.Resized += (_, _) => Place();
-        session.PropertyChanged += (_, e) =>
-        {
-            if (e.Property == WindowStateProperty) Place();
-        };
-        Opened += (_, _) => Place();
-        // It sizes itself to what it shows: centred again whenever that changes.
-        SizeChanged += (_, _) => Place();
+        session.PositionChanged += OnSessionPositionChanged;
+        session.Resized += OnSessionResized;
+        session.PropertyChanged += OnSessionPropertyChanged;
+        session.Closing += OnSessionClosing;
+        session.Closed += OnSessionClosed;
+    }
+
+    void Unfollow()
+    {
+        if (_session is not { } session) return;
+        _session = null;
+        session.PositionChanged -= OnSessionPositionChanged;
+        session.Resized -= OnSessionResized;
+        session.PropertyChanged -= OnSessionPropertyChanged;
+        session.Closing -= OnSessionClosing;
+        session.Closed -= OnSessionClosed;
     }
 
     /// <summary>Space left at the sides of the session window.</summary>

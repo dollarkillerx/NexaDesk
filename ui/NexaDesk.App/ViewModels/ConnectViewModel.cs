@@ -165,6 +165,7 @@ public sealed partial class ConnectViewModel : ObservableObject
     readonly Func<DateTimeOffset> _now;
     readonly Func<string> _signalServer;
     readonly Func<string> _signalSecret;
+    readonly Func<bool> _discoverOnLan;
 
     /// <summary>A connection by device ID failed on the signaling server's certificate.</summary>
     public event Action<string>? SignalCertificateProblem;
@@ -179,10 +180,10 @@ public sealed partial class ConnectViewModel : ObservableObject
     public bool HasTailnet => Tailnet.Count > 0;
     public ObservableCollection<LanDeviceViewModel> Lan { get; } = new();
     public bool HasLan => Lan.Count > 0;
-    /// <summary>The core is looking (it has sent a list, even an empty one): the section shows, with
-    /// "looking…" and why nothing may be found while the list is empty.</summary>
-    public bool ShowLan => _lanHeard != null;
-    public bool LanEmpty => _lanHeard != null && Lan.Count == 0;
+    /// <summary>The core is looking (it has sent a list, even an empty one) and discovery is enabled:
+    /// the section shows, with "looking…" and why nothing may be found while the list is empty.</summary>
+    public bool ShowLan => _discoverOnLan() && _lanHeard != null;
+    public bool LanEmpty => ShowLan && Lan.Count == 0;
     /// <summary>The last list the core sent; null until it sends one.</summary>
     IReadOnlyList<LanDevice>? _lanHeard;
     public IReadOnlyCollection<SessionViewModel> Sessions => _sessions.Values;
@@ -252,9 +253,10 @@ public sealed partial class ConnectViewModel : ObservableObject
 
     public ConnectViewModel(IClientCore core, IRecentStore store, IWindowService windows, Func<DateTimeOffset>? now = null,
         Func<string>? signalServer = null, TailscaleViewModel? tailscale = null, IViewerPrefs? viewerPrefs = null,
-        ISavedPasswords? passwords = null, Func<string>? signalSecret = null)
+        ISavedPasswords? passwords = null, Func<string>? signalSecret = null, Func<bool>? discoverOnLan = null)
     {
         _signalSecret = signalSecret ?? (() => "");
+        _discoverOnLan = discoverOnLan ?? (() => true);
         _viewerPrefs = viewerPrefs ?? new MemoryViewerPrefs();
         _passwords = passwords ?? new MemorySavedPasswords();
         Tailscale = tailscale ?? new TailscaleViewModel(windows);
@@ -281,6 +283,20 @@ public sealed partial class ConnectViewModel : ObservableObject
     }
 
     bool IsPaired(string key) => key.Length > 0 && _paired.Contains(key);
+
+    /// <summary>Called when the "Look for devices on the local network" setting toggles.</summary>
+    public void OnDiscoverOnLanChanged(bool enabled)
+    {
+        _core.SetLanDiscovery(enabled);
+        if (!enabled)
+        {
+            _lanHeard = null;
+            Lan.Clear();
+        }
+        OnPropertyChanged(nameof(HasLan));
+        OnPropertyChanged(nameof(ShowLan));
+        OnPropertyChanged(nameof(LanEmpty));
+    }
 
     /// <summary>The LAN list with what is saved for each, saved ones first.</summary>
     void RebuildLan()
@@ -530,6 +546,7 @@ public sealed partial class ConnectViewModel : ObservableObject
         }
         if (ev is LanDevicesEvent lan)
         {
+            if (!_discoverOnLan()) return;
             _lanHeard = lan.Devices;
             RebuildLan();
             return;

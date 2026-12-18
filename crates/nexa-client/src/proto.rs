@@ -12,6 +12,9 @@ pub struct ClientConfig {
     /// Where files from hosts are saved; empty means `~/Downloads/NexaDesk`.
     #[prost(string, tag = "3")]
     pub downloads_dir: String,
+    /// When true, the viewer skips starting LAN mDNS browsing at startup.
+    #[prost(bool, tag = "4")]
+    pub disable_lan_discovery: bool,
 }
 
 #[derive(Clone, PartialEq, Oneof)]

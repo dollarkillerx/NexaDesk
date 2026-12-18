@@ -5,6 +5,8 @@
   "Main.AnnounceOnLan.Windows": "在區域網路中顯示本機",
   "Main.AnnounceOnLanTip": "讓同一區域網路裡的 NexaDesk 列出這台 Mac，方便直接連線。對方連線時仍需一次性碼或配對。",
   "Main.AnnounceOnLanTip.Windows": "讓同一區域網路裡的 NexaDesk 列出這台電腦，方便直接連線。對方連線時仍需一次性碼或配對。",
+  "Main.DiscoverOnLan": "在區域網路中尋找裝置",
+  "Main.DiscoverOnLanTip": "在「連線」頁面自動搜尋同一區域網路裡的 NexaDesk 裝置。如果只按位址或 Tailscale 連線，可以關閉。",
   "Main.LoginItem": "登入時啟動",
   "Main.OpenLoginItems": "開啟登入項設定",
   "Main.OpenLoginItems.Windows": "開啟「啟動應用」設定",

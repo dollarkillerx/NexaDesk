@@ -24,9 +24,9 @@ static class ArcLook
     {
         app.Resources.ThemeDictionaries[ThemeVariant.Light] = Dictionary(dark: false);
         app.Resources.ThemeDictionaries[ThemeVariant.Dark] = Dictionary(dark: true);
-        // Line icons on a 24×24 grid, Lucide as Arc draws them (Path.icon in App.axaml).
+        // Line icons on a 24×24 grid, Lucide as Arc draws them (Views/LucideIcon.cs, App.axaml).
         app.Resources["IconMonitor"] = ArcIcons.Monitor;
-        app.Resources["IconConnect"] = ArcIcons.ArrowUpRight;
+        app.Resources["IconConnect"] = ArcIcons.ExternalLink;
         app.Resources["IconGlobe"] = ArcIcons.Globe;
         app.Resources["IconScreens"] = ArcIcons.Laptop;
         app.Resources["IconCopy"] = ArcIcons.Copy;

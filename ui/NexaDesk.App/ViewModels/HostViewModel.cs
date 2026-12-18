@@ -1122,7 +1122,7 @@ public sealed partial class MainViewModel : ObservableObject
         Settings = new SettingsViewModel(settings, passwords, serverDirectory, serverProbe, elevation, systemService);
         Tailscale = new TailscaleViewModel(windows);
         Connect = new ConnectViewModel(core, recent, windows, now, () => Settings.SavedServer, Tailscale, viewerPrefs, passwords,
-            () => Settings.SavedSecret);
+            () => Settings.SavedSecret, () => Settings.DiscoverOnLan);
         Host = new HostViewModel(link, process, permissions, windows, addresses, deviceName, now, () => Settings.SavedServer,
             () => Settings.AnnounceOnLan, Tailscale, () => Settings.AllowBrowsers, RememberHosting, () => Settings.SavedSecret,
             () => Settings.SecretLoaded, () => Settings.AllowAgents);
@@ -1132,6 +1132,7 @@ public sealed partial class MainViewModel : ObservableObject
             Host.OnServerChanged();
         };
         Settings.AnnounceChanged += _ => Host.OnServerChanged();
+        Settings.DiscoverOnLanChanged += Connect.OnDiscoverOnLanChanged;
         Settings.BrowsersChanged += _ => Host.OnServerChanged();
         Settings.AgentsChanged += _ => Host.OnAgentsChanged();
         Settings.SystemServiceChanged += () => _ = Host.OnSystemServiceChanged();
