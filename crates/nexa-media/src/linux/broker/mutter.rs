@@ -14,6 +14,7 @@ use std::time::Duration;
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
+use super::{BrokerKind, ClipboardChannel, LinuxDisplay, SessionBroker, StreamTarget};
 use crate::{MediaError, Result};
 
 const BUS_DISPLAY: &str = "org.gnome.Mutter.DisplayConfig";
@@ -34,30 +35,7 @@ const CURSOR_MODE_METADATA: u32 = 2;
 /// Timeout waiting for `PipeWireStreamAdded` after starting a Mutter stream.
 const STREAM_ADDED_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct LinuxDisplay {
-    pub display_id: u32,
-    pub connector: String,
-    pub name: String,
-    pub origin_points: (f64, f64),
-    pub size_points: (f64, f64),
-    pub size_pixels: (u32, u32),
-    pub scale: f64,
-    pub refresh_hz: u32,
-    pub primary: bool,
-    /// Optional EIS / PipeWire `mapping-id` when known (e.g. virtual monitor or Portal).
-    pub mapping_id: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct StreamTarget {
-    pub pipewire_fd: Option<Arc<OwnedFd>>,
-    pub node_id: u32,
-    pub mapping_id: String,
-    pub connector: String,
-    pub width: u32,
-    pub height: u32,
-}
+pub type MutterDirectBroker = LinuxDesktopSession;
 
 struct ActiveStream {
     stream_path: OwnedObjectPath,
@@ -152,6 +130,37 @@ impl LinuxDesktopSession {
         if self.tx.send(MutterCmd::Shutdown(reply_tx)).is_ok() {
             let _ = reply_rx.recv_timeout(Duration::from_secs(2));
         }
+    }
+}
+
+impl SessionBroker for LinuxDesktopSession {
+    fn kind(&self) -> BrokerKind {
+        BrokerKind::MutterDirect
+    }
+
+    fn displays(&self) -> Result<Vec<LinuxDisplay>> {
+        LinuxDesktopSession::displays(self)
+    }
+
+    fn ensure_stream(&self, display_id: u32) -> Result<StreamTarget> {
+        LinuxDesktopSession::ensure_stream(self, display_id)
+    }
+
+    fn connect_eis(&self) -> Result<OwnedFd> {
+        LinuxDesktopSession::connect_eis(self)
+    }
+
+    fn clipboard_channel(&self) -> Result<ClipboardChannel> {
+        let (conn, session_path, enabled) = self.remote_desktop_clipboard_handle()?;
+        if enabled {
+            Ok(ClipboardChannel::Mutter { conn, session_path })
+        } else {
+            Ok(ClipboardChannel::None)
+        }
+    }
+
+    fn shutdown(&self) {
+        LinuxDesktopSession::shutdown(self);
     }
 }
 

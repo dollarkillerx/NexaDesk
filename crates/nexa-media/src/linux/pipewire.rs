@@ -22,7 +22,7 @@ use crate::{
     frame::{BgraFrame, FrameBuf, FramePool},
 };
 
-use super::mutter::{LinuxDesktopSession, StreamTarget};
+use super::broker::{SessionBroker, StreamTarget};
 
 #[derive(Clone, Default)]
 pub struct SharedCursor {
@@ -189,14 +189,14 @@ static PW_FANOUT: Fanout<PwSource> = Fanout::new();
 
 /// Shared capture hub across all Linux sessions (`MAX_SESSIONS = 4`).
 pub struct LinuxCaptureHub {
-    session: Arc<LinuxDesktopSession>,
+    broker: Arc<dyn SessionBroker>,
     cursor: CursorHub,
 }
 
 impl LinuxCaptureHub {
-    pub fn new(session: Arc<LinuxDesktopSession>) -> Arc<Self> {
+    pub fn new(broker: Arc<dyn SessionBroker>) -> Arc<Self> {
         Arc::new(Self {
-            session,
+            broker,
             cursor: CursorHub::default(),
         })
     }
@@ -206,7 +206,7 @@ impl LinuxCaptureHub {
     }
 
     pub fn open_capturer(&self, config: CaptureConfig) -> Result<Box<dyn Capturer>> {
-        let target = self.session.ensure_stream(config.display)?;
+        let target = self.broker.ensure_stream(config.display)?;
         let cursor = self.cursor.clone();
         let feed = PW_FANOUT.subscribe(config.display, || PwSource::open(target.clone(), cursor))?;
         let init_size = (feed.info().width, feed.info().height);

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "caps.json";
 /// Bumped when the probe changes what it measures.
-pub const PROBE_VERSION: u32 = 2;
+pub const PROBE_VERSION: u32 = 3;
 const MAX_ENTRIES: usize = 4;
 const MAX_FILE: u64 = 256 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
@@ -163,14 +163,29 @@ pub fn cached(path: &Path, key: &CapsKey, probe: impl FnOnce() -> Caps) -> Caps 
     caps
 }
 
-/// `~/Library/Caches/NexaDesk/caps.json`.
+/// Default per-user cache file location:
+/// - macOS: `~/Library/Caches/NexaDesk/caps.json`
+/// - Linux: `$XDG_CACHE_HOME/nexadesk/caps.json` (fallback `$HOME/.cache/nexadesk/caps.json`)
 pub fn default_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join("Library/Caches/NexaDesk")
-            .join(FILE_NAME),
-    )
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+            && !xdg.is_empty()
+        {
+            return Some(PathBuf::from(xdg).join("nexadesk").join(FILE_NAME));
+        }
+        let home = std::env::var_os("HOME")?;
+        return Some(PathBuf::from(home).join(".cache/nexadesk").join(FILE_NAME));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join("Library/Caches/NexaDesk")
+                .join(FILE_NAME),
+        )
+    }
 }
 
 #[cfg(test)]

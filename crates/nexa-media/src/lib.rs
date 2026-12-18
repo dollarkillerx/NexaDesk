@@ -21,6 +21,8 @@ pub mod layout;
 pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod frame;
+#[cfg(target_os = "linux")]
+pub mod preflight;
 #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
 pub mod linux;
 #[cfg(all(test, not(target_vendor = "apple")))]
