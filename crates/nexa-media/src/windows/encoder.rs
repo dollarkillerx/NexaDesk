@@ -4,7 +4,7 @@
 //! This is Microsoft's software encoder, synchronous and the same on every PC, used up
 //! to 1080p. The GPU's own encoder (`hwenc`) takes over where there is one.
 
-use std::mem::ManuallyDrop;
+use std::{mem::ManuallyDrop, sync::Arc, time::Instant};
 
 use nexa_wire::control::Codec;
 use windows::{
@@ -16,7 +16,7 @@ use windows::{
             CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFMediaBuffer,
             IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
             MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-            MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER,
+            MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_LEVEL,
             MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_VERSION,
             MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
             MFSTARTUP_LITE, MFSampleExtension_CleanPoint, MFStartup,
@@ -34,8 +34,10 @@ use windows::{
 };
 
 use crate::{
-    CapturedFrame, EncodeOpts, EncodedMeta, Encoder, EncoderCaps, EncoderConfig, FrameId,
+    CapturedFrame, CpuFrame, EncodeOpts, EncodedMeta, Encoder, EncoderCaps, EncoderConfig, FrameId,
     MediaError, NativeImage, Recovery, Result,
+    convert::bgra_to_nv12_into,
+    sw_probe::RungTiming,
 };
 
 pub(super) fn os(what: &'static str) -> impl FnOnce(windows::core::Error) -> MediaError {
@@ -54,7 +56,9 @@ pub struct MfEncoder {
     width: u32,
     height: u32,
     fps: u32,
-    frame_index: i64,
+    effective_fps: u32,
+    started_at: Instant,
+    last_pts_ticks: Option<i64>,
     force_key: bool,
     /// SPS and PPS, Annex-B, for key frames that come without them.
     header: Vec<u8>,
@@ -163,6 +167,17 @@ impl MfEncoder {
             output
                 .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
                 .map_err(os("MF_MT_MPEG2_PROFILE"))?;
+            // Above 1080p, request H.264 Level 5.1 / 5.2 explicitly so CLSID_MSH264EncoderMFT
+            // accepts 1440p and 4K modes cleanly (falls back to auto-level if rejected).
+            let pixels = u64::from(width) * u64::from(height);
+            if pixels > 1920 * 1080 {
+                let level = if pixels > 2560 * 1440 && config.fps > 30 {
+                    52u32 // eAVEncH264VLevel5_2
+                } else {
+                    51u32 // eAVEncH264VLevel5_1
+                };
+                let _ = output.SetUINT32(&MF_MT_MPEG2_LEVEL, level);
+            }
             transform
                 .SetOutputType(0, &output, 0)
                 .map_err(os("SetOutputType"))?;
@@ -192,7 +207,9 @@ impl MfEncoder {
                 width,
                 height,
                 fps: config.fps.max(1),
-                frame_index: 0,
+                effective_fps: config.fps.max(1),
+                started_at: Instant::now(),
+                last_pts_ticks: None,
                 force_key: true,
                 header: Vec::new(),
                 provides_samples,
@@ -266,11 +283,18 @@ impl MfEncoder {
             buffer
                 .SetCurrentLength(len)
                 .map_err(os("SetCurrentLength"))?;
+            // Strictly monotonic encoder submit clock in 100 ns ticks (never feeds
+            // `captured_at`, because idle-refresh REPEAT and recovery frames reuse the
+            // original capture timestamp). Duration reflects the active effective FPS.
+            let elapsed_ticks = (self.started_at.elapsed().as_nanos() / 100) as i64;
+            let pts = match self.last_pts_ticks {
+                Some(prev) => elapsed_ticks.max(prev.saturating_add(1)),
+                None => elapsed_ticks,
+            };
+            self.last_pts_ticks = Some(pts);
+            sample.SetSampleTime(pts).map_err(os("SetSampleTime"))?;
             sample
-                .SetSampleTime(self.frame_index * TICKS / i64::from(self.fps))
-                .map_err(os("SetSampleTime"))?;
-            sample
-                .SetSampleDuration(TICKS / i64::from(self.fps))
+                .SetSampleDuration(TICKS / i64::from(self.effective_fps.max(1)))
                 .map_err(os("SetSampleDuration"))?;
             Ok(sample)
         }
@@ -409,7 +433,6 @@ impl Encoder for MfEncoder {
         let sample = self.input_sample(frame)?;
         // SAFETY: a valid input sample for stream 0.
         unsafe { self.transform.ProcessInput(0, &sample, 0) }.map_err(os("ProcessInput"))?;
-        self.frame_index += 1;
         match self.output(out)? {
             Some(key) => Ok(EncodedMeta {
                 frame_id,
@@ -430,6 +453,10 @@ impl Encoder for MfEncoder {
         Ok(())
     }
 
+    fn set_fps(&mut self, fps: u32) {
+        self.effective_fps = fps.clamp(1, self.fps.max(1));
+    }
+
     fn invalidate_from(&mut self, _first_lost: FrameId) -> Result<Recovery> {
         self.force_key = true;
         Ok(Recovery::Idr)
@@ -448,6 +475,82 @@ impl Encoder for MfEncoder {
             recovery_point: false,
         }))
     }
+}
+
+/// Benchmarks one `(w, h)` rung through the real Windows software path:
+/// `bgra_to_nv12_into` (AVX2/scalar) + `MfEncoder::encode` (1 warmup IDR + 2 timed P-frames + 1 timed IDR).
+pub(super) fn bench_rung_mf(w: u32, h: u32, frame_a: &[u8], frame_b: &[u8]) -> Option<RungTiming> {
+    let cfg = EncoderConfig {
+        codec: Codec::H264,
+        chroma: nexa_wire::control::Chroma::Yuv420,
+        mode: nexa_wire::control::Mode::Office,
+        width: w,
+        height: h,
+        fps: 30,
+        bitrate_bps: 12_000_000,
+    };
+    let mut enc = MfEncoder::new(cfg).ok()?;
+    let stride = (w as usize) * 4;
+    let mut nv12 = CpuFrame {
+        width: 0,
+        height: 0,
+        y: Vec::new(),
+        uv: Vec::new(),
+    };
+    let mut out = Vec::with_capacity(256 * 1024);
+
+    let encode_step = |enc: &mut MfEncoder,
+                       src: &[u8],
+                       nv12: &mut CpuFrame,
+                       out: &mut Vec<u8>,
+                       frame_id: FrameId,
+                       force_key: bool|
+     -> Option<f64> {
+        let t0 = Instant::now();
+        bgra_to_nv12_into(src, w, h, stride, w, h, nv12);
+        // Move buffers into Arc temporarily, then recover for reuse with zero extra copies.
+        let owned = std::mem::replace(
+            nv12,
+            CpuFrame {
+                width: 0,
+                height: 0,
+                y: Vec::new(),
+                uv: Vec::new(),
+            },
+        );
+        let arc = Arc::new(owned);
+        let cf = CapturedFrame {
+            image: NativeImage::Cpu(Arc::clone(&arc)),
+            captured_at: Instant::now(),
+            dirty: Vec::new(),
+        };
+        let res = enc.encode(&cf, frame_id, EncodeOpts { force_key }, out);
+        drop(cf);
+        if let Ok(reclaimed) = Arc::try_unwrap(arc) {
+            *nv12 = reclaimed;
+        }
+        match res {
+            Ok(_) => {}
+            Err(MediaError::FrameDropped) => {
+                // Drain late output if the MFT held the first frame back.
+                let _ = enc.take_ready(frame_id, out);
+            }
+            Err(_) => return None,
+        }
+        Some(t0.elapsed().as_secs_f64() * 1000.0)
+    };
+
+    // 1 warmup IDR.
+    encode_step(&mut enc, frame_a, &mut nv12, &mut out, 0, true)?;
+
+    // 2 timed P-frames with shifted UI motion.
+    let p0 = encode_step(&mut enc, frame_b, &mut nv12, &mut out, 1, false)?;
+    let p1 = encode_step(&mut enc, frame_a, &mut nv12, &mut out, 2, false)?;
+    let median_p_ms = (p0 + p1) * 0.5;
+
+    // 1 timed IDR.
+    let idr_ms = encode_step(&mut enc, frame_b, &mut nv12, &mut out, 3, true)?;
+    Some(RungTiming { idr_ms, median_p_ms })
 }
 
 #[cfg(test)]

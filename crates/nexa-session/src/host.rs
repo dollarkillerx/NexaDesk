@@ -29,6 +29,7 @@ use quinn::Connection;
 
 use crate::{
     audio::{AudioCapture, AudioEncoder, AudioPacketizer, Framer},
+    budget::{EncodeBudget, StreamBudgetGuard, StreamBudgetId},
     wait_until,
 };
 
@@ -100,6 +101,13 @@ pub enum RebuildReason {
     AccessLost,
     /// The viewer asked for a different mode, frame rate or display (§6.7).
     Requested { mode: Mode, fps: u32, display: u32 },
+    /// The hardware encoder failed at start or mid-session and requires rebuilding for the
+    /// software tier. `transient == true` means a resource/session-limit failure for this
+    /// stream only (other streams may keep using hardware).
+    EncoderFallback { transient: bool },
+    /// The host-wide [`EncodeBudget`] requested stepping to `degrade_rung` (`0` = native/probed,
+    /// `1..=3` = stepped-down resolution rungs).
+    Overload { degrade_rung: u8 },
 }
 
 pub struct Rebuilt {
@@ -107,6 +115,8 @@ pub struct Rebuilt {
     pub encoder: Box<dyn Encoder>,
     pub mode: Mode,
     pub fps: u32,
+    pub size: (u32, u32),
+    pub degrade_rung: u8,
 }
 
 /// Recreates the pipeline on the capture thread. It also tells the viewer: the new
@@ -121,6 +131,10 @@ pub struct HostOptions {
     pub rebuilder: Option<Box<dyn StreamRebuilder>>,
     /// Runs first on every media thread; the assembly layer sets priorities here (§1.1).
     pub thread_init: Option<fn()>,
+    /// Shared host-wide software CPU encode-budget controller.
+    pub budget: Option<Arc<EncodeBudget>>,
+    /// Initial encoded frame dimensions `(w, h)` reported to `budget`.
+    pub stream_size: (u32, u32),
 }
 
 /// Repeats the last frame after the screen goes quiet (§6.8). Besides sharpening
@@ -217,6 +231,7 @@ pub struct HostMedia {
     base: Instant,
     thread_init: Option<fn()>,
     audio: Mutex<Option<AudioThread>>,
+    budget_slot: Option<(Arc<EncodeBudget>, StreamBudgetId)>,
     pub stats: Arc<HostStats>,
     pub audio_stats: Arc<AudioStats>,
 }
@@ -252,6 +267,8 @@ impl HostMedia {
         let HostOptions {
             rebuilder,
             thread_init,
+            budget,
+            stream_size,
         } = options;
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(HostStats::default());
@@ -273,6 +290,18 @@ impl HostMedia {
             tx: frame_tx,
             depth: depth.clone(),
         });
+        let budget_guard = budget.map(|b| {
+            b.register(
+                encoder.caps().hardware,
+                stream_size.0,
+                stream_size.1,
+                params.fps,
+                0,
+            )
+        });
+        let budget_slot = budget_guard
+            .as_ref()
+            .map(|g| (Arc::clone(g.budget()), g.id()));
 
         let mut threads = Vec::new();
         {
@@ -282,6 +311,7 @@ impl HostMedia {
                 rebuilder,
                 rate: rate.clone(),
                 fps: fps.clone(),
+                budget: budget_guard,
             };
             let (stop, stats) = (stop.clone(), stats.clone());
             threads.push(spawn("capture-encode", thread_init, move || {
@@ -318,8 +348,16 @@ impl HostMedia {
             base,
             thread_init,
             audio: Mutex::new(None),
+            budget_slot,
             stats,
             audio_stats: Arc::new(AudioStats::default()),
+        }
+    }
+
+    /// Notes user input on this session so [`EncodeBudget`] prioritizes this stream.
+    pub fn note_input(&self) {
+        if let Some((ref budget, id)) = self.budget_slot {
+            budget.note_input(id, Instant::now());
         }
     }
 
@@ -588,6 +626,7 @@ struct Pipeline {
     rebuilder: Option<Box<dyn StreamRebuilder>>,
     rate: Arc<Mutex<RateController>>,
     fps: Arc<AtomicU32>,
+    budget: Option<StreamBudgetGuard>,
 }
 
 fn run_encoder(
@@ -606,8 +645,11 @@ fn run_encoder(
         mut rebuilder,
         rate,
         fps,
+        budget,
     } = pipeline;
-    let mut interval = frame_interval(fps.load(Relaxed));
+    let mut effective_fps = fps.load(Relaxed).max(1);
+    let mut current_degrade_rung = 0u8;
+    let mut interval = frame_interval(effective_fps);
     let mut pending_rebuild: Option<RebuildReason> = None;
     // Set while the display cannot be captured for now: the next try.
     let mut retry_at: Option<Instant> = None;
@@ -684,8 +726,20 @@ fn run_encoder(
             retry_at = None;
             capturer = new.capturer;
             encoder = new.encoder;
-            interval = frame_interval(new.fps);
-            fps.store(new.fps, Relaxed);
+            effective_fps = new.fps.max(1);
+            current_degrade_rung = new.degrade_rung;
+            interval = frame_interval(effective_fps);
+            fps.store(effective_fps, Relaxed);
+            if let Some(ref g) = budget {
+                g.budget().update_pipeline(
+                    g.id(),
+                    encoder.caps().hardware,
+                    new.size.0,
+                    new.size.1,
+                    effective_fps,
+                    current_degrade_rung,
+                );
+            }
             rate.lock().unwrap().set_mode(new.mode);
             // The old frame has the old size, and the new session starts clean.
             last = None;
@@ -770,9 +824,10 @@ fn run_encoder(
         buf.clear();
         let started = Instant::now();
         let encoded = encoder.encode(&frame, next_id, EncodeOpts { force_key }, &mut buf);
+        let encode_elapsed = started.elapsed();
         stats
             .encode_us
-            .fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+            .fetch_add(encode_elapsed.as_micros() as u64, Relaxed);
         match encoded {
             Ok(meta) => {
                 let mut f = 0;
@@ -812,9 +867,41 @@ fn run_encoder(
                 ) {
                     force_key = true;
                 }
+                // Report active content frame CPU busy time (never idle-refresh repeats)
+                // to the single host-wide EncodeBudget actuator.
+                if !repeat
+                    && let Some(ref g) = budget
+                {
+                    let directive = g.budget().report_frame(g.id(), encode_elapsed, Instant::now());
+                    if directive.target_fps != effective_fps {
+                        effective_fps = directive.target_fps.max(1);
+                        interval = frame_interval(effective_fps);
+                        capturer.set_fps(effective_fps);
+                        encoder.set_fps(effective_fps);
+                        fps.store(effective_fps, Relaxed);
+                    }
+                    if directive.target_degrade_rung != current_degrade_rung
+                        && rebuilder.is_some()
+                        && pending_rebuild.is_none()
+                    {
+                        pending_rebuild = Some(RebuildReason::Overload {
+                            degrade_rung: directive.target_degrade_rung,
+                        });
+                    }
+                }
             }
             // Nothing was produced and the reference chain is intact.
             Err(MediaError::FrameDropped) => {}
+            Err(MediaError::NeedsRebuild(msg)) => {
+                let transient = msg.starts_with("transient:");
+                eprintln!("nexa-session: encoder requested rebuild ({msg})");
+                pending_rebuild = Some(RebuildReason::EncoderFallback { transient });
+                if rebuilder.is_none() {
+                    stats.encoder_errors.fetch_add(1, Relaxed);
+                    return;
+                }
+                continue;
+            }
             Err(_) => {
                 stats.encoder_errors.fetch_add(1, Relaxed);
                 force_key = true;
@@ -1071,6 +1158,8 @@ mod tests {
                 encoder: Box::new(Plain),
                 mode: Mode::Game,
                 fps: 60,
+                size: (1920, 1080),
+                degrade_rung: 0,
             })
         }
     }
@@ -1105,6 +1194,7 @@ mod tests {
                 Instant::now(),
             ))),
             fps: Arc::new(AtomicU32::new(60)),
+            budget: None,
         };
         // Kept open so the thread never sees its commands end.
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -1252,6 +1342,7 @@ mod tests {
                 Instant::now(),
             ))),
             fps: Arc::new(AtomicU32::new(60)),
+            budget: None,
         };
         let (cmd_tx, cmd_rx) = mpsc::channel();
         std::mem::forget(cmd_tx);
@@ -1294,6 +1385,7 @@ mod tests {
                 Instant::now(),
             ))),
             fps: Arc::new(AtomicU32::new(60)),
+            budget: None,
         };
         let (cmd_tx, cmd_rx) = mpsc::channel();
         std::mem::forget(cmd_tx);
@@ -1343,5 +1435,95 @@ mod tests {
         assert!(wait_for(|| run.thread.is_finished()));
         assert_eq!(run.tries.load(Relaxed), 1);
         assert!(run.frames.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn encoder_needs_rebuild_triggers_encoder_fallback_with_transient_flag() {
+        struct FailOnceEncoder;
+        impl Encoder for FailOnceEncoder {
+            fn caps(&self) -> nexa_media::EncoderCaps {
+                nexa_media::EncoderCaps {
+                    hardware: true,
+                    ..Default::default()
+                }
+            }
+            fn encode(
+                &mut self,
+                _: &CapturedFrame,
+                _: nexa_media::FrameId,
+                _: EncodeOpts,
+                _: &mut Vec<u8>,
+            ) -> nexa_media::Result<nexa_media::EncodedMeta> {
+                Err(MediaError::NeedsRebuild(
+                    "transient: NVENC session cap reached".into(),
+                ))
+            }
+            fn set_bitrate(&mut self, _: u32) -> nexa_media::Result<()> {
+                Ok(())
+            }
+            fn invalidate_from(
+                &mut self,
+                _: nexa_media::FrameId,
+            ) -> nexa_media::Result<nexa_media::Recovery> {
+                Ok(nexa_media::Recovery::Idr)
+            }
+            fn on_frame_acked(&mut self, _: nexa_media::FrameId) {}
+            fn force_idr(&mut self) {}
+        }
+
+        struct CaptureReason(Arc<Mutex<Vec<RebuildReason>>>);
+        impl StreamRebuilder for CaptureReason {
+            fn rebuild(&mut self, reason: RebuildReason) -> nexa_media::Result<Rebuilt> {
+                self.0.lock().unwrap().push(reason);
+                Ok(Rebuilt {
+                    capturer: Box::new(Screen { lost: false }),
+                    encoder: Box::new(Plain),
+                    mode: Mode::Office,
+                    fps: 30,
+                    size: (2560, 1440),
+                    degrade_rung: 0,
+                })
+            }
+        }
+
+        let reasons = Arc::new(Mutex::new(Vec::new()));
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pipeline = Pipeline {
+            capturer: Box::new(Screen { lost: false }),
+            encoder: Box::new(FailOnceEncoder),
+            rebuilder: Some(Box::new(CaptureReason(reasons.clone()))),
+            rate: Arc::new(Mutex::new(RateController::new(
+                RateConfig {
+                    initial_bps: 10_000_000,
+                    min_bps: 300_000,
+                    max_bps: 100_000_000,
+                },
+                Mode::Office,
+                Instant::now(),
+            ))),
+            fps: Arc::new(AtomicU32::new(60)),
+            budget: None,
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        std::mem::forget(cmd_tx);
+        let (sink, s) = (Box::new(Collect(frames.clone())), stop.clone());
+        let thread = thread::spawn(move || {
+            run_encoder(
+                pipeline,
+                sink,
+                cmd_rx,
+                Instant::now(),
+                s,
+                Arc::new(HostStats::default()),
+            )
+        });
+        assert!(wait_for(|| !frames.lock().unwrap().is_empty()));
+        stop.store(true, Relaxed);
+        thread.join().unwrap();
+        assert_eq!(
+            *reasons.lock().unwrap(),
+            vec![RebuildReason::EncoderFallback { transient: true }]
+        );
     }
 }

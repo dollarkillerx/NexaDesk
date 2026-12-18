@@ -696,4 +696,8 @@ impl Capturer for DxgiCapturer {
         };
         Ok(self.frame())
     }
+
+    fn set_fps(&mut self, fps: u32) {
+        self.interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+    }
 }

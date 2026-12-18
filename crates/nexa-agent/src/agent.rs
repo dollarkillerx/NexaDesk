@@ -574,6 +574,15 @@ pub async fn start(
     let allow_agents = Arc::new(AtomicBool::new(false));
     let allow_browser_terminal = Arc::new(AtomicBool::new(true));
     let (shutdown, _) = watch::channel(false);
+    let initial_mpix = if !platform.hardware_encoder_active() {
+        platform
+            .sw_profile()
+            .map(|p| p.host_mpix_per_sec)
+            .unwrap_or(62)
+    } else {
+        250
+    };
+    let budget = Arc::new(nexa_session::budget::EncodeBudget::new(initial_mpix));
     let env = Arc::new(SessionEnv {
         platform: platform.clone(),
         ui: ui.clone(),
@@ -582,6 +591,7 @@ pub async fn start(
         device: nexa_clip::DeviceId(*identity.device_id().as_bytes()),
         files: config.files.clone(),
         shell: crate::shell::login_shell(),
+        budget,
     });
     let signal_setup = config.signal.clone();
     let shared = Arc::new(Shared {

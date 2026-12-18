@@ -9,9 +9,11 @@
 //! with a real 4K test frame, whether this PC advertises the hardware limits.
 
 use std::{
+    collections::HashSet,
     mem::ManuallyDrop,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread::{self, JoinHandle},
@@ -29,7 +31,7 @@ use windows::{
                 D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11Multithread,
                 ID3D11Texture2D,
             },
-            Dxgi::Common::DXGI_FORMAT_NV12,
+            Dxgi::{Common::DXGI_FORMAT_NV12, IDXGIDevice},
         },
         Media::MediaFoundation::{
             CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
@@ -575,10 +577,91 @@ impl Drop for HwEncoder {
     }
 }
 
-/// Whether this PC has a working hardware H.264 encoder, tried once with a 4K frame.
+/// Permanently failed DXGI adapter LUIDs whose hardware MFT failed with a non-transient error.
+static HW_FAILED_ADAPTERS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+/// Global latch set when a non-transient hardware failure occurs without an identifiable LUID.
+static HW_FAILED_GLOBAL: AtomicBool = AtomicBool::new(false);
+
+fn failed_adapters() -> &'static Mutex<HashSet<u64>> {
+    HW_FAILED_ADAPTERS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn adapter_luid(device: &ID3D11Device) -> Option<u64> {
+    // SAFETY: standard DXGI query on a valid D3D11 device.
+    unsafe {
+        let dxgi: IDXGIDevice = device.cast().ok()?;
+        let adapter = dxgi.GetAdapter().ok()?;
+        let desc = adapter.GetDesc().ok()?;
+        Some(((desc.AdapterLuid.HighPart as u32 as u64) << 32) | (desc.AdapterLuid.LowPart as u64))
+    }
+}
+
+/// True when `err` looks like a transient resource/session-limit failure (e.g., consumer
+/// NVENC concurrent-session cap, temporary OOM, or device reset) rather than a permanently
+/// broken hardware encoder. Transient failures fall back to software for this stream only
+/// without disabling hardware encoding globally.
+pub(crate) fn is_transient_hw_error(err: &MediaError) -> bool {
+    const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+    const ERROR_NOT_ENOUGH_MEMORY: i32 = 0x8007_0008_u32 as i32;
+    const MF_E_NOT_AVAILABLE: i32 = 0xC00D_36D5_u32 as i32;
+    const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A_0005_u32 as i32;
+    const DXGI_ERROR_DEVICE_HUNG: i32 = 0x887A_0006_u32 as i32;
+    const DXGI_ERROR_DEVICE_RESET: i32 = 0x887A_0007_u32 as i32;
+
+    match err {
+        MediaError::Os { status, .. } => matches!(
+            *status,
+            E_OUTOFMEMORY
+                | ERROR_NOT_ENOUGH_MEMORY
+                | MF_E_NOT_AVAILABLE
+                | DXGI_ERROR_DEVICE_REMOVED
+                | DXGI_ERROR_DEVICE_HUNG
+                | DXGI_ERROR_DEVICE_RESET
+        ),
+        _ => false,
+    }
+}
+
+fn mark_hw_failed(luid: Option<u64>, transient: bool) {
+    if transient {
+        return;
+    }
+    match luid {
+        Some(id) => {
+            failed_adapters()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id);
+        }
+        None => HW_FAILED_GLOBAL.store(true, Relaxed),
+    }
+}
+
+fn is_adapter_hw_failed(luid: Option<u64>) -> bool {
+    if HW_FAILED_GLOBAL.load(Relaxed) {
+        return true;
+    }
+    luid.is_some_and(|id| {
+        failed_adapters()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id)
+    })
+}
+
+/// Whether this PC currently has a usable hardware H.264 encoder, tried once with a 4K
+/// frame and taking any permanent runtime hardware failure latch into account.
 pub fn hardware_h264() -> bool {
     static FOUND: OnceLock<bool> = OnceLock::new();
-    *FOUND.get_or_init(|| probe().is_ok())
+    let probed = *FOUND.get_or_init(|| probe().is_ok());
+    if !probed || HW_FAILED_GLOBAL.load(Relaxed) {
+        return false;
+    }
+    // If every adapter failed permanently (typical single-GPU host), advertise software.
+    failed_adapters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
 }
 
 fn probe() -> Result<()> {
@@ -650,12 +733,20 @@ pub struct WinEncoder {
 enum State {
     Waiting,
     Hardware(HwEncoder),
-    Software(MfEncoder),
 }
 
 /// The encoder for `config` on this PC.
 pub fn encoder(config: EncoderConfig) -> Result<Box<dyn Encoder>> {
-    if config.codec == Codec::H264 && hardware_h264() {
+    encoder_with_policy(config, false)
+}
+
+/// Like [`encoder`], with an explicit per-stream `force_software` flag used after a
+/// transient HW -> SW fallback rebuild so other streams can keep using hardware.
+pub fn encoder_with_policy(
+    config: EncoderConfig,
+    force_software: bool,
+) -> Result<Box<dyn Encoder>> {
+    if !force_software && config.codec == Codec::H264 && hardware_h264() {
         return Ok(Box::new(WinEncoder {
             config,
             state: State::Waiting,
@@ -670,27 +761,49 @@ impl WinEncoder {
         if !matches!(self.state, State::Waiting) {
             return Ok(());
         }
-        self.state = match &frame.image {
-            NativeImage::Texture(f) => match HwEncoder::new(f.device(), self.config) {
-                Ok(h) => State::Hardware(h),
-                Err(_) => State::Software(MfEncoder::new(self.config)?),
-            },
-            NativeImage::Cpu(_) => State::Software(MfEncoder::new(self.config)?),
-        };
-        Ok(())
+        match &frame.image {
+            NativeImage::Texture(f) => {
+                let luid = adapter_luid(f.device());
+                if is_adapter_hw_failed(luid) {
+                    return Err(MediaError::NeedsRebuild(
+                        "permanent: hardware encoder previously failed on this adapter".into(),
+                    ));
+                }
+                match HwEncoder::new(f.device(), self.config) {
+                    Ok(h) => {
+                        self.state = State::Hardware(h);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let transient = is_transient_hw_error(&e);
+                        mark_hw_failed(luid, transient);
+                        let kind = if transient { "transient" } else { "permanent" };
+                        Err(MediaError::NeedsRebuild(format!(
+                            "{kind}: hardware H.264 init failed ({e}); rebuilding for software tier"
+                        )))
+                    }
+                }
+            }
+            NativeImage::Cpu(_) => {
+                // Capturer switched to CPU frames: request a clean rebuild so `Builder`
+                // re-negotiates size and frame rate for the software tier instead of
+                // feeding 4K@120 CPU frames into `MfEncoder`.
+                mark_hw_failed(None, false);
+                Err(MediaError::NeedsRebuild(
+                    "permanent: capture delivered CPU frames; rebuilding for software tier".into(),
+                ))
+            }
+        }
     }
 }
 
 impl Encoder for WinEncoder {
     fn caps(&self) -> EncoderCaps {
-        match &self.state {
-            State::Software(s) => s.caps(),
-            _ => EncoderCaps {
-                rfi: false,
-                ltr: false,
-                dynamic_bitrate: true,
-                hardware: true,
-            },
+        EncoderCaps {
+            rfi: false,
+            ltr: false,
+            dynamic_bitrate: true,
+            hardware: true,
         }
     }
 
@@ -707,7 +820,6 @@ impl Encoder for WinEncoder {
         };
         let result = match (&mut self.state, &frame.image) {
             (State::Hardware(h), NativeImage::Texture(f)) => h.encode_gpu(f, frame_id, opts, out),
-            (State::Software(s), _) => return s.encode(frame, frame_id, opts, out),
             _ => Err(MediaError::Other(
                 "the frame does not suit the encoder".into(),
             )),
@@ -715,50 +827,45 @@ impl Encoder for WinEncoder {
         if let Err(e) = &result
             && !matches!(e, MediaError::FrameDropped)
         {
-            // The hardware encoder failed: software from the next frame on.
-            self.state = State::Software(MfEncoder::new(self.config)?);
-            self.force_key = true;
+            // Mid-session hardware encoder failure: never silently drop into `MfEncoder`
+            // with hardware-negotiated 4K@120 config. Trigger a pipeline rebuild so
+            // `Builder` applies the lazily probed software tier.
+            let luid = match &frame.image {
+                NativeImage::Texture(f) => adapter_luid(f.device()),
+                NativeImage::Cpu(_) => None,
+            };
+            let transient = is_transient_hw_error(e);
+            mark_hw_failed(luid, transient);
+            let kind = if transient { "transient" } else { "permanent" };
+            return Err(MediaError::NeedsRebuild(format!(
+                "{kind}: hardware H.264 encode failed ({e}); rebuilding for software tier"
+            )));
         }
         result
     }
 
     fn set_bitrate(&mut self, bps: u32) -> Result<()> {
         self.config.bitrate_bps = bps;
-        match &mut self.state {
-            State::Hardware(h) => h.set_bitrate(bps),
-            State::Software(s) => s.set_bitrate(bps),
-            State::Waiting => Ok(()),
+        if let State::Hardware(h) = &mut self.state {
+            return h.set_bitrate(bps);
         }
+        Ok(())
     }
 
-    fn invalidate_from(&mut self, first_lost: FrameId) -> Result<Recovery> {
-        match &mut self.state {
-            State::Software(s) => s.invalidate_from(first_lost),
-            _ => {
-                self.force_key = true;
-                Ok(Recovery::Idr)
-            }
-        }
+    fn invalidate_from(&mut self, _first_lost: FrameId) -> Result<Recovery> {
+        self.force_key = true;
+        Ok(Recovery::Idr)
     }
 
-    fn on_frame_acked(&mut self, frame: FrameId) {
-        if let State::Software(s) = &mut self.state {
-            s.on_frame_acked(frame);
-        }
-    }
+    fn on_frame_acked(&mut self, _frame: FrameId) {}
 
     fn force_idr(&mut self) {
-        match &mut self.state {
-            State::Software(s) => s.force_idr(),
-            _ => self.force_key = true,
-        }
+        self.force_key = true;
     }
 
     fn take_ready(&mut self, frame_id: FrameId, out: &mut Vec<u8>) -> Result<Option<EncodedMeta>> {
         match &mut self.state {
             State::Hardware(h) => h.take_ready(frame_id, out),
-            // The software encoder can hold a frame back too (`MfEncoder::take_ready`).
-            State::Software(s) => s.take_ready(frame_id, out),
             State::Waiting => Ok(None),
         }
     }

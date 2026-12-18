@@ -69,6 +69,26 @@ pub trait Platform: Send + Sync + 'static {
     }
     fn capturer(&self, config: CaptureConfig) -> nexa_media::Result<Box<dyn Capturer>>;
     fn encoder(&self, config: EncoderConfig) -> nexa_media::Result<Box<dyn Encoder>>;
+    /// Like [`Platform::encoder`], allowing a single stream to force software encoding
+    /// after a transient hardware failure without disabling hardware encoding globally.
+    fn encoder_for(
+        &self,
+        config: EncoderConfig,
+        force_software: bool,
+    ) -> nexa_media::Result<Box<dyn Encoder>> {
+        let _ = force_software;
+        self.encoder(config)
+    }
+    /// True when this host currently prefers a hardware video encoder. When false,
+    /// `Builder` enforces the probed [`Platform::sw_profile`] pixel-area and FPS limits.
+    fn hardware_encoder_active(&self) -> bool {
+        true
+    }
+    /// Probed software-encoder profile (Windows Media Foundation / Linux OpenH264), used
+    /// on software-only hosts and after runtime HW -> SW fallback rebuilds.
+    fn sw_profile(&self) -> Option<nexa_media::sw_probe::SwEncodeProfile> {
+        None
+    }
     /// Whether injected input would actually work (macOS: Accessibility is granted).
     fn input_available(&self) -> bool;
     /// Called once per session, on the inject thread, only if the session may inject.

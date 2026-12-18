@@ -250,6 +250,22 @@ impl Platform for RealPlatform {
         nexa_media::windows::encoder(config)
     }
 
+    fn encoder_for(
+        &self,
+        config: EncoderConfig,
+        force_software: bool,
+    ) -> nexa_media::Result<Box<dyn Encoder>> {
+        nexa_media::windows::encoder_with_policy(config, force_software)
+    }
+
+    fn hardware_encoder_active(&self) -> bool {
+        nexa_media::windows::hardware_h264()
+    }
+
+    fn sw_profile(&self) -> Option<nexa_media::sw_probe::SwEncodeProfile> {
+        Some(nexa_media::windows::sw_profile())
+    }
+
     fn input_available(&self) -> bool {
         true
     }

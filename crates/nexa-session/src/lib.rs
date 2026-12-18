@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod audio;
+pub mod budget;
 pub mod bulk;
 pub mod clip;
 pub mod cursor;
