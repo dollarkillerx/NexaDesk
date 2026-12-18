@@ -101,9 +101,78 @@ fn resample(src: &[u8], sw: usize, sh: usize, stride: usize, w: usize, h: usize)
 /// (both even). A different size is reached by area averaging; chroma averages each
 /// 2×2 block of the result.
 pub fn bgra_to_nv12(src: &[u8], sw: u32, sh: u32, stride: usize, dw: u32, dh: u32) -> CpuFrame {
+    let mut frame = CpuFrame {
+        width: 0,
+        height: 0,
+        y: Vec::new(),
+        uv: Vec::new(),
+    };
+    bgra_to_nv12_into(src, sw, sh, stride, dw, dh, &mut frame);
+    frame
+}
+
+/// Like [`bgra_to_nv12`], reusing `out`'s luma and chroma buffers when their size matches.
+pub fn bgra_to_nv12_into(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    stride: usize,
+    dw: u32,
+    dh: u32,
+    out: &mut CpuFrame,
+) {
     let (dw, dh) = (dw.max(2) & !1, dh.max(2) & !1);
     let (sw, sh) = (sw.max(1) as usize, sh.max(1) as usize);
     let (w, h) = (dw as usize, dh as usize);
+    out.width = dw;
+    out.height = dh;
+    out.y.resize(w * h, 0);
+    out.uv.resize(w * h / 2, 0);
+
+    // Fast path: 1:1 BGRA -> NV12.
+    if (sw, sh) == (w, h) && stride >= w * 4 && h >= 2 && src.len() >= (h - 1) * stride + w * 4 {
+        let pairs = h / 2;
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // Run inline on the calling thread: AVX2 converts 1080p in ~0.5 ms on one
+            // core, whereas spawning OS threads per frame costs ~2-3 ms on Windows due to
+            // loader-lock DLL_THREAD_ATTACH/DETACH overhead and loses MMCSS priority.
+            for p in 0..pairs {
+                let row0 = p * 2;
+                let s0 = &src[row0 * stride..row0 * stride + w * 4];
+                let s1 = &src[(row0 + 1) * stride..(row0 + 1) * stride + w * 4];
+                let (y0, y1) = out.y[(p * 2) * w..(p * 2 + 2) * w].split_at_mut(w);
+                let uvr = &mut out.uv[p * w..(p + 1) * w];
+                // SAFETY: runtime checked AVX2 above; slice lengths are w*4, w, w, w.
+                unsafe { convert_pair_avx2(s0, s1, y0, y1, uvr, w) };
+            }
+            return;
+        }
+        let band_pairs = pairs.div_ceil(workers(pairs));
+        std::thread::scope(|scope| {
+            for (band_idx, (y_chunk, uv_chunk)) in out
+                .y
+                .chunks_mut(band_pairs * 2 * w)
+                .zip(out.uv.chunks_mut(band_pairs * w))
+                .enumerate()
+            {
+                let start_pair = band_idx * band_pairs;
+                scope.spawn(move || {
+                    let count = uv_chunk.len() / w;
+                    for p in 0..count {
+                        let row0 = (start_pair + p) * 2;
+                        let s0 = &src[row0 * stride..row0 * stride + w * 4];
+                        let s1 = &src[(row0 + 1) * stride..(row0 + 1) * stride + w * 4];
+                        let (y0, y1) = y_chunk[(p * 2) * w..(p * 2 + 2) * w].split_at_mut(w);
+                        let uvr = &mut uv_chunk[p * w..(p + 1) * w];
+                        convert_pair_scalar(s0, s1, y0, y1, uvr, 0, w);
+                    }
+                });
+            }
+        });
+        return;
+    }
+
     let scaled = ((sw, sh) != (w, h)).then(|| resample(src, sw, sh, stride, w, h));
     let px = |x: usize, y: usize| -> (i32, i32, i32) {
         if let Some(rgb) = &scaled {
@@ -116,13 +185,11 @@ pub fn bgra_to_nv12(src: &[u8], sw: u32, sh: u32, stride: usize, dw: u32, dh: u3
             None => (0, 0, 0),
         }
     };
-    let mut y_plane = vec![0u8; w * h];
-    let mut uv = vec![0u8; w * h / 2];
     for dy in 0..h {
-        let row = &mut y_plane[dy * w..(dy + 1) * w];
-        for (dx, out) in row.iter_mut().enumerate() {
+        let row = &mut out.y[dy * w..(dy + 1) * w];
+        for (dx, dst) in row.iter_mut().enumerate() {
             let (r, g, b) = px(dx, dy);
-            *out = luma(r, g, b);
+            *dst = luma(r, g, b);
         }
     }
     for cy in 0..h / 2 {
@@ -135,15 +202,206 @@ pub fn bgra_to_nv12(src: &[u8], sw: u32, sh: u32, stride: usize, dw: u32, dh: u3
                 b += pb;
             }
             let (u, v) = chroma(r / 4, g / 4, b / 4);
-            uv[cy * w + cx * 2] = u;
-            uv[cy * w + cx * 2 + 1] = v;
+            out.uv[cy * w + cx * 2] = u;
+            out.uv[cy * w + cx * 2 + 1] = v;
         }
     }
-    CpuFrame {
-        width: dw,
-        height: dh,
-        y: y_plane,
-        uv,
+}
+
+fn convert_pair_scalar(
+    s0: &[u8],
+    s1: &[u8],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    uvr: &mut [u8],
+    start_x: usize,
+    w: usize,
+) {
+    for cx in (start_x / 2)..(w / 2) {
+        let x0 = cx * 2;
+        let o0 = x0 * 4;
+        let (b00, g00, r00) = (
+            i32::from(s0[o0]),
+            i32::from(s0[o0 + 1]),
+            i32::from(s0[o0 + 2]),
+        );
+        let (b01, g01, r01) = (
+            i32::from(s0[o0 + 4]),
+            i32::from(s0[o0 + 5]),
+            i32::from(s0[o0 + 6]),
+        );
+        let (b10, g10, r10) = (
+            i32::from(s1[o0]),
+            i32::from(s1[o0 + 1]),
+            i32::from(s1[o0 + 2]),
+        );
+        let (b11, g11, r11) = (
+            i32::from(s1[o0 + 4]),
+            i32::from(s1[o0 + 5]),
+            i32::from(s1[o0 + 6]),
+        );
+        y0[x0] = luma(r00, g00, b00);
+        y0[x0 + 1] = luma(r01, g01, b01);
+        y1[x0] = luma(r10, g10, b10);
+        y1[x0 + 1] = luma(r11, g11, b11);
+        let (u, v) = chroma(
+            (r00 + r01 + r10 + r11) / 4,
+            (g00 + g01 + g10 + g11) / 4,
+            (b00 + b01 + b10 + b11) / 4,
+        );
+        uvr[x0] = u;
+        uvr[x0 + 1] = v;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn convert_pair_avx2(
+    s0: &[u8],
+    s1: &[u8],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    uvr: &mut [u8],
+    w: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let mask_00ff = _mm256_set1_epi32(0x00ff_00ff);
+    let mask_ff = _mm256_set1_epi32(0x0000_00ff);
+    let mask_ffff = _mm256_set1_epi32(0x0000_ffff);
+    // Packed 16-bit weights for `_mm256_madd_epi16`: (B=16, R=47) and (G=157, 0).
+    let c_ybr = _mm256_set1_epi32((47 << 16) | 16);
+    let c_yg = _mm256_set1_epi32(157);
+    let c_128 = _mm256_set1_epi32(128);
+    let c_16 = _mm256_set1_epi32(16);
+    let c_235 = _mm256_set1_epi32(235);
+    let zero256 = _mm256_setzero_si256();
+
+    let c_ur = _mm_set1_epi32(-26);
+    let c_ug = _mm_set1_epi32(-87);
+    let c_ub = _mm_set1_epi32(112);
+    let c_vr = _mm_set1_epi32(112);
+    let c_vg = _mm_set1_epi32(-102);
+    let c_vb = _mm_set1_epi32(-10);
+    let c128_128 = _mm_set1_epi32(128);
+    let c16_128 = _mm_set1_epi32(16);
+    let c240_128 = _mm_set1_epi32(240);
+    let zero128 = _mm_setzero_si128();
+
+    let mut x = 0usize;
+    while x + 8 <= w {
+        // SAFETY: x + 8 <= w guarantees 32 bytes in s0/s1 and 8 bytes in y0/y1/uvr.
+        unsafe {
+            let p0 = _mm256_loadu_si256(s0.as_ptr().add(x * 4).cast());
+            let p1 = _mm256_loadu_si256(s1.as_ptr().add(x * 4).cast());
+
+            // In little-endian BGRA, masking with 0x00ff_00ff yields 16-bit (B, R) pairs.
+            let br0 = _mm256_and_si256(p0, mask_00ff);
+            let g0 = _mm256_and_si256(_mm256_srli_epi32(p0, 8), mask_ff);
+
+            let br1 = _mm256_and_si256(p1, mask_00ff);
+            let g1 = _mm256_and_si256(_mm256_srli_epi32(p1, 8), mask_ff);
+
+            // Luma via vpmaddwd: (16*B + 47*R) + (157*G) + 128.
+            let l0 = _mm256_add_epi32(
+                _mm256_srai_epi32(
+                    _mm256_add_epi32(
+                        _mm256_add_epi32(
+                            _mm256_madd_epi16(br0, c_ybr),
+                            _mm256_madd_epi16(g0, c_yg),
+                        ),
+                        c_128,
+                    ),
+                    8,
+                ),
+                c_16,
+            );
+            let l0 = _mm256_min_epi32(_mm256_max_epi32(l0, c_16), c_235);
+
+            let l1 = _mm256_add_epi32(
+                _mm256_srai_epi32(
+                    _mm256_add_epi32(
+                        _mm256_add_epi32(
+                            _mm256_madd_epi16(br1, c_ybr),
+                            _mm256_madd_epi16(g1, c_yg),
+                        ),
+                        c_128,
+                    ),
+                    8,
+                ),
+                c_16,
+            );
+            let l1 = _mm256_min_epi32(_mm256_max_epi32(l1, c_16), c_235);
+
+            // Pack 8 i32 luma values from each row to 8 u8 bytes.
+            let p16_0 = _mm256_permute4x64_epi64(_mm256_packus_epi32(l0, zero256), 0b11_01_10_00);
+            let p8_0 = _mm_packus_epi16(_mm256_castsi256_si128(p16_0), zero128);
+            std::ptr::write_unaligned(
+                y0.as_mut_ptr().add(x).cast::<i64>(),
+                _mm_cvtsi128_si64(p8_0),
+            );
+
+            let p16_1 = _mm256_permute4x64_epi64(_mm256_packus_epi32(l1, zero256), 0b11_01_10_00);
+            let p8_1 = _mm_packus_epi16(_mm256_castsi256_si128(p16_1), zero128);
+            std::ptr::write_unaligned(
+                y1.as_mut_ptr().add(x).cast::<i64>(),
+                _mm_cvtsi128_si64(p8_1),
+            );
+
+            // 2x2 chroma average for 4 blocks: sum vertical pairs in 16-bit (max 510),
+            // then sum adjacent pixels horizontally (max 1020) and shift >> 2.
+            let brs = _mm256_add_epi16(br0, br1);
+            let gs = _mm256_add_epi32(g0, g1);
+
+            let bs = _mm256_and_si256(brs, mask_ffff);
+            let rs = _mm256_srli_epi32(brs, 16);
+
+            let rh = _mm256_permute4x64_epi64(_mm256_hadd_epi32(rs, rs), 0b11_01_10_00);
+            let gh = _mm256_permute4x64_epi64(_mm256_hadd_epi32(gs, gs), 0b11_01_10_00);
+            let bh = _mm256_permute4x64_epi64(_mm256_hadd_epi32(bs, bs), 0b11_01_10_00);
+
+            let ra = _mm_srli_epi32(_mm256_castsi256_si128(rh), 2);
+            let ga = _mm_srli_epi32(_mm256_castsi256_si128(gh), 2);
+            let ba = _mm_srli_epi32(_mm256_castsi256_si128(bh), 2);
+
+            let u = _mm_add_epi32(
+                _mm_srai_epi32(
+                    _mm_add_epi32(
+                        _mm_add_epi32(_mm_mullo_epi32(c_ur, ra), _mm_mullo_epi32(c_ug, ga)),
+                        _mm_add_epi32(_mm_mullo_epi32(c_ub, ba), c128_128),
+                    ),
+                    8,
+                ),
+                c128_128,
+            );
+            let u = _mm_min_epi32(_mm_max_epi32(u, c16_128), c240_128);
+
+            let v = _mm_add_epi32(
+                _mm_srai_epi32(
+                    _mm_add_epi32(
+                        _mm_add_epi32(_mm_mullo_epi32(c_vr, ra), _mm_mullo_epi32(c_vg, ga)),
+                        _mm_add_epi32(_mm_mullo_epi32(c_vb, ba), c128_128),
+                    ),
+                    8,
+                ),
+                c128_128,
+            );
+            let v = _mm_min_epi32(_mm_max_epi32(v, c16_128), c240_128);
+
+            // Interleave [u0, v0, u1, v1, u2, v2, u3, v3] -> 8 u8 bytes.
+            let uv_lo = _mm_unpacklo_epi32(u, v);
+            let uv_hi = _mm_unpackhi_epi32(u, v);
+            let uv16 = _mm_packus_epi32(uv_lo, uv_hi);
+            let uv8 = _mm_packus_epi16(uv16, zero128);
+            std::ptr::write_unaligned(
+                uvr.as_mut_ptr().add(x).cast::<i64>(),
+                _mm_cvtsi128_si64(uv8),
+            );
+        }
+        x += 8;
+    }
+    if x < w {
+        convert_pair_scalar(s0, s1, y0, y1, uvr, x, w);
     }
 }
 
@@ -249,5 +507,62 @@ mod tests {
     fn odd_sizes_round_down_to_even() {
         let f = bgra_to_nv12(&solid(5, 5, [0, 0, 0, 255]), 5, 5, 20, 5, 3);
         assert_eq!((f.width, f.height), (4, 2));
+    }
+
+    #[test]
+    fn same_size_fast_path_and_buffer_reuse_match_scalar() {
+        // Width 22 exercises two 8-pixel AVX2 chunks plus a 6-pixel scalar tail,
+        // with row padding larger than width * 4.
+        let (w, h, stride) = (22usize, 6usize, 104usize);
+        let mut src = vec![0u8; h * stride];
+        let mut s = 0x1234_5678_9abc_def0u64;
+        for y in 0..h {
+            for x in 0..(w * 4) {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                src[y * stride + x] = (s >> 32) as u8;
+            }
+        }
+
+        // Reference scalar output via `convert_pair_scalar`.
+        let mut ref_y = vec![0u8; w * h];
+        let mut ref_uv = vec![0u8; w * (h / 2)];
+        for cy in 0..(h / 2) {
+            let y0_idx = cy * 2;
+            let (s0, s1) = (
+                &src[y0_idx * stride..y0_idx * stride + w * 4],
+                &src[(y0_idx + 1) * stride..(y0_idx + 1) * stride + w * 4],
+            );
+            let (y_rows, _) = ref_y[y0_idx * w..].split_at_mut(w * 2);
+            let (y0, y1) = y_rows.split_at_mut(w);
+            let uvr = &mut ref_uv[cy * w..(cy + 1) * w];
+            convert_pair_scalar(s0, s1, y0, y1, uvr, 0, w);
+        }
+
+        let fresh = bgra_to_nv12(&src, w as u32, h as u32, stride, w as u32, h as u32);
+        assert_eq!(fresh.y, ref_y);
+        assert_eq!(fresh.uv, ref_uv);
+
+        // Reuse an existing frame buffer without reallocating when dimensions match.
+        let mut reused = CpuFrame {
+            width: 0,
+            height: 0,
+            y: vec![0xaa; w * h],
+            uv: vec![0x55; w * (h / 2)],
+        };
+        let y_ptr = reused.y.as_ptr();
+        let uv_ptr = reused.uv.as_ptr();
+        bgra_to_nv12_into(
+            &src,
+            w as u32,
+            h as u32,
+            stride,
+            w as u32,
+            h as u32,
+            &mut reused,
+        );
+        assert_eq!(reused.y.as_ptr(), y_ptr);
+        assert_eq!(reused.uv.as_ptr(), uv_ptr);
+        assert_eq!(reused.y, ref_y);
+        assert_eq!(reused.uv, ref_uv);
     }
 }
