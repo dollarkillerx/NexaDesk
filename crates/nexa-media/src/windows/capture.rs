@@ -14,7 +14,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     thread,
@@ -32,7 +32,7 @@ use windows::{
                 D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice,
                 ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
             },
-            Dxgi::Common::DXGI_SAMPLE_DESC,
+            Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC},
             Dxgi::{
                 CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
                 DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
@@ -49,9 +49,9 @@ use super::{
     power::DisplayAwake,
 };
 use crate::{
-    CaptureConfig, CaptureEvent, CapturedFrame, Capturer, CursorSource, DisplayMode, MediaError,
-    NativeImage, Result,
-    convert::bgra_to_nv12,
+    CaptureConfig, CaptureEvent, CapturedFrame, Capturer, CpuFrame, CursorSource, DisplayMode,
+    MediaError, NativeImage, Result,
+    convert::bgra_to_nv12_into,
     fanout::{Fanout, Feed, Source, Update},
 };
 
@@ -81,8 +81,17 @@ struct Duplication {
     dup: IDXGIOutputDuplication,
     /// The display's size, as duplicated.
     mode: (u32, u32),
-    /// The last desktop, for every stream to read.
+    /// Whether this host uses a hardware H.264 encoder (keeps frames on GPU and uses
+    /// non-blocking `AcquireNextFrame(0)` so shared-device encoders are never starved).
+    hw_encoder: bool,
+    /// Whether at least one desktop image has been captured yet.
+    has_picture: bool,
+    /// The last desktop in video memory, used when `hw_encoder` is true.
     latest: Option<Desktop>,
+    /// Reusable CPU-readable staging textures for the software-encoder path: the pump
+    /// copies directly from DXGI into an unshared slot (`Arc::strong_count == 1`),
+    /// avoiding a second `CopyResource` in every stream.
+    staging_ring: [Option<Arc<StagingSlot>>; 3],
     /// Taken on the pump's thread, which Windows ties it to.
     awake: Option<DisplayAwake>,
 }
@@ -91,15 +100,35 @@ struct Duplication {
 // devices are free-threaded.
 unsafe impl Send for Duplication {}
 
-/// A display's last desktop, in video memory on its duplication's device.
+struct StagingSlot {
+    texture: ID3D11Texture2D,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    /// Serializes `Map`/`Unmap` when multiple streams read the same published snapshot.
+    map_lock: Mutex<()>,
+}
+
+// SAFETY: D3D11 textures are free-threaded; `map_lock` serializes concurrent `Map` calls
+// across viewers, and the pump only writes when `Arc::strong_count == 1`.
+unsafe impl Send for StagingSlot {}
+unsafe impl Sync for StagingSlot {}
+
+#[derive(Clone)]
+enum DesktopTex {
+    Target(ID3D11Texture2D),
+    Staging(Arc<StagingSlot>),
+}
+
+/// A display's last desktop, either in video memory (`Target`) or directly in a
+/// CPU-readable staging texture (`Staging`) when no hardware encoder is active.
 #[derive(Clone)]
 struct Desktop {
-    texture: ID3D11Texture2D,
+    tex: DesktopTex,
     size: (u32, u32),
 }
 
-// SAFETY: D3D11 resources are free-threaded. Streams only copy from it, through the
-// multithread-protected immediate context, which orders those copies with the pump's.
+// SAFETY: D3D11 resources are free-threaded. Streams either copy from `Target` through
+// the multithread-protected immediate context or map `Staging` under its `map_lock`.
 unsafe impl Send for Desktop {}
 
 /// What the streams of a display share: the device its desktops are on, and its size.
@@ -186,7 +215,10 @@ impl Duplication {
             context,
             dup,
             mode: (desc.ModeDesc.Width, desc.ModeDesc.Height),
+            hw_encoder: super::hardware_h264(),
+            has_picture: false,
             latest: None,
+            staging_ring: [None, None, None],
             awake: None,
         })
     }
@@ -198,18 +230,68 @@ impl Duplication {
         // SAFETY: a valid texture.
         unsafe { frame.GetDesc(&mut desc) };
         let size = (desc.Width, desc.Height);
+        if !self.hw_encoder {
+            let slot = self.staging_slot(size, desc.Format)?;
+            // SAFETY: a copy between two textures of one size and format; neither
+            // `Fanout` nor any stream holds `slot` yet.
+            unsafe { self.context.CopyResource(&slot.texture, &frame) };
+            self.has_picture = true;
+            return Ok(Desktop {
+                tex: DesktopTex::Staging(slot),
+                size,
+            });
+        }
         let latest = match self.latest.take() {
             Some(d) if d.size == size => d,
             // The first desktop, or one of a new size: the streams see a mode change in it.
             _ => Desktop {
-                texture: texture(&self.device, size.0, size.1, desc.Format, Kind::Target)?,
+                tex: DesktopTex::Target(texture(
+                    &self.device,
+                    size.0,
+                    size.1,
+                    desc.Format,
+                    Kind::Target,
+                )?),
                 size,
             },
         };
+        let DesktopTex::Target(ref dst) = latest.tex else {
+            unreachable!("hw_encoder duplication only stores Target textures");
+        };
         // SAFETY: a copy between two textures of one size and format.
-        unsafe { self.context.CopyResource(&latest.texture, &frame) };
+        unsafe { self.context.CopyResource(dst, &frame) };
         self.latest = Some(latest.clone());
+        self.has_picture = true;
         Ok(latest)
+    }
+
+    /// Picks an unshared staging texture from the ring, or creates a new one if none is
+    /// free or the display size/format changed.
+    fn staging_slot(&mut self, size: (u32, u32), format: DXGI_FORMAT) -> Result<Arc<StagingSlot>> {
+        // Drop stale-sized entries once no reader holds them.
+        for slot in &mut self.staging_ring {
+            if let Some(s) = slot
+                && Arc::strong_count(s) == 1
+            {
+                if s.size == size && s.format == format {
+                    return Ok(Arc::clone(s));
+                }
+                *slot = None;
+            }
+        }
+        let fresh = Arc::new(StagingSlot {
+            texture: texture(&self.device, size.0, size.1, format, Kind::Staging)?,
+            size,
+            format,
+            map_lock: Mutex::new(()),
+        });
+        for slot in &mut self.staging_ring {
+            if slot.is_none() {
+                *slot = Some(Arc::clone(&fresh));
+                return Ok(fresh);
+            }
+        }
+        Ok(fresh)
     }
 }
 
@@ -232,10 +314,12 @@ impl Source for Duplication {
         self.awake.get_or_insert_with(DisplayAwake::hold);
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
+        // Always poll with 0 ms and sleep outside DXGI (see `POLL`): a non-zero wait in
+        // `AcquireNextFrame` holds the multithread-protected D3D11 device lock across the
+        // wait and starves streams sharing the device (both hardware encoders and `Map`).
         // SAFETY: valid out pointers; the frame is released below on every path.
         match unsafe { self.dup.AcquireNextFrame(0, &mut info, &mut resource) } {
             Ok(()) => {}
-            // Nothing new: look again soon (see `POLL` for why not wait in there).
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                 thread::sleep(timeout.min(POLL));
                 return Update::Idle;
@@ -245,7 +329,7 @@ impl Source for Duplication {
             Err(e) => return Update::Failed(os("AcquireNextFrame")(e)),
         }
         let update = match resource {
-            Some(r) if info.LastPresentTime != 0 || self.latest.is_none() => {
+            Some(r) if info.LastPresentTime != 0 || !self.has_picture => {
                 self.keep(r).map_or_else(Update::Failed, Update::Picture)
             }
             // Only the pointer moved: the picture is the last one.
@@ -279,6 +363,12 @@ pub struct DxgiCapturer {
     got_desktop: bool,
     /// The last frame's pixels, tight BGRA rows: re-sent with the cursor when only it moved.
     pixels: Vec<u8>,
+    /// Reusable NV12 buffers so steady-state frames avoid per-frame 3 MB heap allocations
+    /// and OS page-fault zeroing.
+    cpu_pool: [Option<Arc<CpuFrame>>; 3],
+    cpu_slot: usize,
+    /// Direct NV12 frame produced in `read` when the stream does not composite a cursor.
+    direct_cpu: Option<Arc<CpuFrame>>,
     have_frame: bool,
 }
 
@@ -331,6 +421,9 @@ impl DxgiCapturer {
             gpu,
             got_desktop: false,
             pixels: Vec::new(),
+            cpu_pool: [None, None, None],
+            cpu_slot: 0,
+            direct_cpu: None,
             have_frame: false,
         })
     }
@@ -372,44 +465,99 @@ impl DxgiCapturer {
 
     /// Keeps a new desktop on the GPU, or notes a new size.
     fn take(&mut self, desktop: &Desktop) -> Result<()> {
-        let Some(gpu) = self.gpu.as_mut() else {
-            return self.read(desktop);
-        };
-        if desktop.size == gpu.source() {
-            gpu.take(&desktop.texture);
-            self.got_desktop = true;
+        if let (Some(gpu), DesktopTex::Target(tex)) = (self.gpu.as_mut(), &desktop.tex) {
+            if desktop.size == gpu.source() {
+                gpu.take(tex);
+                self.got_desktop = true;
+            }
+            // A different size is a mode change: `next` reports it.
+            self.source = desktop.size;
+            return Ok(());
         }
-        // A different size is a mode change: `next` reports it.
-        self.source = desktop.size;
+        self.read(desktop)
+    }
+
+    /// Converts BGRA pixels into a pooled `Arc<CpuFrame>` to avoid per-frame allocations.
+    fn convert_into_pool(&mut self, src: &[u8], w: u32, h: u32, stride: usize) -> Arc<CpuFrame> {
+        let mut buf = self
+            .cpu_pool
+            .iter_mut()
+            .find_map(|slot| {
+                if slot.as_ref().is_some_and(|a| Arc::strong_count(a) == 1) {
+                    slot.take()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                Arc::new(CpuFrame {
+                    width: 0,
+                    height: 0,
+                    y: Vec::new(),
+                    uv: Vec::new(),
+                })
+            });
+        let frame = Arc::get_mut(&mut buf).expect("fresh or unshared pool entry");
+        bgra_to_nv12_into(src, w, h, stride, self.out.0, self.out.1, frame);
+        if let Some(empty) = self.cpu_pool.iter_mut().find(|slot| slot.is_none()) {
+            *empty = Some(Arc::clone(&buf));
+        } else {
+            self.cpu_pool[self.cpu_slot] = Some(Arc::clone(&buf));
+            self.cpu_slot = (self.cpu_slot + 1) % self.cpu_pool.len();
+        }
+        buf
+    }
+
+    /// Copies a new desktop's pixels into `self.pixels`, or converts directly to NV12
+    /// when this stream does not draw the cursor onto the frame.
+    fn read(&mut self, desktop: &Desktop) -> Result<()> {
+        match &desktop.tex {
+            DesktopTex::Staging(slot) => {
+                let _guard = slot.map_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.map_and_read(&slot.texture, slot.size.0, slot.size.1)?;
+                self.source = slot.size;
+            }
+            DesktopTex::Target(tex) => {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                // SAFETY: a valid texture.
+                unsafe { tex.GetDesc(&mut desc) };
+                let staging = self.staging(desc.Width, desc.Height, desc.Format)?;
+                // SAFETY: a copy between textures of one size and format.
+                unsafe { self.context.CopyResource(&staging, tex) };
+                self.map_and_read(&staging, desc.Width, desc.Height)?;
+                self.source = (desc.Width, desc.Height);
+            }
+        }
+        self.got_desktop = true;
         Ok(())
     }
 
-    /// Copies a new desktop's pixels into `self.pixels`.
-    fn read(&mut self, desktop: &Desktop) -> Result<()> {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: a valid texture.
-        unsafe { desktop.texture.GetDesc(&mut desc) };
-        let staging = self.staging(desc.Width, desc.Height, desc.Format)?;
-        let (w, h) = (desc.Width as usize, desc.Height as usize);
-        // SAFETY: a copy between textures of one size and format, then a read-only map
-        // released before returning; rows are copied within `RowPitch`.
+    fn map_and_read(&mut self, staging: &ID3D11Texture2D, width: u32, height: u32) -> Result<()> {
+        let (w, h) = (width as usize, height as usize);
+        // SAFETY: `staging` is a CPU-readable staging texture; mapped read-only and
+        // unmapped before returning, with rows read strictly within `RowPitch`.
         unsafe {
-            self.context.CopyResource(&staging, &desktop.texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(os("Map"))?;
-            self.pixels.resize(w * h * 4, 0);
             let pitch = mapped.RowPitch as usize;
             let base = mapped.pData as *const u8;
-            for y in 0..h {
-                let row = std::slice::from_raw_parts(base.add(y * pitch), w * 4);
-                self.pixels[y * w * 4..(y + 1) * w * 4].copy_from_slice(row);
+            if !self.show_cursor && pitch >= w * 4 && h > 0 {
+                let total = (h - 1) * pitch + w * 4;
+                let src = std::slice::from_raw_parts(base, total);
+                let frame = self.convert_into_pool(src, width, height, pitch);
+                self.direct_cpu = Some(frame);
+            } else {
+                self.direct_cpu = None;
+                self.pixels.resize(w * h * 4, 0);
+                for y in 0..h {
+                    let row = std::slice::from_raw_parts(base.add(y * pitch), w * 4);
+                    self.pixels[y * w * 4..(y + 1) * w * 4].copy_from_slice(row);
+                }
             }
-            self.context.Unmap(&staging, 0);
+            self.context.Unmap(staging, 0);
         }
-        self.source = (desc.Width, desc.Height);
-        self.got_desktop = true;
         Ok(())
     }
 
@@ -430,18 +578,26 @@ impl DxgiCapturer {
                 }
             };
         }
+        if let Some(frame) = self.direct_cpu.take() {
+            return CaptureEvent::Frame(CapturedFrame {
+                image: NativeImage::Cpu(frame),
+                captured_at: Instant::now(),
+                dirty: Vec::new(),
+            });
+        }
         let (w, h) = self.source;
-        let mut composed;
-        let pixels: &[u8] = if self.show_cursor {
-            composed = self.pixels.clone();
+        let frame = if self.show_cursor {
+            let mut composed = self.pixels.clone();
             draw_cursor(&mut composed, w, h, self.origin, &self.cursor.sample());
-            &composed
+            self.convert_into_pool(&composed, w, h, w as usize * 4)
         } else {
-            &self.pixels
+            let pixels = std::mem::take(&mut self.pixels);
+            let f = self.convert_into_pool(&pixels, w, h, w as usize * 4);
+            self.pixels = pixels;
+            f
         };
-        let frame = bgra_to_nv12(pixels, w, h, w as usize * 4, self.out.0, self.out.1);
         CaptureEvent::Frame(CapturedFrame {
-            image: NativeImage::Cpu(Arc::new(frame)),
+            image: NativeImage::Cpu(frame),
             captured_at: Instant::now(),
             dirty: Vec::new(),
         })
@@ -488,10 +644,18 @@ fn draw_cursor(
 
 impl Capturer for DxgiCapturer {
     fn next(&mut self, timeout: Duration) -> Result<CaptureEvent> {
-        // No faster than the stream's frame rate.
+        // No faster than the stream's frame rate. Subtract a 1 ms lead when sleeping so
+        // Windows timer granularity (~1 ms overshoot) does not push wakeups past a 60 Hz
+        // display's VSync; the fixed-grid `next_at` step below keeps the exact long-run
+        // cap on higher-refresh displays.
         let now = Instant::now();
-        if self.next_at > now {
-            thread::sleep((self.next_at - now).min(timeout));
+        if let Some(wait) = self
+            .next_at
+            .checked_duration_since(now)
+            .and_then(|d| d.checked_sub(Duration::from_millis(1)))
+            && !wait.is_zero()
+        {
+            thread::sleep(wait.min(timeout));
         }
         let desktop = match self.feed.next(timeout, self.show_cursor) {
             Update::Picture(d) => d,
@@ -508,6 +672,7 @@ impl Capturer for DxgiCapturer {
             Update::Lost => return Ok(CaptureEvent::AccessLost),
             Update::Failed(e) => return Err(e),
         };
+        let wake = Instant::now();
         let before = self.source;
         self.take(&desktop)?;
         if !self.have_frame && !self.got_desktop {
@@ -521,7 +686,14 @@ impl Capturer for DxgiCapturer {
                 refresh_hz: 0,
             }));
         }
-        self.next_at = Instant::now() + self.interval;
+        // Advance on a fixed `interval` grid instead of `wake + interval` so sleep or
+        // poll jitter does not drift past a 60 Hz VSync and cap throughput around 48 fps.
+        // Re-anchor to `wake` after an idle gap longer than one frame interval.
+        self.next_at = if wake > self.next_at + self.interval {
+            wake + self.interval
+        } else {
+            self.next_at + self.interval
+        };
         Ok(self.frame())
     }
 }
