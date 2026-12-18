@@ -132,6 +132,24 @@ mod demo {
             #[cfg(windows)]
             return nexa_media::windows::encoder(config);
         }
+        /// HEVC where the browser offers it, as a real Mac does (`NEXA_DEMO_H264_ONLY`:
+        /// never). The Windows demo uses Microsoft's software encoder, which is H.264.
+        fn supports_hevc(&self) -> bool {
+            cfg!(target_os = "macos") && std::env::var_os("NEXA_DEMO_H264_ONLY").is_none()
+        }
+        /// A quiet tone in place of the system's audio, through the host's own encoder.
+        fn audio_capture(&self) -> nexa_media::Result<Box<dyn nexa_media::AudioCapture>> {
+            Ok(Box::new(Tone {
+                next: Instant::now(),
+                n: 0,
+            }))
+        }
+        fn audio_encoder(&self) -> nexa_media::Result<Box<dyn nexa_media::AudioEncoder>> {
+            #[cfg(target_os = "macos")]
+            return Ok(Box::new(nexa_media::macos::OpusEncoder::new(64_000)?));
+            #[cfg(windows)]
+            return Ok(Box::new(nexa_media::windows::OpusEncoder::new(64_000)?));
+        }
         /// An arrow where the browser last put the pointer, as a real host's cursor.
         fn cursor_source(&self) -> Option<Box<dyn nexa_media::CursorSource>> {
             Some(Box::new(DemoCursor {
@@ -316,6 +334,41 @@ mod demo {
     /// NV12 frames: a scrolling grid (the wheel moves it), a sweeping bar, a block per
     /// held key, and the pointer as a square that turns solid while a button is down.
     /// The side display is tinted orange, and shows the pointer only while it is there.
+    /// 440 Hz, one 10 ms frame at a time, as fast as a clock and no faster.
+    struct Tone {
+        next: Instant,
+        n: u64,
+    }
+
+    impl nexa_media::AudioCapture for Tone {
+        fn next(
+            &mut self,
+            timeout: Duration,
+        ) -> nexa_media::Result<Option<nexa_media::AudioChunk>> {
+            let now = Instant::now();
+            if self.next > now {
+                let wait = self.next - now;
+                if wait > timeout {
+                    thread::sleep(timeout);
+                    return Ok(None);
+                }
+                thread::sleep(wait);
+            }
+            let mut samples = Vec::with_capacity(nexa_media::AUDIO_FRAME_LEN);
+            for _ in 0..nexa_media::AUDIO_FRAME_SAMPLES {
+                let t = self.n as f32 / nexa_media::AUDIO_SAMPLE_RATE as f32;
+                let v = (t * 440.0 * std::f32::consts::TAU).sin() * 0.1;
+                samples.extend([v; nexa_media::AUDIO_CHANNELS]);
+                self.n += 1;
+            }
+            self.next += Duration::from_millis(10);
+            Ok(Some(nexa_media::AudioChunk {
+                samples,
+                captured_at: Instant::now(),
+            }))
+        }
+    }
+
     struct Synthetic {
         seen: Arc<Mutex<Seen>>,
         side: bool,
