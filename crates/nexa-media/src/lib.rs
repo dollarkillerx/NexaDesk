@@ -72,9 +72,13 @@ pub enum NativeImage {
     /// NV12 in video memory, for a hardware encoder on the same device.
     #[cfg(windows)]
     Texture(windows::GpuFrame),
-    /// Refcounted BGRA desktop surface copied from PipeWire (Linux).
+    /// Refcounted BGRA desktop surface copied from PipeWire (Linux MemFd / FramePool).
     #[cfg(target_os = "linux")]
     Bgra(std::sync::Arc<frame::BgraFrame>),
+    /// Owned, refcounted GPU surface copied synchronously inside PipeWire's callback
+    /// (Linux zero-copy DMA-BUF -> CUDA/VA-API). Never holds a borrowed `pw_buffer`.
+    #[cfg(target_os = "linux")]
+    Gpu(std::sync::Arc<dyn frame::GpuSurfaceOps>),
     Cpu(std::sync::Arc<CpuFrame>),
 }
 

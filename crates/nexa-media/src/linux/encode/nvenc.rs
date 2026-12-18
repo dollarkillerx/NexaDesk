@@ -12,7 +12,8 @@ use nexa_wire::control::{Caps, Chroma, Codec, CodecCap, Mode};
 
 use crate::{
     CapturedFrame, CpuFrame, EncodeOpts, EncodedMeta, Encoder, EncoderCaps, EncoderConfig,
-    FrameId, MediaError, NativeImage, Recovery, Result, frame::BgraFrame,
+    FrameId, MediaError, NativeImage, Recovery, Result,
+    frame::{BgraFrame, GpuSurfaceOps},
 };
 
 unsafe extern "C" {
@@ -38,6 +39,17 @@ unsafe extern "C" {
         stride: u32,
         dirty_y: u32,
         dirty_h: u32,
+        frame_id: u32,
+        force_idr: i32,
+        out_buf: *mut u8,
+        out_cap: u32,
+        out_len: *mut u32,
+        out_key: *mut i32,
+    ) -> i32;
+    fn nexa_nvenc_encode_cuda_ptr(
+        s: *mut c_void,
+        src_dev_ptr: u64,
+        src_pitch: u32,
         frame_id: u32,
         force_idr: i32,
         out_buf: *mut u8,
@@ -286,8 +298,65 @@ impl Encoder for NvencEncoder {
         opts: EncodeOpts,
         out: &mut Vec<u8>,
     ) -> Result<EncodedMeta> {
-        let (ptr, stride, dirty_y, dirty_h) = match &frame.image {
-            NativeImage::Bgra(bgra) => {
+        let force_idr = opts.force_key || self.force_idr || self.recovery_pending;
+
+        // Zero-copy GPU-to-GPU path: if `NativeImage::Gpu` is an owned CUDA surface on this
+        // exact PCI device with matching dimensions, encode directly from device memory
+        // (dropping dirty-row partial upload on the GPU zero-copy path).
+        if let NativeImage::Gpu(gpu) = &frame.image
+            && let Some(cu) = gpu
+                .as_any()
+                .downcast_ref::<crate::linux::dmabuf::OwnedCudaSurface>()
+            && cu.width() == self.width
+            && cu.height() == self.height
+            && (self.pci_bus_id.is_empty()
+                || cu.pci_bus_id().eq_ignore_ascii_case(&self.pci_bus_id))
+        {
+            let mut out_len: u32 = 0;
+            let mut out_key: i32 = 0;
+            let rc = unsafe {
+                nexa_nvenc_encode_cuda_ptr(
+                    self.handle,
+                    cu.dev_ptr(),
+                    cu.pitch(),
+                    frame_id,
+                    i32::from(force_idr),
+                    self.bs_buf.as_mut_ptr(),
+                    self.bs_buf.len() as u32,
+                    &mut out_len,
+                    &mut out_key,
+                )
+            };
+            if rc == -12 {
+                self.bs_buf.resize((out_len as usize).saturating_add(1 << 20), 0);
+                self.force_idr = true;
+                return Err(MediaError::FrameDropped);
+            }
+            if rc != 0 {
+                return Err(MediaError::Os {
+                    what: "nexa_nvenc_encode_cuda_ptr",
+                    status: rc,
+                });
+            }
+            self.force_idr = false;
+            out.clear();
+            out.extend_from_slice(&self.bs_buf[..out_len as usize]);
+            let recovery_point = std::mem::take(&mut self.recovery_pending) || out_key != 0;
+            return Ok(EncodedMeta {
+                frame_id,
+                key: out_key != 0,
+                recovery_point,
+            });
+        }
+
+        // Keep an owned BGRA fallback alive if we had to read back a cross-GPU/scaled GPU surface.
+        let gpu_readback: Option<std::sync::Arc<BgraFrame>> = match &frame.image {
+            NativeImage::Gpu(gpu) => Some(gpu.readback_bgra()?),
+            _ => None,
+        };
+
+        let (ptr, stride, dirty_y, dirty_h) = match (&frame.image, gpu_readback.as_ref()) {
+            (NativeImage::Bgra(bgra), _) | (_, Some(bgra)) => {
                 if bgra.width == self.width && bgra.height == self.height {
                     // Compute dirty-row bounding span for ultra-fast partial PCIe upload.
                     let (dy, dh) = if frame.dirty.is_empty() {
@@ -321,7 +390,7 @@ impl Encoder for NvencEncoder {
                     (self.scratch_bgra.as_ptr(), self.width * 4, 0, self.height)
                 }
             }
-            NativeImage::Cpu(cpu) => {
+            (NativeImage::Cpu(cpu), None) => {
                 let mut tmp = Vec::new();
                 nv12_to_bgra(cpu, &mut tmp);
                 if cpu.width == self.width && cpu.height == self.height {
@@ -339,11 +408,12 @@ impl Encoder for NvencEncoder {
                 }
                 (self.scratch_bgra.as_ptr(), self.width * 4, 0, self.height)
             }
+            (NativeImage::Gpu(_), None) => unreachable!("handled above"),
         };
 
-        let force_idr = i32::from(opts.force_key || self.force_idr);
+        let force_idr_flag = i32::from(opts.force_key || self.force_idr);
         // Force full-frame upload on IDR or RFI recovery so GPU surface is always clean.
-        let (dirty_y, dirty_h) = if force_idr != 0 || self.recovery_pending {
+        let (dirty_y, dirty_h) = if force_idr_flag != 0 || self.recovery_pending {
             (0, self.height)
         } else {
             (dirty_y, dirty_h)
@@ -359,7 +429,7 @@ impl Encoder for NvencEncoder {
                 dirty_y,
                 dirty_h,
                 frame_id,
-                force_idr,
+                force_idr_flag,
                 self.bs_buf.as_mut_ptr(),
                 self.bs_buf.len() as u32,
                 &mut out_len,

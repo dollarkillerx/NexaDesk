@@ -504,6 +504,72 @@ static NexaNvenc *open_on_cuda_device(
     return s;
 }
 
+static int encode_loaded_device_surface(
+    NexaNvenc *s,
+    uint32_t frame_id,
+    int force_idr,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len,
+    int *out_key
+) {
+    NV_ENC_MAP_INPUT_RESOURCE map;
+    memset(&map, 0, sizeof(map));
+    map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+    map.registeredResource = s->reg;
+    NVENCSTATUS st = g_nv.nvEncMapInputResource(s->enc, &map);
+    if (st != NV_ENC_SUCCESS) {
+        return (int)st;
+    }
+
+    NV_ENC_PIC_PARAMS pic;
+    memset(&pic, 0, sizeof(pic));
+    pic.version = NV_ENC_PIC_PARAMS_VER;
+    pic.inputWidth = s->width;
+    pic.inputHeight = s->height;
+    pic.inputPitch = (uint32_t)s->pitch;
+    pic.inputBuffer = map.mappedResource;
+    pic.outputBitstream = s->bs;
+    pic.bufferFmt = map.mappedBufferFmt;
+    pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+    pic.inputTimeStamp = (uint64_t)frame_id;
+    if (force_idr) {
+        pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+    }
+
+    st = g_nv.nvEncEncodePicture(s->enc, &pic);
+    if (st != NV_ENC_SUCCESS) {
+        g_nv.nvEncUnmapInputResource(s->enc, map.mappedResource);
+        return (int)st;
+    }
+
+    NV_ENC_LOCK_BITSTREAM lock;
+    memset(&lock, 0, sizeof(lock));
+    lock.version = NV_ENC_LOCK_BITSTREAM_VER;
+    lock.outputBitstream = s->bs;
+    st = g_nv.nvEncLockBitstream(s->enc, &lock);
+    if (st != NV_ENC_SUCCESS) {
+        g_nv.nvEncUnmapInputResource(s->enc, map.mappedResource);
+        return (int)st;
+    }
+
+    uint32_t sz = lock.bitstreamSizeInBytes;
+    int key = (lock.pictureType == NV_ENC_PIC_TYPE_IDR || lock.pictureType == NV_ENC_PIC_TYPE_I) ? 1 : 0;
+    int rc = 0;
+    if (sz <= out_cap) {
+        memcpy(out_buf, lock.bitstreamBufferPtr, sz);
+        *out_len = sz;
+        *out_key = key;
+    } else {
+        *out_len = sz;
+        rc = -12;
+    }
+
+    g_nv.nvEncUnlockBitstream(s->enc, s->bs);
+    g_nv.nvEncUnmapInputResource(s->enc, map.mappedResource);
+    return rc;
+}
+
 int nexa_nvenc_encode_bgra(
     NexaNvenc *s,
     const uint8_t *bgra,
@@ -554,67 +620,54 @@ int nexa_nvenc_encode_bgra(
         s->has_uploaded_full = 1;
     }
 
-    NV_ENC_MAP_INPUT_RESOURCE map;
-    memset(&map, 0, sizeof(map));
-    map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
-    map.registeredResource = s->reg;
-    NVENCSTATUS st = g_nv.nvEncMapInputResource(s->enc, &map);
-    if (st != NV_ENC_SUCCESS) {
+    int rc = encode_loaded_device_surface(s, frame_id, force_idr, out_buf, out_cap, out_len, out_key);
+    CUcontext popped = NULL;
+    f_cuCtxPopCurrent(&popped);
+    return rc;
+}
+
+/*
+ * Zero-copy GPU-to-GPU encode path from an owned CUDA BGRA surface (`OwnedCudaSurface`).
+ * Always performs a full-frame device-to-device copy (dirty-row partial upload is dropped
+ * on the GPU zero-copy path).
+ */
+int nexa_nvenc_encode_cuda_ptr(
+    NexaNvenc *s,
+    uint64_t src_dev_ptr,
+    uint32_t src_pitch,
+    uint32_t frame_id,
+    int force_idr,
+    uint8_t *out_buf,
+    uint32_t out_cap,
+    uint32_t *out_len,
+    int *out_key
+) {
+    if (!s || !src_dev_ptr || !out_buf || !out_len || !out_key) return -1;
+    if (src_pitch < s->width * 4u) return -2;
+    *out_len = 0;
+    *out_key = 0;
+
+    if (f_cuCtxPushCurrent(s->cu_ctx) != CUDA_SUCCESS) return -10;
+
+    CUDA_MEMCPY2D cp;
+    memset(&cp, 0, sizeof(cp));
+    cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+    cp.srcDevice = (CUdeviceptr)src_dev_ptr;
+    cp.srcPitch = src_pitch;
+    cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    cp.dstDevice = s->dev_ptr;
+    cp.dstPitch = s->pitch;
+    cp.WidthInBytes = (size_t)s->width * 4;
+    cp.Height = s->height;
+
+    if (f_cuMemcpy2D(&cp) != CUDA_SUCCESS) {
         CUcontext popped = NULL;
         f_cuCtxPopCurrent(&popped);
-        return (int)st;
+        return -11;
     }
+    s->has_uploaded_full = 1;
 
-    NV_ENC_PIC_PARAMS pic;
-    memset(&pic, 0, sizeof(pic));
-    pic.version = NV_ENC_PIC_PARAMS_VER;
-    pic.inputWidth = s->width;
-    pic.inputHeight = s->height;
-    pic.inputPitch = (uint32_t)s->pitch;
-    pic.inputBuffer = map.mappedResource;
-    pic.outputBitstream = s->bs;
-    pic.bufferFmt = map.mappedBufferFmt;
-    pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
-    pic.inputTimeStamp = (uint64_t)frame_id;
-    if (force_idr) {
-        pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
-    }
-
-    st = g_nv.nvEncEncodePicture(s->enc, &pic);
-    if (st != NV_ENC_SUCCESS) {
-        g_nv.nvEncUnmapInputResource(s->enc, map.mappedResource);
-        CUcontext popped = NULL;
-        f_cuCtxPopCurrent(&popped);
-        return (int)st;
-    }
-
-    NV_ENC_LOCK_BITSTREAM lock;
-    memset(&lock, 0, sizeof(lock));
-    lock.version = NV_ENC_LOCK_BITSTREAM_VER;
-    lock.outputBitstream = s->bs;
-    st = g_nv.nvEncLockBitstream(s->enc, &lock);
-    if (st != NV_ENC_SUCCESS) {
-        g_nv.nvEncUnmapInputResource(s->enc, map.mappedResource);
-        CUcontext popped = NULL;
-        f_cuCtxPopCurrent(&popped);
-        return (int)st;
-    }
-
-    uint32_t sz = lock.bitstreamSizeInBytes;
-    int key = (lock.pictureType == NV_ENC_PIC_TYPE_IDR || lock.pictureType == NV_ENC_PIC_TYPE_I) ? 1 : 0;
-    int rc = 0;
-    if (sz <= out_cap) {
-        memcpy(out_buf, lock.bitstreamBufferPtr, sz);
-        *out_len = sz;
-        *out_key = key;
-    } else {
-        *out_len = sz; /* tells caller required size */
-        rc = -12;
-    }
-
-    g_nv.nvEncUnlockBitstream(s->enc, s->bs);
-    g_nv.nvEncUnmapInputResource(s->enc, map.mappedResource);
-
+    int rc = encode_loaded_device_surface(s, frame_id, force_idr, out_buf, out_cap, out_len, out_key);
     CUcontext popped = NULL;
     f_cuCtxPopCurrent(&popped);
     return rc;

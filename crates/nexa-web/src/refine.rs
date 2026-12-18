@@ -253,6 +253,8 @@ pub(crate) fn source_dimensions(image: &NativeImage) -> Option<(u32, u32)> {
     match image {
         #[cfg(target_os = "linux")]
         NativeImage::Bgra(b) => Some((b.width, b.height)),
+        #[cfg(target_os = "linux")]
+        NativeImage::Gpu(g) => Some((g.width(), g.height())),
         NativeImage::Cpu(c) => Some((c.width, c.height)),
         #[allow(unreachable_patterns)]
         _ => None,
@@ -364,60 +366,74 @@ fn encode_tile_packet(
     Some(out)
 }
 
-fn extract_tile_rgb24(
-    image: &NativeImage,
+#[cfg(target_os = "linux")]
+fn extract_bgra_tile_rgb24(
+    bgra: &nexa_media::frame::BgraFrame,
     stream_w: u32,
     stream_h: u32,
     tile: Rect,
 ) -> Option<Vec<u8>> {
+    if bgra.width == 0 || bgra.height == 0 || tile.w == 0 || tile.h == 0 {
+        return None;
+    }
+    let stride = bgra.stride as usize;
+    if bgra.data.len() < (bgra.height as usize).saturating_mul(stride) {
+        return None;
+    }
+    let mut rgb = vec![0u8; (tile.w as usize) * (tile.h as usize) * 3];
+    if bgra.width == stream_w && bgra.height == stream_h {
+        // Fast 1:1 pixel-exact BGRA -> RGB24 copy (true lossless 4:4:4).
+        for row in 0..tile.h as usize {
+            let sy = (tile.y as usize) + row;
+            let src_row = &bgra.data[sy * stride..];
+            let dst_row = &mut rgb[row * (tile.w as usize) * 3..];
+            for col in 0..tile.w as usize {
+                let s = ((tile.x as usize) + col) * 4;
+                let d = col * 3;
+                dst_row[d] = src_row[s + 2];
+                dst_row[d + 1] = src_row[s + 1];
+                dst_row[d + 2] = src_row[s];
+            }
+        }
+    } else {
+        // Scaled stream: nearest/box-sampled RGB24 (full 4:4:4 chroma at stream resolution).
+        let sw = bgra.width as usize;
+        let sh = bgra.height as usize;
+        let dw = stream_w as usize;
+        let dh = stream_h as usize;
+        for row in 0..tile.h as usize {
+            let dy = (tile.y as usize) + row;
+            let sy = ((dy * sh) / dh).min(sh - 1);
+            let src_row = &bgra.data[sy * stride..];
+            let dst_row = &mut rgb[row * (tile.w as usize) * 3..];
+            for col in 0..tile.w as usize {
+                let dx = (tile.x as usize) + col;
+                let sx = ((dx * sw) / dw).min(sw - 1);
+                let s = sx * 4;
+                let d = col * 3;
+                dst_row[d] = src_row[s + 2];
+                dst_row[d + 1] = src_row[s + 1];
+                dst_row[d + 2] = src_row[s];
+            }
+        }
+    }
+    Some(rgb)
+}
+
+fn extract_tile_rgb24(
+    image: &NativeImage,
+    _stream_w: u32,
+    _stream_h: u32,
+    _tile: Rect,
+) -> Option<Vec<u8>> {
     match image {
         #[cfg(target_os = "linux")]
-        NativeImage::Bgra(bgra) => {
-            if bgra.width == 0 || bgra.height == 0 || tile.w == 0 || tile.h == 0 {
-                return None;
-            }
-            let stride = bgra.stride as usize;
-            if bgra.data.len() < (bgra.height as usize).saturating_mul(stride) {
-                return None;
-            }
-            let mut rgb = vec![0u8; (tile.w as usize) * (tile.h as usize) * 3];
-            if bgra.width == stream_w && bgra.height == stream_h {
-                // Fast 1:1 pixel-exact BGRA -> RGB24 copy (true lossless 4:4:4).
-                for row in 0..tile.h as usize {
-                    let sy = (tile.y as usize) + row;
-                    let src_row = &bgra.data[sy * stride..];
-                    let dst_row = &mut rgb[row * (tile.w as usize) * 3..];
-                    for col in 0..tile.w as usize {
-                        let s = ((tile.x as usize) + col) * 4;
-                        let d = col * 3;
-                        dst_row[d] = src_row[s + 2];
-                        dst_row[d + 1] = src_row[s + 1];
-                        dst_row[d + 2] = src_row[s];
-                    }
-                }
-            } else {
-                // Scaled stream: nearest/box-sampled RGB24 (full 4:4:4 chroma at stream resolution).
-                let sw = bgra.width as usize;
-                let sh = bgra.height as usize;
-                let dw = stream_w as usize;
-                let dh = stream_h as usize;
-                for row in 0..tile.h as usize {
-                    let dy = (tile.y as usize) + row;
-                    let sy = ((dy * sh) / dh).min(sh - 1);
-                    let src_row = &bgra.data[sy * stride..];
-                    let dst_row = &mut rgb[row * (tile.w as usize) * 3..];
-                    for col in 0..tile.w as usize {
-                        let dx = (tile.x as usize) + col;
-                        let sx = ((dx * sw) / dw).min(sw - 1);
-                        let s = sx * 4;
-                        let d = col * 3;
-                        dst_row[d] = src_row[s + 2];
-                        dst_row[d + 1] = src_row[s + 1];
-                        dst_row[d + 2] = src_row[s];
-                    }
-                }
-            }
-            Some(rgb)
+        NativeImage::Bgra(bgra) => extract_bgra_tile_rgb24(bgra, _stream_w, _stream_h, _tile),
+        #[cfg(target_os = "linux")]
+        NativeImage::Gpu(gpu) => {
+            // 1-shot idle D->H readback from owned GPU surface (only after 150 ms idle).
+            let bgra = gpu.readback_bgra().ok()?;
+            extract_bgra_tile_rgb24(&bgra, _stream_w, _stream_h, _tile)
         }
         _ => None,
     }
