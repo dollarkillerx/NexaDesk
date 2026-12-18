@@ -115,6 +115,12 @@ public sealed unsafe class NexaClientHost : IClientCore
         return new NativeSession(session, request.Tag);
     }
 
+    public void SetLanDiscovery(bool enabled)
+    {
+        if (_client == null) return;
+        nexa_set_lan_discovery(_client, enabled);
+    }
+
     public void Dispose()
     {
         if (_client == null) return;

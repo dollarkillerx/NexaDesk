@@ -5,6 +5,8 @@
   "Main.AnnounceOnLan.Windows": "Show this PC on the local network",
   "Main.AnnounceOnLanTip": "Lets NexaDesk on the same local network list this Mac for a direct connection. Connecting still needs a one-time code or pairing.",
   "Main.AnnounceOnLanTip.Windows": "Lets NexaDesk on the same local network list this PC for a direct connection. Connecting still needs a one-time code or pairing.",
+  "Main.DiscoverOnLan": "Look for devices on the local network",
+  "Main.DiscoverOnLanTip": "Searches the local network for nearby NexaDesk devices on the Connect page. Turn off if you connect by address or Tailscale.",
   "Main.LoginItem": "Open at login",
   "Main.OpenLoginItems": "Open Login Items settings",
   "Main.OpenLoginItems.Windows": "Open Startup apps settings",

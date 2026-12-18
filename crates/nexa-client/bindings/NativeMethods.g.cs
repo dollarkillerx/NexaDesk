@@ -54,6 +54,15 @@ namespace NexaDesk.Native
         public static extern int nexa_init(byte* cfg, nuint len, delegate* unmanaged[Cdecl]<void*, byte*, nuint, void> cb, void* user, NexaClient** @out);
 
         /// <summary>
+        ///  Enables or disables LAN mDNS discovery (§4.11) on a live client. Non-blocking.
+        ///
+        ///  # Safety
+        ///  `c` must be a handle from `nexa_init`.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "nexa_set_lan_discovery", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        public static extern int nexa_set_lan_discovery(NexaClient* c, [MarshalAs(UnmanagedType.U1)] bool enabled);
+
+        /// <summary>
         ///  Ends all sessions and frees the client. No callback runs after this returns, unless
         ///  it is called from inside the callback itself, where it cannot wait.
         ///

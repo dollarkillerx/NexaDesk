@@ -277,6 +277,28 @@ public class ToolbarWayBackTests
     }
 
     [AvaloniaFact]
+    public void Closing_the_session_window_does_not_crash_when_window_state_changes()
+    {
+        var vm = Session(new FakeSession(12));
+        _windows.ShowSession(vm);
+        var window = Open<SessionWindow>();
+        var handle = Open<ToolbarHandleWindow>();
+        window.Activate();
+        Pump();
+        vm.CollapseToolbarCommand.Execute(null);
+        Pump();
+        Assert.True(handle.IsVisible);
+
+        // macOS can deliver WindowStateChanged while/after the session window detaches on close.
+        window.Close();
+        Pump();
+        window.WindowState = WindowState.Minimized;
+        window.WindowState = WindowState.Normal;
+        handle.Place();
+        Assert.Empty(_windows.OpenWindows);
+    }
+
+    [AvaloniaFact]
     public void Renders_the_folded_tab()
     {
         var handle = new ToolbarHandleWindow { DataContext = Session(new FakeSession(11)) };

@@ -44,6 +44,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         if (_passwords == null || _savedServer.Length == 0) _secretLoaded.TrySetResult();
         _serverInput = _savedServer;
         _announceOnLan = loaded.AnnounceOnLan;
+        _discoverOnLan = loaded.DiscoverOnLan;
         _allowBrowsers = loaded.AllowBrowsers;
         _allowAgents = loaded.AllowAgents;
         _runAsAdministrator = loaded.RunAsAdministrator;
@@ -71,6 +72,7 @@ public sealed partial class SettingsViewModel : ObservableObject
     {
         SignalServer = SavedServer,
         AnnounceOnLan = AnnounceOnLan,
+        DiscoverOnLan = DiscoverOnLan,
         Language = SelectedLanguage?.Code ?? "",
         AllowBrowsers = AllowBrowsers,
         UseServerList = UseServerList,
@@ -368,6 +370,19 @@ public sealed partial class SettingsViewModel : ObservableObject
     {
         Persist();
         AnnounceChanged?.Invoke(value);
+    }
+
+    /// <summary>Whether the viewer looks for hosts on the local network over mDNS (§4.11). On by default; applies immediately.</summary>
+    [ObservableProperty]
+    private bool _discoverOnLan;
+
+    /// <summary>Raised after DiscoverOnLan is saved.</summary>
+    public event Action<bool>? DiscoverOnLanChanged;
+
+    partial void OnDiscoverOnLanChanged(bool value)
+    {
+        Persist();
+        DiscoverOnLanChanged?.Invoke(value);
     }
 
     /// <summary>What is in effect: normalized, or empty.</summary>

@@ -1,5 +1,6 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:v="using:NexaDesk.Views"
              x:Class="NexaDesk.App"
              Name="NexaDesk"
              RequestedThemeVariant="Default">
@@ -119,7 +120,7 @@
       <Setter Property="Background" Value="{DynamicResource AccentSubtleBrush}" />
       <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
-    <Style Selector="Border.iconTile > Path.icon">
+    <Style Selector="Border.iconTile > v|LucideIcon.icon">
       <Setter Property="Stroke" Value="{DynamicResource AccentStrongBrush}" />
     </Style>
     <Style Selector="Border.iconTile.small">
@@ -128,23 +129,20 @@
       <Setter Property="CornerRadius" Value="10" />
       <Setter Property="Background" Value="{DynamicResource SubtleBrush}" />
     </Style>
-    <Style Selector="Path.icon">
+    <Style Selector="v|LucideIcon.icon">
       <Setter Property="Stroke" Value="{DynamicResource TextBrush}" />
-      <Setter Property="StrokeThickness" Value="1.75" />
-      <Setter Property="StrokeLineCap" Value="Round" />
-      <Setter Property="StrokeJoin" Value="Round" />
-      <Setter Property="Stretch" Value="Uniform" />
+      <Setter Property="StrokeThickness" Value="1.9" />
       <Setter Property="Width" Value="20" />
       <Setter Property="Height" Value="20" />
       <Setter Property="HorizontalAlignment" Value="Center" />
       <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
-    <Style Selector="Border.iconTile.small > Path.icon">
+    <Style Selector="Border.iconTile.small > v|LucideIcon.icon">
       <Setter Property="Width" Value="16" />
       <Setter Property="Height" Value="16" />
       <Setter Property="Stroke" Value="{DynamicResource MutedBrush}" />
     </Style>
-    <Style Selector="Path.icon.muted">
+    <Style Selector="v|LucideIcon.icon.muted">
       <Setter Property="Stroke" Value="{DynamicResource MutedBrush}" />
     </Style>
 
@@ -362,19 +360,19 @@
       <Setter Property="Foreground" Value="{DynamicResource OkBrush}" />
     </Style>
     <!-- The same as icons, where a word would take width from the value (an address row). -->
-    <Style Selector="Button.copy Path.icon.copyHint">
-      <Setter Property="Width" Value="14" />
-      <Setter Property="Height" Value="14" />
+    <Style Selector="Button.copy v|LucideIcon.icon.copyHint">
+      <Setter Property="Width" Value="15" />
+      <Setter Property="Height" Value="15" />
       <Setter Property="Stroke" Value="{DynamicResource MutedBrush}" />
       <Setter Property="Opacity" Value="0" />
     </Style>
-    <Style Selector="Button.copy:pointerover Path.icon.copyHint">
+    <Style Selector="Button.copy:pointerover v|LucideIcon.icon.copyHint">
       <Setter Property="Opacity" Value="1" />
     </Style>
-    <Style Selector="Button.copy Path.icon.copied">
-      <Setter Property="Width" Value="14" />
-      <Setter Property="Height" Value="14" />
-      <Setter Property="StrokeThickness" Value="2" />
+    <Style Selector="Button.copy v|LucideIcon.icon.copied">
+      <Setter Property="Width" Value="15" />
+      <Setter Property="Height" Value="15" />
+      <Setter Property="StrokeThickness" Value="2.2" />
       <Setter Property="Stroke" Value="{DynamicResource OkBrush}" />
     </Style>
     <!-- Shell header actions: full height, secondary text, a fill under the pointer. -->
@@ -436,15 +434,15 @@
         <DropShadowEffect OffsetX="0" OffsetY="1" BlurRadius="3" Opacity="0.06" Color="Black" />
       </Setter>
     </Style>
-    <Style Selector="Button.nav Path.navIcon">
+    <Style Selector="Button.nav v|LucideIcon.navIcon">
       <Setter Property="Width" Value="18" />
       <Setter Property="Height" Value="18" />
       <Setter Property="Stroke" Value="{DynamicResource MutedBrush}" />
     </Style>
-    <Style Selector="Button.nav.selected Path.navIcon">
+    <Style Selector="Button.nav.selected v|LucideIcon.navIcon">
       <Setter Property="Stroke" Value="{DynamicResource AccentStrongBrush}" />
     </Style>
-    <Style Selector="Button.nav:pointerover Path.navIcon">
+    <Style Selector="Button.nav:pointerover v|LucideIcon.navIcon">
       <Setter Property="Stroke" Value="{DynamicResource TextBrush}" />
     </Style>
     <Style Selector="TextBlock.settingsHeading">

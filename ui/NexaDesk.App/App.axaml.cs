@@ -59,11 +59,13 @@ public partial class App : Application
             var ui = new AvaloniaDispatcher();
             var deviceName = DeviceName();
             var dataDir = AgentLink.DefaultDataDir();
+            var settingsStore = new SettingsStore(Path.Combine(dataDir, "settings.json"));
+            var initialSettings = settingsStore.Load();
             IClientCore core;
             string? startupError = null;
             try
             {
-                core = NexaClientHost.Create(new ClientConfig(deviceName), ui);
+                core = NexaClientHost.Create(new ClientConfig(deviceName, DisableLanDiscovery: !initialSettings.DiscoverOnLan), ui);
             }
             catch (Exception e) when (e is NexaException or DllNotFoundException or EntryPointNotFoundException)
             {
@@ -78,7 +80,7 @@ public partial class App : Application
             var vm = new MainViewModel(core, new RecentStore(Path.Combine(dataDir, "recent.json")),
                 new AgentLink(Path.Combine(dataDir, Ipc.SocketName), ui), new AgentProcess(ui, systemService),
                 OperatingSystem.IsWindows() ? new NoPermissionsNeeded() : new MacPermissions(),
-                windows, new LocalAddresses(), deviceName, settings: new SettingsStore(Path.Combine(dataDir, "settings.json")),
+                windows, new LocalAddresses(), deviceName, settings: settingsStore,
                 loginItem: OperatingSystem.IsWindows() ? new RunKeyLoginItem() : new SmAppServiceLoginItem(), keymap: new NativeKeymap(dataDir),
                 viewerPrefs: new ViewerPrefsStore(Path.Combine(dataDir, "viewer-prefs.json")),
                 passwords: new NativeSavedPasswords(), updater: new VelopackUpdater(),

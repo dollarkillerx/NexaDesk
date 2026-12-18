@@ -9,6 +9,8 @@ message ClientConfig {
   string device_name = 1;
   string data_dir = 2;
   string downloads_dir = 3;
+  // When true, the viewer does not start mDNS browsing on the LAN until enabled via nexa_set_lan_discovery.
+  bool disable_lan_discovery = 4;
 }
 
 enum Mode { MODE_OFFICE = 0; MODE_BALANCED = 1; MODE_GAME = 2; }
