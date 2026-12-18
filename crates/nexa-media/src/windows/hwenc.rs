@@ -757,7 +757,9 @@ impl Encoder for WinEncoder {
     fn take_ready(&mut self, frame_id: FrameId, out: &mut Vec<u8>) -> Result<Option<EncodedMeta>> {
         match &mut self.state {
             State::Hardware(h) => h.take_ready(frame_id, out),
-            _ => Ok(None),
+            // The software encoder can hold a frame back too (`MfEncoder::take_ready`).
+            State::Software(s) => s.take_ready(frame_id, out),
+            State::Waiting => Ok(None),
         }
     }
 }
