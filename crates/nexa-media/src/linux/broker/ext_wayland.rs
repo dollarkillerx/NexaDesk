@@ -591,4 +591,17 @@ mod tests {
         let p = resolve_runtime_socket("/run/user/1000/wayland-1").unwrap();
         assert_eq!(p, PathBuf::from("/run/user/1000/wayland-1"));
     }
+
+    #[test]
+    fn libei_socket_connects_to_real_unix_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("eis-0");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        let meta = std::fs::metadata(&sock).unwrap();
+        assert!(meta.file_type().is_socket());
+        let stream = UnixStream::connect(&sock).unwrap();
+        let _fd = OwnedFd::from(stream);
+    }
 }

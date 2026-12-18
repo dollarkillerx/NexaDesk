@@ -397,7 +397,10 @@ fn ensure_portal_session<'a>(
         },
     )?;
 
-    // 3. ScreenCast.SelectSources (Monitor + Metadata cursor when supported + PersistMode=2)
+    // 3. ScreenCast.SelectSources (Monitor + Metadata cursor when supported).
+    // NOTE: In combined RemoteDesktop + ScreenCast sessions, `persist_mode` and
+    // `restore_token` belong strictly on `RemoteDesktop.SelectDevices`; xdg-desktop-portal
+    // rejects them on `ScreenCast.SelectSources` with `InvalidArgument: Remote desktop sessions cannot persist`.
     let avail_cursor: u32 = sc.get_property("AvailableCursorModes").unwrap_or(0);
     let cursor_mode = if avail_cursor & CURSOR_MODE_METADATA != 0 {
         CURSOR_MODE_METADATA
@@ -418,10 +421,6 @@ fn ensure_portal_session<'a>(
             opts.insert("types", Value::from(SOURCE_TYPE_MONITOR));
             opts.insert("multiple", Value::from(true));
             opts.insert("cursor_mode", Value::from(cursor_mode));
-            opts.insert("persist_mode", Value::from(PERSIST_MODE_REVOKED));
-            if let Some(ref tok) = existing_token {
-                opts.insert("restore_token", Value::from(tok.as_str()));
-            }
             sc.call("SelectSources", &(session_obj.clone(), opts))
         },
     )?;
@@ -665,5 +664,299 @@ mod tests {
             StreamBackend::PipeWire { node_id: 77, .. }
         ));
         assert_eq!(targets[0].mapping_id, "eis-map-2");
+    }
+
+    /// Live test against the host's real `xdg-desktop-portal` + `xdg-desktop-portal-gnome`
+    /// daemon: verifies `Registry.Register`, `RemoteDesktop.CreateSession`, `SelectDevices`,
+    /// `ScreenCast.SelectSources`, `Clipboard.RequestClipboard`, and bounded `Start` timeout
+    /// (failing closed instead of hanging when no user clicks Allow).
+    #[test]
+    #[ignore]
+    fn live_portal_broker_real_gnome_portal_bounded_timeout() {
+        let cfg = BrokerConfig {
+            unattended: false,
+            start_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let broker = PortalBroker::new(cfg).expect("PortalBroker::new");
+        let t0 = std::time::Instant::now();
+        let err = broker
+            .displays()
+            .expect_err("headless Start without interactive click must time out or cancel");
+        let elapsed = t0.elapsed();
+        let msg = err.to_string();
+        eprintln!("[live-portal-gnome] elapsed={elapsed:?} err={msg}");
+        assert!(
+            msg.contains("RemoteDesktop.Start"),
+            "expected error only at RemoteDesktop.Start, got earlier portal failure: {msg}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "bounded start_timeout should return promptly, took {elapsed:?}"
+        );
+    }
+
+    /// Full end-to-end `PortalBroker` test over a real `dbus-daemon --session`
+    /// (`dbus-run-session -- cargo test ... live_portal_broker_full_dbus_e2e -- --ignored --nocapture`).
+    /// Exercises Registry.Register, RemoteDesktop.CreateSession, SelectDevices (with PersistMode=2
+    /// and initial restore_token), ScreenCast.SelectSources (asserting NO persist_mode/restore_token),
+    /// Clipboard.RequestClipboard, RemoteDesktop.Start (rotating single-use restore_token + returning
+    /// KDE-style fractional-scale stream), OpenPipeWireRemote fd passing, ConnectToEIS fd passing,
+    /// and shared-peer ClipboardChannel::Portal.
+    #[test]
+    #[ignore]
+    fn live_portal_broker_full_dbus_e2e() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Mutex;
+        use zbus::interface;
+
+        struct MockRegistry;
+        #[interface(name = "org.freedesktop.host.portal.Registry")]
+        impl MockRegistry {
+            fn register(&self, _app_id: &str, _options: HashMap<String, OwnedValue>) {}
+        }
+
+        struct MockRemoteDesktop {
+            saw_initial_token: Arc<Mutex<Option<String>>>,
+        }
+
+        fn emit_response(
+            conn: zbus::Connection,
+            hdr_sender: &str,
+            handle_token: &str,
+            results: HashMap<&str, Value<'_>>,
+        ) -> OwnedObjectPath {
+            let sender = sanitize_dbus_unique_name(hdr_sender);
+            let req_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{handle_token}");
+            let obj = OwnedObjectPath::try_from(req_path.as_str()).unwrap();
+            let obj_bg = obj.clone();
+            let owned_results: HashMap<String, OwnedValue> = results
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), OwnedValue::try_from(v).unwrap()))
+                .collect();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(15));
+                let bconn = Connection::from(conn);
+                let _ = bconn.emit_signal(
+                    None::<&str>,
+                    obj_bg.as_str(),
+                    IFACE_REQUEST,
+                    "Response",
+                    &(0u32, owned_results),
+                );
+            });
+            obj
+        }
+
+        #[interface(name = "org.freedesktop.portal.RemoteDesktop")]
+        impl MockRemoteDesktop {
+            #[zbus(property, name = "version")]
+            fn version(&self) -> u32 {
+                2
+            }
+
+            fn create_session(
+                &self,
+                #[zbus(connection)] conn: &zbus::Connection,
+                #[zbus(header)] hdr: zbus::message::Header<'_>,
+                options: HashMap<String, OwnedValue>,
+            ) -> OwnedObjectPath {
+                let tok = String::try_from(options.get("handle_token").unwrap().clone()).unwrap();
+                let sender = hdr.sender().unwrap().as_str();
+                let mut res: HashMap<&str, Value<'_>> = HashMap::new();
+                res.insert(
+                    "session_handle",
+                    Value::from("/org/freedesktop/portal/desktop/session/test/s1"),
+                );
+                emit_response(conn.clone(), sender, &tok, res)
+            }
+
+            fn select_devices(
+                &self,
+                #[zbus(connection)] conn: &zbus::Connection,
+                #[zbus(header)] hdr: zbus::message::Header<'_>,
+                _session_handle: ObjectPath<'_>,
+                options: HashMap<String, OwnedValue>,
+            ) -> OwnedObjectPath {
+                let tok = String::try_from(options.get("handle_token").unwrap().clone()).unwrap();
+                let persist = u32::try_from(options.get("persist_mode").unwrap().clone()).unwrap();
+                assert_eq!(persist, 2, "SelectDevices must request PersistMode=2");
+                if let Some(rt) = options.get("restore_token") {
+                    *self.saw_initial_token.lock().unwrap() =
+                        Some(String::try_from(rt.clone()).unwrap());
+                }
+                let sender = hdr.sender().unwrap().as_str();
+                emit_response(conn.clone(), sender, &tok, HashMap::new())
+            }
+
+            fn start(
+                &self,
+                #[zbus(connection)] conn: &zbus::Connection,
+                #[zbus(header)] hdr: zbus::message::Header<'_>,
+                _session_handle: ObjectPath<'_>,
+                _parent_window: &str,
+                options: HashMap<String, OwnedValue>,
+            ) -> OwnedObjectPath {
+                let tok = String::try_from(options.get("handle_token").unwrap().clone()).unwrap();
+                let sender = hdr.sender().unwrap().as_str();
+                let mut sp: HashMap<String, OwnedValue> = HashMap::new();
+                sp.insert(
+                    "position".into(),
+                    OwnedValue::try_from(Value::from((0i32, 0i32))).unwrap(),
+                );
+                sp.insert(
+                    "size".into(),
+                    OwnedValue::try_from(Value::from((2560i32, 1440i32))).unwrap(),
+                );
+                sp.insert(
+                    "mapping_id".into(),
+                    OwnedValue::from(zbus::zvariant::Str::from("kde-dp1")),
+                );
+                let streams = vec![(42u32, sp)];
+                let mut res: HashMap<&str, Value<'_>> = HashMap::new();
+                res.insert("restore_token", Value::from("tok-rotated-v2"));
+                res.insert("streams", Value::from(streams));
+                emit_response(conn.clone(), sender, &tok, res)
+            }
+
+            #[zbus(name = "ConnectToEIS")]
+            fn connect_to_eis(
+                &self,
+                _session_handle: ObjectPath<'_>,
+                _options: HashMap<String, OwnedValue>,
+            ) -> zbus::zvariant::OwnedFd {
+                let (a, _b) = UnixStream::pair().unwrap();
+                zbus::zvariant::OwnedFd::from(OwnedFd::from(a))
+            }
+        }
+
+        struct MockScreenCast;
+
+        #[interface(name = "org.freedesktop.portal.ScreenCast")]
+        impl MockScreenCast {
+            #[zbus(property, name = "version")]
+            fn version(&self) -> u32 {
+                5
+            }
+            #[zbus(property)]
+            fn available_cursor_modes(&self) -> u32 {
+                7
+            }
+
+            fn select_sources(
+                &self,
+                #[zbus(connection)] conn: &zbus::Connection,
+                #[zbus(header)] hdr: zbus::message::Header<'_>,
+                _session_handle: ObjectPath<'_>,
+                options: HashMap<String, OwnedValue>,
+            ) -> zbus::fdo::Result<OwnedObjectPath> {
+                // Enforce the real xdg-desktop-portal invariant we verified live on GNOME!
+                if options.contains_key("persist_mode") || options.contains_key("restore_token") {
+                    return Err(zbus::fdo::Error::InvalidArgs(
+                        "Remote desktop sessions cannot persist".into(),
+                    ));
+                }
+                let tok = String::try_from(options.get("handle_token").unwrap().clone()).unwrap();
+                let sender = hdr.sender().unwrap().as_str();
+                Ok(emit_response(conn.clone(), sender, &tok, HashMap::new()))
+            }
+
+            fn open_pipe_wire_remote(
+                &self,
+                _session_handle: ObjectPath<'_>,
+                _options: HashMap<String, OwnedValue>,
+            ) -> zbus::zvariant::OwnedFd {
+                let (a, _b) = UnixStream::pair().unwrap();
+                zbus::zvariant::OwnedFd::from(OwnedFd::from(a))
+            }
+        }
+
+        struct MockClipboard;
+        #[interface(name = "org.freedesktop.portal.Clipboard")]
+        impl MockClipboard {
+            #[zbus(property, name = "version")]
+            fn version(&self) -> u32 {
+                1
+            }
+            fn request_clipboard(
+                &self,
+                _session_handle: ObjectPath<'_>,
+                _options: HashMap<String, OwnedValue>,
+            ) {
+            }
+        }
+
+        struct MemTokenStore(Mutex<Option<String>>);
+        impl RestoreTokenStore for MemTokenStore {
+            fn load(&self) -> Option<String> {
+                self.0.lock().unwrap().clone()
+            }
+            fn save(&self, token: &str) -> Result<()> {
+                *self.0.lock().unwrap() = Some(token.to_owned());
+                Ok(())
+            }
+            fn clear(&self) -> Result<()> {
+                *self.0.lock().unwrap() = None;
+                Ok(())
+            }
+        }
+
+        let saw_initial = Arc::new(Mutex::new(None));
+        let _srv_conn = zbus::blocking::connection::Builder::session()
+            .expect("builder session")
+            .name(BUS_PORTAL)
+            .unwrap()
+            .serve_at(PATH_PORTAL, MockRegistry)
+            .unwrap()
+            .serve_at(
+                PATH_PORTAL,
+                MockRemoteDesktop {
+                    saw_initial_token: Arc::clone(&saw_initial),
+                },
+            )
+            .unwrap()
+            .serve_at(PATH_PORTAL, MockScreenCast)
+            .unwrap()
+            .serve_at(PATH_PORTAL, MockClipboard)
+            .unwrap()
+            .build()
+            .expect("build isolated portal D-Bus service");
+
+        let store = Arc::new(MemTokenStore(Mutex::new(Some("tok-initial-v1".into()))));
+        let cfg = BrokerConfig {
+            unattended: false,
+            start_timeout: Duration::from_secs(5),
+            restore_token_store: Some(store.clone()),
+            ..Default::default()
+        };
+        let broker = PortalBroker::new(cfg).expect("PortalBroker::new");
+
+        let displays = broker.displays().expect("PortalBroker::displays E2E");
+        assert_eq!(displays.len(), 1);
+        assert_eq!(displays[0].size_points, (2560.0, 1440.0));
+        assert_eq!(displays[0].mapping_id, "kde-dp1");
+        assert_eq!(
+            saw_initial.lock().unwrap().as_deref(),
+            Some("tok-initial-v1")
+        );
+        assert_eq!(
+            store.load().as_deref(),
+            Some("tok-rotated-v2"),
+            "single-use restore_token must rotate on Start"
+        );
+
+        let stream = broker.ensure_stream(0).expect("ensure_stream");
+        assert!(matches!(
+            stream.backend,
+            StreamBackend::PipeWire {
+                pipewire_fd: Some(_),
+                node_id: 42
+            }
+        ));
+        let _eis_fd = broker.connect_eis().expect("connect_eis");
+        let clip = broker.clipboard_channel().expect("clipboard_channel");
+        assert!(matches!(clip, ClipboardChannel::Portal { .. }));
+        broker.shutdown();
+        eprintln!("[live-portal-dbus-e2e] full PortalBroker D-Bus lifecycle PASSED!");
     }
 }

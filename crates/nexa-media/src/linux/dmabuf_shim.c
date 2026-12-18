@@ -157,6 +157,8 @@ typedef intptr_t EGLAttrib;
 #define EGL_HEIGHT 0x3056
 #define EGL_PLATFORM_DEVICE_EXT 0x313F
 #define EGL_DRM_DEVICE_FILE_EXT 0x3233
+#define EGL_CUDA_DEVICE_NV 0x323A
+#define EGL_DRM_RENDER_NODE_FILE_EXT 0x3377
 #define EGL_LINUX_DMA_BUF_EXT 0x3270
 #define EGL_LINUX_DRM_FOURCC_EXT 0x3271
 #define EGL_DMA_BUF_PLANE0_FD_EXT 0x3272
@@ -176,6 +178,7 @@ typedef EGLBoolean (*pfn_eglInitialize)(EGLDisplay dpy, EGLint *major, EGLint *m
 typedef EGLBoolean (*pfn_eglTerminate)(EGLDisplay dpy);
 typedef EGLBoolean (*pfn_eglQueryDevicesEXT)(EGLint max_devices, EGLDeviceEXT *devices, EGLint *num_devices);
 typedef const char *(*pfn_eglQueryDeviceStringEXT)(EGLDeviceEXT device, EGLint name);
+typedef EGLBoolean (*pfn_eglQueryDeviceAttribEXT)(EGLDeviceEXT device, EGLint attribute, EGLAttrib *value);
 typedef EGLDisplay (*pfn_eglGetPlatformDisplayEXT)(EGLenum platform, void *native_display, const EGLint *attrib_list);
 typedef EGLImageKHR (*pfn_eglCreateImageKHR)(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list);
 typedef EGLBoolean (*pfn_eglDestroyImageKHR)(EGLDisplay dpy, EGLImageKHR image);
@@ -203,6 +206,7 @@ typedef struct {
     pfn_eglTerminate eglTerminate;
     pfn_eglQueryDevicesEXT eglQueryDevicesEXT;
     pfn_eglQueryDeviceStringEXT eglQueryDeviceStringEXT;
+    pfn_eglQueryDeviceAttribEXT eglQueryDeviceAttribEXT;
     pfn_eglGetPlatformDisplayEXT eglGetPlatformDisplayEXT;
     pfn_eglCreateImageKHR eglCreateImageKHR;
     pfn_eglDestroyImageKHR eglDestroyImageKHR;
@@ -229,6 +233,8 @@ static int load_egl_cuda(void) {
     if (g_ec.loaded < 0) return 0;
 
     g_ec.lib_egl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!g_ec.lib_egl) g_ec.lib_egl = dlopen("libEGL_nvidia.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!g_ec.lib_egl) g_ec.lib_egl = dlopen("/run/opengl-driver/lib/libEGL_nvidia.so.0", RTLD_LAZY | RTLD_LOCAL);
     g_ec.lib_cuda = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!g_ec.lib_cuda) g_ec.lib_cuda = dlopen("/run/opengl-driver/lib/libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!g_ec.lib_egl || !g_ec.lib_cuda) {
@@ -239,12 +245,19 @@ static int load_egl_cuda(void) {
     g_ec.eglGetProcAddress = (pfn_eglGetProcAddress)dlsym(g_ec.lib_egl, "eglGetProcAddress");
     g_ec.eglInitialize = (pfn_eglInitialize)dlsym(g_ec.lib_egl, "eglInitialize");
     g_ec.eglTerminate = (pfn_eglTerminate)dlsym(g_ec.lib_egl, "eglTerminate");
-    if (!g_ec.eglGetProcAddress || !g_ec.eglInitialize || !g_ec.eglTerminate) {
+    if (!g_ec.eglGetProcAddress) {
+        g_ec.loaded = -1;
+        return 0;
+    }
+    if (!g_ec.eglInitialize) g_ec.eglInitialize = (pfn_eglInitialize)g_ec.eglGetProcAddress("eglInitialize");
+    if (!g_ec.eglTerminate) g_ec.eglTerminate = (pfn_eglTerminate)g_ec.eglGetProcAddress("eglTerminate");
+    if (!g_ec.eglInitialize || !g_ec.eglTerminate) {
         g_ec.loaded = -1;
         return 0;
     }
     g_ec.eglQueryDevicesEXT = (pfn_eglQueryDevicesEXT)g_ec.eglGetProcAddress("eglQueryDevicesEXT");
     g_ec.eglQueryDeviceStringEXT = (pfn_eglQueryDeviceStringEXT)g_ec.eglGetProcAddress("eglQueryDeviceStringEXT");
+    g_ec.eglQueryDeviceAttribEXT = (pfn_eglQueryDeviceAttribEXT)g_ec.eglGetProcAddress("eglQueryDeviceAttribEXT");
     g_ec.eglGetPlatformDisplayEXT = (pfn_eglGetPlatformDisplayEXT)g_ec.eglGetProcAddress("eglGetPlatformDisplayEXT");
     g_ec.eglCreateImageKHR = (pfn_eglCreateImageKHR)g_ec.eglGetProcAddress("eglCreateImageKHR");
     g_ec.eglDestroyImageKHR = (pfn_eglDestroyImageKHR)g_ec.eglGetProcAddress("eglDestroyImageKHR");
@@ -323,13 +336,29 @@ void *nexa_egl_cuda_open(const char *pci_bus_id, const char *drm_render_path) {
     }
 
     EGLDeviceEXT chosen = NULL;
-    for (EGLint i = 0; i < num_devs; i++) {
-        const char *dev_file = g_ec.eglQueryDeviceStringEXT
-            ? g_ec.eglQueryDeviceStringEXT(devices[i], EGL_DRM_DEVICE_FILE_EXT)
-            : NULL;
-        if (dev_file && drm_render_path && strcmp(dev_file, drm_render_path) == 0) {
-            chosen = devices[i];
-            break;
+    /* Pass 1 (highest priority): direct NVIDIA CUDA ordinal match (`EGL_CUDA_DEVICE_NV == dev`).
+     * Crucial on hybrid/libglvnd hosts where Mesa may also advertise an EGLDevice for the same
+     * render node; `cuGraphicsEGLRegisterImage` ONLY accepts EGLImages from NVIDIA's EGLDisplay. */
+    if (g_ec.eglQueryDeviceAttribEXT) {
+        for (EGLint i = 0; i < num_devs; i++) {
+            EGLAttrib cuda_ord = -1;
+            if (g_ec.eglQueryDeviceAttribEXT(devices[i], EGL_CUDA_DEVICE_NV, &cuda_ord) == EGL_TRUE &&
+                (CUdevice)cuda_ord == dev) {
+                chosen = devices[i];
+                break;
+            }
+        }
+    }
+    /* Pass 2: fallback to exact DRM render/card node match when EGL_CUDA_DEVICE_NV is unavailable. */
+    if (!chosen && g_ec.eglQueryDeviceStringEXT && drm_render_path) {
+        for (EGLint i = 0; i < num_devs; i++) {
+            const char *render_file = g_ec.eglQueryDeviceStringEXT(devices[i], EGL_DRM_RENDER_NODE_FILE_EXT);
+            const char *dev_file = g_ec.eglQueryDeviceStringEXT(devices[i], EGL_DRM_DEVICE_FILE_EXT);
+            if ((render_file && strcmp(render_file, drm_render_path) == 0) ||
+                (dev_file && strcmp(dev_file, drm_render_path) == 0)) {
+                chosen = devices[i];
+                break;
+            }
         }
     }
     if (!chosen) return NULL;
@@ -415,37 +444,63 @@ int nexa_egl_cuda_import_copy(
     if (!ptr || dmabuf_fd < 0 || width == 0 || height == 0 || !dst_dev_ptr) return -1;
     NexaEglCuda *c = (NexaEglCuda *)ptr;
 
-    EGLint attrs[20];
-    int n = 0;
-    attrs[n++] = EGL_WIDTH; attrs[n++] = (EGLint)width;
-    attrs[n++] = EGL_HEIGHT; attrs[n++] = (EGLint)height;
-    attrs[n++] = EGL_LINUX_DRM_FOURCC_EXT; attrs[n++] = (EGLint)drm_fourcc;
-    attrs[n++] = EGL_DMA_BUF_PLANE0_FD_EXT; attrs[n++] = dmabuf_fd;
-    attrs[n++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT; attrs[n++] = (EGLint)src_offset;
-    attrs[n++] = EGL_DMA_BUF_PLANE0_PITCH_EXT; attrs[n++] = (EGLint)src_pitch;
-    if (modifier != NEXA_DRM_FORMAT_MOD_INVALID) {
-        attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
-        attrs[n++] = (EGLint)(modifier & 0xffffffffu);
-        attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
-        attrs[n++] = (EGLint)((modifier >> 32) & 0xffffffffu);
+    /* NVIDIA CUDA EGL interop accepts AR24/AB24 (4-channel 8-bit) reliably; some drivers
+     * reject XR24/XB24 with CUDA_ERROR_INVALID_VALUE even though the memory layout is identical. */
+    uint32_t try_fourccs[2] = { drm_fourcc, 0 };
+    int n_try = 1;
+    if (drm_fourcc == 0x34325258u /* XR24 */) {
+        try_fourccs[1] = 0x34325241u; /* AR24 */
+        n_try = 2;
+    } else if (drm_fourcc == 0x34324258u /* XB24 */) {
+        try_fourccs[1] = 0x34324241u; /* AB24 */
+        n_try = 2;
     }
-    attrs[n++] = EGL_NONE;
-
-    EGLImageKHR img = g_ec.eglCreateImageKHR(
-        c->egl_dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
-    if (img == EGL_NO_IMAGE_KHR) return -2;
 
     if (g_ec.cuCtxPushCurrent(c->cu_ctx) != CUDA_SUCCESS) {
-        g_ec.eglDestroyImageKHR(c->egl_dpy, img);
         return -3;
     }
 
+    EGLImageKHR img = EGL_NO_IMAGE_KHR;
     CUgraphicsResource res = NULL;
-    CUresult cr = g_ec.cuGraphicsEGLRegisterImage(&res, img, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY);
-    if (cr != CUDA_SUCCESS || !res) {
+    CUresult cr = (CUresult)1;
+
+    for (int t = 0; t < n_try; t++) {
+        EGLint attrs[20];
+        int n = 0;
+        attrs[n++] = EGL_WIDTH; attrs[n++] = (EGLint)width;
+        attrs[n++] = EGL_HEIGHT; attrs[n++] = (EGLint)height;
+        attrs[n++] = EGL_LINUX_DRM_FOURCC_EXT; attrs[n++] = (EGLint)try_fourccs[t];
+        attrs[n++] = EGL_DMA_BUF_PLANE0_FD_EXT; attrs[n++] = dmabuf_fd;
+        attrs[n++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT; attrs[n++] = (EGLint)src_offset;
+        attrs[n++] = EGL_DMA_BUF_PLANE0_PITCH_EXT; attrs[n++] = (EGLint)src_pitch;
+        if (modifier != NEXA_DRM_FORMAT_MOD_INVALID) {
+            attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
+            attrs[n++] = (EGLint)(modifier & 0xffffffffu);
+            attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
+            attrs[n++] = (EGLint)((modifier >> 32) & 0xffffffffu);
+        }
+        attrs[n++] = EGL_NONE;
+
+        img = g_ec.eglCreateImageKHR(
+            c->egl_dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+        if (img == EGL_NO_IMAGE_KHR) continue;
+
+        cr = g_ec.cuGraphicsEGLRegisterImage(&res, img, CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY);
+        if (cr != CUDA_SUCCESS) {
+            cr = g_ec.cuGraphicsEGLRegisterImage(&res, img, 0);
+        }
+        if (cr == CUDA_SUCCESS && res) {
+            break;
+        }
+        g_ec.eglDestroyImageKHR(c->egl_dpy, img);
+        img = EGL_NO_IMAGE_KHR;
+        res = NULL;
+    }
+
+    if (img == EGL_NO_IMAGE_KHR || !res) {
+        fprintf(stderr, "[nexa-media/dmabuf] cuGraphicsEGLRegisterImage failed: CUresult=%d\n", (int)cr);
         CUcontext popped = NULL;
         g_ec.cuCtxPopCurrent(&popped);
-        g_ec.eglDestroyImageKHR(c->egl_dpy, img);
         return -4;
     }
 
