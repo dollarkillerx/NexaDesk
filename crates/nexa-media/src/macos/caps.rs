@@ -6,7 +6,7 @@ use nexa_wire::control::{Caps, Chroma, Codec, CodecCap, Mode};
 use objc2_core_media::{CMVideoCodecType, kCMVideoCodecType_H264, kCMVideoCodecType_HEVC};
 use objc2_video_toolbox::VTIsHardwareDecodeSupported;
 
-use super::{DecoderOutput, Nv12Pool, PixelBuffer, VtDecoder, VtEncoder};
+use super::{DecoderOutput, Nv12Pool, PixelBuffer, VtDecoder, VtEncoder, probe_hevc_444_hw_decode};
 use crate::{CapturedFrame, Decoder, EncodeOpts, Encoder, EncoderConfig, FrameMeta, NativeImage};
 
 const PROBE_WIDTH: u32 = 1920;
@@ -142,9 +142,27 @@ pub fn probe_caps() -> Caps {
     let budget_ms = 1000.0 / f64::from(MAX_ADVERTISED_FPS);
     let max_fps = if slowest_ms <= budget_ms * 2.0 { MAX_ADVERTISED_FPS } else { FALLBACK_FPS };
 
+    let mut decode = Vec::new();
+    for p in &probes {
+        if !p.decoded {
+            continue;
+        }
+        // Advertise verified hardware HEVC 4:4:4 decode ahead of 4:2:0 so hosts with
+        // 4:4:4 encoders (e.g. Linux NVENC / Windows NVENC) select lossless chroma text.
+        if p.codec == Codec::Hevc && probe_hevc_444_hw_decode() {
+            decode.push(CodecCap {
+                codec: Codec::Hevc as i32,
+                chroma: Chroma::Yuv444 as i32,
+                max_w: p.max_size.0,
+                max_h: p.max_size.1,
+            });
+        }
+        decode.push(cap(p));
+    }
+
     Caps {
         encode: probes.iter().filter(|p| p.encoded).map(cap).collect(),
-        decode: probes.iter().filter(|p| p.decoded).map(cap).collect(),
+        decode,
         rfi: false,
         ltr: any_ltr,
         max_fps,

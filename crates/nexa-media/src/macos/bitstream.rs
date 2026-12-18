@@ -197,6 +197,135 @@ impl ParameterSets {
     pub fn ordered(&self) -> impl Iterator<Item = &[u8]> {
         self.vps.iter().chain(&self.sps).chain(&self.pps).map(Vec::as_slice)
     }
+
+    /// True if any HEVC SPS in this set declares `chroma_format_idc == 3` (4:4:4).
+    pub fn is_hevc_yuv444(&self) -> bool {
+        self.sps.iter().any(|sps| hevc_sps_is_yuv444(sps))
+    }
+}
+
+/// Parses an HEVC SPS NAL unit (without start code) and returns true iff
+/// `chroma_format_idc == 3` (4:4:4). Never panics on malformed or truncated input.
+pub fn hevc_sps_is_yuv444(nal: &[u8]) -> bool {
+    if nal.len() < 4 || ((nal[0] >> 1) & 0x3f) != 33 {
+        return false;
+    }
+    let rbsp = strip_emulation_prevention(&nal[2..]);
+    let mut br = BitReader::new(&rbsp);
+    // sps_video_parameter_set_id (4)
+    if br.skip(4).is_none() {
+        return false;
+    }
+    let max_sub_layers_minus1 = br.read_bits(3).unwrap_or(0) as usize;
+    // sps_temporal_id_nesting_flag (1)
+    if br.skip(1).is_none() {
+        return false;
+    }
+    if !skip_hevc_profile_tier_level(&mut br, max_sub_layers_minus1) {
+        return false;
+    }
+    // sps_seq_parameter_set_id
+    if br.read_ue().is_none() {
+        return false;
+    }
+    // chroma_format_idc: 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4
+    br.read_ue() == Some(3)
+}
+
+fn strip_emulation_prevention(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut zeros = 0u8;
+    for &b in raw {
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        out.push(b);
+        zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+    }
+    out
+}
+
+fn skip_hevc_profile_tier_level(br: &mut BitReader<'_>, max_sub_layers_minus1: usize) -> bool {
+    // general_profile_space(2) + general_tier_flag(1) + general_profile_idc(5)
+    // + general_profile_compatibility_flag[32]
+    // + general_progressive_source_flag..general_reserved_zero_43bits (48)
+    // + general_level_idc (8) = 96 bits total.
+    if br.skip(96).is_none() {
+        return false;
+    }
+    let mut sub_profile = [false; 8];
+    let mut sub_level = [false; 8];
+    for i in 0..max_sub_layers_minus1.min(7) {
+        let Some(p) = br.read_bit() else { return false };
+        let Some(l) = br.read_bit() else { return false };
+        sub_profile[i] = p;
+        sub_level[i] = l;
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            if br.skip(2).is_none() {
+                return false;
+            }
+        }
+    }
+    for i in 0..max_sub_layers_minus1.min(7) {
+        if sub_profile[i] && br.skip(88).is_none() {
+            return false;
+        }
+        if sub_level[i] && br.skip(8).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn read_bit(&mut self) -> Option<bool> {
+        let byte_idx = self.bit_pos / 8;
+        let bit_idx = 7 - (self.bit_pos % 8);
+        let b = *self.data.get(byte_idx)?;
+        self.bit_pos += 1;
+        Some(((b >> bit_idx) & 1) != 0)
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | u32::from(self.read_bit()?);
+        }
+        Some(v)
+    }
+
+    fn skip(&mut self, n: usize) -> Option<()> {
+        let next = self.bit_pos.checked_add(n)?;
+        if next > self.data.len().saturating_mul(8) {
+            return None;
+        }
+        self.bit_pos = next;
+        Some(())
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut zeros = 0usize;
+        while !self.read_bit()? {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        let suffix = self.read_bits(zeros)?;
+        Some((1u32 << zeros) - 1 + suffix)
+    }
 }
 
 /// An Annex-B access unit split into what the decoder needs.
@@ -304,6 +433,15 @@ mod tests {
     #[test]
     fn unit_ending_at_buffer_end_is_kept() {
         assert_eq!(collect(&[0, 0, 1, 0x41]), vec![vec![0x41]]);
+    }
+
+    #[test]
+    fn detects_hevc_444_in_embedded_fixture() {
+        const FIXTURE: &[u8] = include_bytes!("hevc444_fixture.bin");
+        let parsed = parse_access_unit(NalCodec::Hevc, FIXTURE).expect("valid HEVC 4:4:4 fixture");
+        assert!(parsed.sets.is_complete(NalCodec::Hevc));
+        assert!(parsed.has_idr);
+        assert!(parsed.sets.is_hevc_yuv444(), "fixture SPS must declare chroma_format_idc=3");
     }
 
     #[test]

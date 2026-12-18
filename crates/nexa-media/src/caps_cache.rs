@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "caps.json";
 /// Bumped when the probe changes what it measures.
-pub const PROBE_VERSION: u32 = 1;
+pub const PROBE_VERSION: u32 = 2;
 const MAX_ENTRIES: usize = 4;
 const MAX_FILE: u64 = 256 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(load(&path, &k), None);
         let other_version = std::fs::read_to_string(&path)
             .unwrap()
-            .replace("\"probe_version\": 1", "\"probe_version\": 0");
+            .replace(&format!("\"probe_version\": {PROBE_VERSION}"), "\"probe_version\": 0");
         std::fs::write(&path, other_version).unwrap();
         assert_eq!(load(&path, &k), None);
     }
