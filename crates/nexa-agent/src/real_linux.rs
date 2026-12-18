@@ -40,10 +40,11 @@ pub struct RealPlatform {
     capture: Arc<LinuxCaptureHub>,
     /// True once EIS handshake succeeded; false if EIS probe/connect failed.
     eis_available: Arc<AtomicBool>,
-    /// Single shared EIS connection per broker session.
+    /// Single shared EIS connection for `BrokerKind::Portal` only.
     /// `xdg-desktop-portal` allows `ConnectToEIS` only once per RemoteDesktop
-    /// session, so every `EiSink` shares this `Injector` instead of reconnecting.
-    eis_state: Arc<Mutex<EisState>>,
+    /// session, so Portal `EiSink`s share this `Injector` instead of reconnecting.
+    /// `MutterDirect` / `ExtWayland` reconnect per sink so compositor restarts recover cleanly.
+    portal_eis: Arc<Mutex<EisState>>,
     /// EIS regions observed from the most recent EIS connection, used to refine
     /// broker-supplied initial display coordinates (two-stage geometry model).
     eis_regions: Arc<Mutex<Vec<EisRegion>>>,
@@ -70,12 +71,12 @@ impl RealPlatform {
             broker,
             capture,
             eis_available: Arc::new(AtomicBool::new(false)),
-            eis_state: Arc::new(Mutex::new(EisState::Uninitialized)),
+            portal_eis: Arc::new(Mutex::new(EisState::Uninitialized)),
             eis_regions: Arc::new(Mutex::new(Vec::new())),
             clipboard_ref: Arc::new(Mutex::new(None)),
         };
 
-        // Connect EIS up front for non-interactive brokers (MutterDirect / ExtWayland)
+        // Probe EIS up front for non-interactive brokers (MutterDirect / ExtWayland)
         // so `input_available()` and EIS regions are ready before handshake Accept.
         // For PortalBroker, EIS is initialized once right after `displays()` opens the
         // portal session (never from `input_available()`, which runs on tokio workers).
@@ -84,21 +85,14 @@ impl RealPlatform {
             nexa_media::linux::BrokerKind::MutterDirect
                 | nexa_media::linux::BrokerKind::ExtWayland
         ) {
-            let _ = plat.ensure_eis();
+            let _ = plat.connect_fresh_eis();
         }
 
         plat
     }
 
-    /// Ensures the single per-session EIS connection is established and cached.
-    fn ensure_eis(&self) -> Result<Arc<Mutex<Injector>>, String> {
-        let mut state = self.eis_state.lock().unwrap_or_else(|e| e.into_inner());
-        match &*state {
-            EisState::Ready(inj) => return Ok(Arc::clone(inj)),
-            EisState::Unavailable(err) => return Err(err.clone()),
-            EisState::Uninitialized => {}
-        }
-
+    /// Opens a fresh EIS connection from the broker and updates cached readiness & regions.
+    fn connect_fresh_eis(&self) -> Result<Injector, String> {
         let res = self
             .broker
             .connect_eis()
@@ -113,17 +107,40 @@ impl RealPlatform {
                 if !ready {
                     return Err("EIS handshake completed with no usable input devices".into());
                 }
-                Ok(Arc::new(Mutex::new(inj)))
-            });
-
-        match res {
-            Ok(inj) => {
-                self.eis_available.store(true, Relaxed);
-                *state = EisState::Ready(Arc::clone(&inj));
                 Ok(inj)
+            });
+        self.eis_available.store(res.is_ok(), Relaxed);
+        res
+    }
+
+    /// Ensures the single per-session EIS connection for `PortalBroker` is established.
+    /// Reconnects automatically only if a previously ready connection later disconnected
+    /// (e.g. compositor/session closed); never retries after a single-use handshake failure.
+    fn ensure_portal_eis(&self) -> Result<Arc<Mutex<Injector>>, String> {
+        let mut state = self.portal_eis.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            EisState::Ready(inj) => {
+                let dead = inj
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_disconnected();
+                if !dead {
+                    return Ok(Arc::clone(inj));
+                }
+                self.eis_available.store(false, Relaxed);
+                *state = EisState::Uninitialized;
+            }
+            EisState::Unavailable(err) => return Err(err.clone()),
+            EisState::Uninitialized => {}
+        }
+
+        match self.connect_fresh_eis() {
+            Ok(inj) => {
+                let shared = Arc::new(Mutex::new(inj));
+                *state = EisState::Ready(Arc::clone(&shared));
+                Ok(shared)
             }
             Err(err) => {
-                self.eis_available.store(false, Relaxed);
                 *state = EisState::Unavailable(err.clone());
                 Err(err)
             }
@@ -133,51 +150,56 @@ impl RealPlatform {
 
 struct EiSink {
     inj: Arc<Mutex<Injector>>,
+    eis_available: Arc<AtomicBool>,
     clipboard: Arc<Mutex<Option<Arc<Mutex<LinuxClipboard>>>>>,
+}
+
+impl EiSink {
+    fn sync_liveness(&self, inj: &mut Injector) {
+        if inj.is_disconnected() {
+            self.eis_available.store(false, Relaxed);
+        }
+    }
 }
 
 impl InputSink for EiSink {
     fn key(&mut self, hid: u32, down: bool, repeat: bool, now: Instant) {
-        self.inj
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .key(Hid(hid), down, repeat, now);
+        let mut inj = self.inj.lock().unwrap_or_else(|e| e.into_inner());
+        inj.key(Hid(hid), down, repeat, now);
+        self.sync_liveness(&mut inj);
     }
 
     fn move_absolute(&mut self, x: f64, y: f64) {
-        self.inj
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .move_absolute(x, y);
+        let mut inj = self.inj.lock().unwrap_or_else(|e| e.into_inner());
+        inj.move_absolute(x, y);
+        self.sync_liveness(&mut inj);
     }
 
     fn move_relative(&mut self, dx: i32, dy: i32) {
-        self.inj
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .move_relative(dx, dy);
+        let mut inj = self.inj.lock().unwrap_or_else(|e| e.into_inner());
+        inj.move_relative(dx, dy);
+        self.sync_liveness(&mut inj);
     }
 
     fn button(&mut self, button: u32, down: bool, at: Option<(f64, f64)>, now: Instant) {
-        self.inj
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .button(button, down, at, now);
+        let mut inj = self.inj.lock().unwrap_or_else(|e| e.into_inner());
+        inj.button(button, down, at, now);
+        self.sync_liveness(&mut inj);
     }
 
     fn wheel(&mut self, dx: i32, dy: i32) {
-        self.inj
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wheel(dx, dy);
+        let mut inj = self.inj.lock().unwrap_or_else(|e| e.into_inner());
+        inj.wheel(dx, dy);
+        self.sync_liveness(&mut inj);
     }
 
     fn text(&mut self, text: &str) {
-        let inject_res = self
-            .inj
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .text(text);
+        let inject_res = {
+            let mut inj = self.inj.lock().unwrap_or_else(|e| e.into_inner());
+            let r = inj.text(text);
+            self.sync_liveness(&mut inj);
+            r
+        };
         if inject_res == TextInjectResult::NeedsClipboard {
             // Compositor lacks `ei_text` and active XKB keymap cannot type this text
             // (e.g. CJK): place it in the dedicated synthetic clipboard slot without
@@ -197,24 +219,21 @@ impl InputSink for EiSink {
     }
 
     fn apply_key_state(&mut self, pressed: &[u32], now: Instant) {
-        self.inj
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .apply_key_state(pressed, now);
+        let mut inj = self.inj.lock().unwrap_or_else(|e| e.into_inner());
+        inj.apply_key_state(pressed, now);
+        self.sync_liveness(&mut inj);
     }
 
     fn poll_timeout(&mut self, now: Instant) {
-        self.inj
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .poll_timeout(now);
+        let mut inj = self.inj.lock().unwrap_or_else(|e| e.into_inner());
+        inj.poll_timeout(now);
+        self.sync_liveness(&mut inj);
     }
 
     fn release_all(&mut self, now: Instant) {
-        self.inj
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release_all(now);
+        let mut inj = self.inj.lock().unwrap_or_else(|e| e.into_inner());
+        inj.release_all(now);
+        self.sync_liveness(&mut inj);
     }
 
     fn system(&mut self, action: nexa_session::proto::SystemAction, _now: Instant) {
@@ -310,8 +329,12 @@ impl Platform for RealPlatform {
         // For PortalBroker, `displays()` establishes the portal session; initialize the
         // single-use EIS connection right here (once) so `eis_available` and EIS regions
         // are ready before handshake Accept and `input_available()` never blocks on tokio.
+        // For MutterDirect / ExtWayland, if EIS previously failed or disconnected, re-probe
+        // here when displays are refreshed so compositor restarts recover automatically.
         if self.broker.kind() == nexa_media::linux::BrokerKind::Portal {
-            let _ = self.ensure_eis();
+            let _ = self.ensure_portal_eis();
+        } else if !self.eis_available.load(Relaxed) {
+            let _ = self.connect_fresh_eis();
         }
         let regs = self
             .eis_regions
@@ -348,9 +371,16 @@ impl Platform for RealPlatform {
     }
 
     fn input_sink(&self) -> Result<Box<dyn InputSink>, String> {
-        let inj = self.ensure_eis()?;
+        let inj = if self.broker.kind() == nexa_media::linux::BrokerKind::Portal {
+            self.ensure_portal_eis()?
+        } else {
+            // Non-portal brokers (MutterDirect / ExtWayland) support fresh per-session EIS
+            // connections, allowing automatic recovery after GNOME Stop/restart or LIBEI restart.
+            Arc::new(Mutex::new(self.connect_fresh_eis()?))
+        };
         Ok(Box::new(EiSink {
             inj,
+            eis_available: Arc::clone(&self.eis_available),
             clipboard: Arc::clone(&self.clipboard_ref),
         }))
     }
@@ -832,5 +862,67 @@ mod tests {
             1,
             "PortalBroker must never invoke ConnectToEIS more than once per session"
         );
+    }
+
+    #[test]
+    fn mutter_broker_retries_eis_on_displays_and_input_sink_instead_of_latching() {
+        use nexa_media::linux::{BrokerKind, ClipboardChannel, LinuxDisplay, StreamTarget};
+        use std::os::fd::OwnedFd;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TransientMutterBroker {
+            eis_calls: Arc<AtomicUsize>,
+        }
+
+        impl SessionBroker for TransientMutterBroker {
+            fn kind(&self) -> BrokerKind {
+                BrokerKind::MutterDirect
+            }
+            fn displays(&self) -> nexa_media::Result<Vec<LinuxDisplay>> {
+                Ok(vec![LinuxDisplay {
+                    display_id: 0,
+                    connector: "Meta-0".into(),
+                    origin_points: (0.0, 0.0),
+                    size_points: (1920.0, 1080.0),
+                    size_pixels: (1920, 1080),
+                    scale: 1.0,
+                    refresh_hz: 60,
+                    primary: true,
+                    name: "Meta-0".into(),
+                    mapping_id: "meta-0".into(),
+                }])
+            }
+            fn ensure_stream(&self, _display_id: u32) -> nexa_media::Result<StreamTarget> {
+                Err(nexa_media::MediaError::Other("unused".into()))
+            }
+            fn connect_eis(&self) -> nexa_media::Result<OwnedFd> {
+                self.eis_calls.fetch_add(1, Ordering::SeqCst);
+                Err(nexa_media::MediaError::Other("transient mutter restart".into()))
+            }
+            fn clipboard_channel(&self) -> nexa_media::Result<ClipboardChannel> {
+                Ok(ClipboardChannel::None)
+            }
+            fn shutdown(&self) {}
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let plat = RealPlatform::from_broker(Arc::new(TransientMutterBroker {
+            eis_calls: Arc::clone(&calls),
+        }));
+        // Startup probed once and failed transiently.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!plat.input_available());
+        // `input_available()` itself must never block or reconnect.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Refreshing `displays()` when unavailable retries once.
+        let _ = plat.displays().expect("displays");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Each `input_sink()` on MutterDirect retries fresh instead of permanently latching Unavailable.
+        assert!(plat.input_sink().is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(plat.input_sink().is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 }

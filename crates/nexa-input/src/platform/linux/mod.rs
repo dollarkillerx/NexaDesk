@@ -105,6 +105,7 @@ pub struct Injector {
     held: HashSet<u32>,
     held_buttons: HashSet<u32>,
     last_sync: Instant,
+    disconnected: bool,
 }
 
 impl Injector {
@@ -128,12 +129,16 @@ impl Injector {
             held: HashSet::new(),
             held_buttons: HashSet::new(),
             last_sync: now,
+            disconnected: false,
         };
 
-        // Drive handshake until we receive resumed keyboard + pointer devices or 2 s elapse.
+        // Drive handshake until we receive resumed keyboard + pointer devices, EOF, or 2 s elapse.
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             inj.pump_events();
+            if inj.disconnected {
+                break;
+            }
             let have_kbd = inj.find_device::<ei::Keyboard>().is_some();
             let have_ptr = inj.find_device::<ei::PointerAbsolute>().is_some()
                 || inj.find_device::<ei::Pointer>().is_some();
@@ -145,12 +150,21 @@ impl Injector {
         Ok(inj)
     }
 
-    /// True if EIS handshake yielded at least one resumed keyboard or pointer device.
+    /// True if the underlying EIS socket reached EOF, received a `Disconnected` event,
+    /// or hit a fatal I/O error.
+    pub fn is_disconnected(&mut self) -> bool {
+        self.pump_events();
+        self.disconnected
+    }
+
+    /// True if EIS handshake yielded at least one resumed keyboard or pointer device
+    /// and the connection has not disconnected.
     pub fn is_ready(&mut self) -> bool {
         self.pump_events();
-        self.find_device::<ei::Keyboard>().is_some()
-            || self.find_device::<ei::PointerAbsolute>().is_some()
-            || self.find_device::<ei::Pointer>().is_some()
+        !self.disconnected
+            && (self.find_device::<ei::Keyboard>().is_some()
+                || self.find_device::<ei::PointerAbsolute>().is_some()
+                || self.find_device::<ei::Pointer>().is_some())
     }
 
     /// True if the compositor advertised `ei_text` (`libei >= 1.6`).
@@ -189,13 +203,31 @@ impl Injector {
         self.started_at.elapsed().as_micros() as u64
     }
 
+    fn flush(&mut self) {
+        if let Err(e) = self.ctx.flush()
+            && e.kind() != io::ErrorKind::WouldBlock
+            && e.kind() != io::ErrorKind::Interrupted
+        {
+            self.disconnected = true;
+        }
+    }
+
     fn pump_events(&mut self) {
+        if self.disconnected {
+            return;
+        }
         loop {
+            // Note: in `reis` 0.7, `ctx.read()` converts `EWOULDBLOCK`/`EAGAIN` into `Ok(0)`
+            // when no bytes are ready, and reports true peer EOF as `Err(UnexpectedEof)`.
             match self.ctx.read() {
                 Ok(n) if n > 0 => {}
                 Ok(_) => break,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.disconnected = true;
+                    break;
+                }
             }
         }
         let mut dirty = false;
@@ -230,6 +262,9 @@ impl Injector {
                     ei::connection::Event::Ping { ping } => {
                         ping.done(0);
                         dirty = true;
+                    }
+                    ei::connection::Event::Disconnected { .. } => {
+                        self.disconnected = true;
                     }
                     _ => {}
                 },
@@ -335,7 +370,7 @@ impl Injector {
             }
         }
         if dirty {
-            let _ = self.ctx.flush();
+            self.flush();
         }
     }
 
@@ -352,7 +387,7 @@ impl Injector {
 
     fn finish_frame(&mut self, dev: &ei::Device) {
         dev.frame(self.last_serial, self.timestamp_us());
-        let _ = self.ctx.flush();
+        self.flush();
     }
 
     fn emit_evdev_key(&mut self, evdev: u32, down: bool) {
@@ -872,5 +907,19 @@ xkb_keymap {
             events.iter().any(|e| e == "btn:0x110:Released"),
             "release_all must release held BTN_LEFT; got {events:?}"
         );
+    }
+
+    #[test]
+    fn injector_detects_peer_eof_disconnect_immediately() {
+        let (client, server) = UnixStream::pair().expect("socketpair");
+        drop(server);
+        let started = Instant::now();
+        let mut inj = Injector::from_eis_fd(OwnedFd::from(client)).expect("from_eis_fd");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "closed peer must abort handshake wait immediately instead of sleeping 2s"
+        );
+        assert!(inj.is_disconnected());
+        assert!(!inj.is_ready());
     }
 }
