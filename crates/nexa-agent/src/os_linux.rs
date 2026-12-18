@@ -27,9 +27,19 @@ pub fn use_virtual_monitor() -> bool {
     USE_VIRTUAL_MONITOR.get().copied().unwrap_or(false)
 }
 
-pub fn password_store() -> Box<dyn KeyStore> {
-    let dir = default_data_dir().unwrap_or_else(|_| PathBuf::from("."));
-    Box::new(FileKeyStore::new(dir.join("host-password")))
+/// The fixed password's Argon2id verifier (`0600` file inside `data_dir`).
+/// Never falls back to `"."`; callers must pass a validated `data_dir`.
+pub fn password_store(data_dir: &Path) -> Box<dyn KeyStore> {
+    Box::new(FileKeyStore::new(data_dir.join("host-password")))
+}
+
+/// Ensures `dir` exists with mode `0700` on Linux so secrets inside are private to the user.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).map_err(|e| format!("data directory: {e}"))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("data directory permissions (0700): {e}"))?;
+    Ok(())
 }
 
 pub fn device_key_store(data_dir: &Path) -> Box<dyn KeyStore> {

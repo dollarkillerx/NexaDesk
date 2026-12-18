@@ -9,7 +9,7 @@ license.workspace = true
 [dependencies]
 nexa-auth = { path = "../nexa-auth" }
 nexa-wire = { path = "../nexa-wire" }
-nexa-media = { path = "../nexa-media" }
+nexa-media = { path = "../nexa-media", default-features = false }
 nexa-opus = { path = "../nexa-opus" }
 nexa-session = { path = "../nexa-session" }
 nexa-net = { path = "../nexa-net" }

@@ -5,12 +5,23 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Linux Wayland desktop capture, PipeWire audio, and dynamic NVENC/VA-API encoding.
+# Kept non-default so CLI-only binaries (`nexa-term-host`) and shared crates
+# (`nexa-session`, `nexa-web`, `nexa-client`) have zero PipeWire or C-shim dependencies.
+linux-desktop = ["dep:nexa-opus", "dep:pipewire", "dep:libspa", "dep:zbus"]
+
 [dependencies]
 nexa-wire = { path = "../nexa-wire" }
 thiserror.workspace = true
 # caps.json (§3.5).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+nexa-opus = { path = "../nexa-opus", optional = true }
+pipewire = { version = "0.10", optional = true }
+libspa = { version = "0.10", optional = true }
+zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"], optional = true }
 
 # VideoToolbox, CoreVideo and Metal: the decoder and presenter on macOS and iOS.
 [target.'cfg(target_vendor = "apple")'.dependencies]
@@ -36,11 +47,7 @@ objc2-screen-capture-kit = "0.3"
 tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nexa-opus = { path = "../nexa-opus" }
 libc = "0.2"
-pipewire = "0.10"
-libspa = "0.10"
-zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
 
 [build-dependencies]
 cc = "1"

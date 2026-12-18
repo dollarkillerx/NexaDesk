@@ -20,6 +20,8 @@ pub mod layout;
 #[cfg(target_vendor = "apple")]
 pub mod macos;
 #[cfg(target_os = "linux")]
+pub mod frame;
+#[cfg(all(target_os = "linux", feature = "linux-desktop"))]
 pub mod linux;
 #[cfg(all(test, not(target_vendor = "apple")))]
 #[allow(dead_code)]
@@ -70,7 +72,7 @@ pub enum NativeImage {
     Texture(windows::GpuFrame),
     /// Refcounted BGRA desktop surface copied from PipeWire (Linux).
     #[cfg(target_os = "linux")]
-    Bgra(std::sync::Arc<linux::BgraFrame>),
+    Bgra(std::sync::Arc<frame::BgraFrame>),
     Cpu(std::sync::Arc<CpuFrame>),
 }
 

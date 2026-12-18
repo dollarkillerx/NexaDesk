@@ -488,13 +488,13 @@ mod tests {
                 }
             }
         }
-        let img = NativeImage::Bgra(Arc::new(nexa_media::linux::BgraFrame {
-            width: w,
-            height: h,
+        let img = NativeImage::Bgra(Arc::new(nexa_media::frame::BgraFrame::from_vec(
+            w,
+            h,
             stride,
-            content_epoch: 1,
+            1,
             data,
-        }));
+        )));
         let mut refiner = Refiner::new();
         let _ = refiner.on_new_frame(w, h, Some((w, h)), &[]);
         let (tx, mut rx) = mpsc::channel(16);

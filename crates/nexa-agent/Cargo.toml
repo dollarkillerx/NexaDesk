@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 nexa-wire = { path = "../nexa-wire" }
 nexa-net = { path = "../nexa-net" }
-nexa-media = { path = "../nexa-media" }
+nexa-media = { path = "../nexa-media", default-features = false }
 nexa-auth = { path = "../nexa-auth" }
 nexa-user = { path = "../nexa-user" }
 nexa-clip = { path = "../nexa-clip" }
@@ -33,6 +33,9 @@ bytes.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nexa-media = { path = "../nexa-media", default-features = false, features = ["linux-desktop"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

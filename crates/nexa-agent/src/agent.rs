@@ -70,6 +70,9 @@ pub struct AgentConfig {
     /// Put the one-time code to the person too (`AccessPolicy::code_asks`). Off in the
     /// app: the code lets in with everything.
     pub code_asks: bool,
+    /// Whether secret logins (password or one-time code) may automatically grant shell
+    /// (`terminal`) access (`AccessPolicy::allow_terminal`). Off in `--consent unattended`.
+    pub allow_terminal: bool,
 }
 
 #[derive(Debug, Error)]
@@ -595,6 +598,7 @@ pub async fn start(
             },
             policy: AccessPolicy {
                 code_asks: config.code_asks,
+                allow_terminal: config.allow_terminal,
                 ..AccessPolicy::default()
             },
             consent: ui.clone(),

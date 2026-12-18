@@ -34,11 +34,14 @@ fn every_policy() -> Vec<AccessPolicy> {
     for password_enabled in [false, true] {
         for save_password_pairing in [false, true] {
             for code_asks in [false, true] {
-                all.push(AccessPolicy {
-                    password_enabled,
-                    save_password_pairing,
-                    code_asks,
-                });
+                for allow_terminal in [false, true] {
+                    all.push(AccessPolicy {
+                        password_enabled,
+                        save_password_pairing,
+                        code_asks,
+                        allow_terminal,
+                    });
+                }
             }
         }
     }

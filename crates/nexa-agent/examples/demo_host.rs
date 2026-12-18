@@ -642,6 +642,7 @@ mod demo {
                     web_tls: None,
                     password: Some(Arc::new(HostPassword::create(PASSWORD).expect("password"))),
                     code_asks: false,
+                    allow_terminal: true,
                 },
                 identity,
                 store,

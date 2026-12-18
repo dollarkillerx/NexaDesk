@@ -6,8 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "ffnvcodec/dynlink_cuda.h"
-#include "ffnvcodec/nvEncodeAPI.h"
+#include "dynlink_cuda.h"
+#include "nvEncodeAPI.h"
 
 /*
  * Dynamic dlopen NVENC + CUDA shim for Linux (DETAILED_DESIGN.md §0, §6.5).
@@ -17,6 +17,9 @@
 
 typedef CUresult (*p_cuInit)(unsigned int);
 typedef CUresult (*p_cuDeviceGet)(CUdevice *, int);
+typedef CUresult (*p_cuDeviceGetCount)(int *);
+typedef CUresult (*p_cuDeviceGetPCIBusId)(char *, int, CUdevice);
+typedef CUresult (*p_cuDeviceGetByPCIBusId)(CUdevice *, const char *);
 typedef CUresult (*p_cuCtxCreate)(CUcontext *, unsigned int, CUdevice);
 typedef CUresult (*p_cuCtxDestroy)(CUcontext);
 typedef CUresult (*p_cuCtxPushCurrent)(CUcontext);
@@ -32,6 +35,9 @@ static int g_loaded = 0; /* 0 = untested, 1 = ok, -1 = unavailable */
 
 static p_cuInit f_cuInit;
 static p_cuDeviceGet f_cuDeviceGet;
+static p_cuDeviceGetCount f_cuDeviceGetCount;
+static p_cuDeviceGetPCIBusId f_cuDeviceGetPCIBusId;
+static p_cuDeviceGetByPCIBusId f_cuDeviceGetByPCIBusId;
 static p_cuCtxCreate f_cuCtxCreate;
 static p_cuCtxDestroy f_cuCtxDestroy;
 static p_cuCtxPushCurrent f_cuCtxPushCurrent;
@@ -59,15 +65,17 @@ static int ensure_loaded(void) {
         return r == 1 ? 0 : -1;
     }
 
+    /* Bare SONAMEs first so standard ld.so (RUNPATH / ld.so.cache) wins across distros;
+     * /run/opengl-driver/lib fallback supports NixOS dev shells without addDriverRunpath. */
     static const char *const cuda_paths[] = {
-        "/run/opengl-driver/lib/libcuda.so.1",
         "libcuda.so.1",
+        "/run/opengl-driver/lib/libcuda.so.1",
         "libcuda.so",
         NULL
     };
     static const char *const nvenc_paths[] = {
-        "/run/opengl-driver/lib/libnvidia-encode.so.1",
         "libnvidia-encode.so.1",
+        "/run/opengl-driver/lib/libnvidia-encode.so.1",
         "libnvidia-encode.so",
         NULL
     };
@@ -82,6 +90,9 @@ static int ensure_loaded(void) {
 
     f_cuInit = (p_cuInit)dlsym(libcuda, "cuInit");
     f_cuDeviceGet = (p_cuDeviceGet)dlsym(libcuda, "cuDeviceGet");
+    f_cuDeviceGetCount = (p_cuDeviceGetCount)dlsym(libcuda, "cuDeviceGetCount");
+    f_cuDeviceGetPCIBusId = (p_cuDeviceGetPCIBusId)dlsym(libcuda, "cuDeviceGetPCIBusId");
+    f_cuDeviceGetByPCIBusId = (p_cuDeviceGetByPCIBusId)dlsym(libcuda, "cuDeviceGetByPCIBusId");
     f_cuCtxCreate = (p_cuCtxCreate)dlsym(libcuda, "cuCtxCreate_v2");
     f_cuCtxDestroy = (p_cuCtxDestroy)dlsym(libcuda, "cuCtxDestroy_v2");
     f_cuCtxPushCurrent = (p_cuCtxPushCurrent)dlsym(libcuda, "cuCtxPushCurrent_v2");
@@ -154,7 +165,116 @@ int nexa_nvenc_available(void) {
     return ensure_loaded() == 0 ? 1 : 0;
 }
 
-/* codec: 1 = H264, 2 = HEVC. yuv444: 0 or 1. mode: 0 = Office, 1 = Balanced, 2 = Game. */
+typedef struct CudaDevEntry {
+    CUdevice dev;
+    char pci[32];
+} CudaDevEntry;
+
+static int cmp_cuda_dev_pci(const void *a, const void *b) {
+    const CudaDevEntry *ea = (const CudaDevEntry *)a;
+    const CudaDevEntry *eb = (const CudaDevEntry *)b;
+    return strcmp(ea->pci, eb->pci);
+}
+
+static NexaNvenc *open_on_cuda_device(
+    CUdevice dev,
+    const char *pci_id,
+    int codec,
+    int yuv444,
+    int mode,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    uint32_t bitrate_bps,
+    int *out_rfi,
+    int *out_status,
+    char *out_pci_buf,
+    size_t out_pci_cap
+);
+
+/* codec: 1 = H264, 2 = HEVC. yuv444: 0 or 1. mode: 0 = Office, 1 = Balanced, 2 = Game.
+ * If preferred_pci is non-empty and strict_pci != 0, only that CUDA device is tried.
+ * If strict_pci == 0, tries preferred_pci first (when given), then all CUDA devices sorted
+ * by PCI bus ID so multi-GPU & Optimus/llvmpipe hosts reliably find an NVENC-capable GPU. */
+NexaNvenc *nexa_nvenc_open_pci(
+    const char *preferred_pci,
+    int strict_pci,
+    int codec,
+    int yuv444,
+    int mode,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    uint32_t bitrate_bps,
+    int *out_rfi,
+    int *out_status,
+    char *out_pci_buf,
+    size_t out_pci_cap
+) {
+    if (out_rfi) *out_rfi = 0;
+    if (out_status) *out_status = -1;
+    if (out_pci_buf && out_pci_cap > 0) out_pci_buf[0] = '\0';
+    if (ensure_loaded() != 0) return NULL;
+    if (codec != 1 && codec != 2) return NULL;
+    if (width < 64 || height < 64 || width > 16384 || height > 16384 || fps == 0 || bitrate_bps == 0) {
+        return NULL;
+    }
+
+    if (preferred_pci && preferred_pci[0] != '\0' && f_cuDeviceGetByPCIBusId) {
+        CUdevice dev = 0;
+        if (f_cuDeviceGetByPCIBusId(&dev, preferred_pci) == CUDA_SUCCESS) {
+            char resolved_pci[32] = {0};
+            if (f_cuDeviceGetPCIBusId) {
+                f_cuDeviceGetPCIBusId(resolved_pci, (int)sizeof(resolved_pci), dev);
+            }
+            const char *id_str = resolved_pci[0] ? resolved_pci : preferred_pci;
+            NexaNvenc *s = open_on_cuda_device(
+                dev, id_str, codec, yuv444, mode, width, height, fps, bitrate_bps,
+                out_rfi, out_status, out_pci_buf, out_pci_cap
+            );
+            if (s || strict_pci) return s;
+        } else if (strict_pci) {
+            return NULL;
+        }
+    } else if (strict_pci) {
+        return NULL;
+    }
+
+    int count = 0;
+    if (!f_cuDeviceGetCount || f_cuDeviceGetCount(&count) != CUDA_SUCCESS || count <= 0) {
+        CUdevice dev = 0;
+        if (f_cuDeviceGet(&dev, 0) != CUDA_SUCCESS) return NULL;
+        return open_on_cuda_device(
+            dev, "", codec, yuv444, mode, width, height, fps, bitrate_bps,
+            out_rfi, out_status, out_pci_buf, out_pci_cap
+        );
+    }
+    if (count > 16) count = 16;
+    CudaDevEntry devs[16];
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        CUdevice d = 0;
+        if (f_cuDeviceGet(&d, i) != CUDA_SUCCESS) continue;
+        devs[n].dev = d;
+        devs[n].pci[0] = '\0';
+        if (f_cuDeviceGetPCIBusId) {
+            f_cuDeviceGetPCIBusId(devs[n].pci, (int)sizeof(devs[n].pci), d);
+        }
+        n++;
+    }
+    if (n > 1) {
+        qsort(devs, (size_t)n, sizeof(CudaDevEntry), cmp_cuda_dev_pci);
+    }
+    for (int i = 0; i < n; i++) {
+        NexaNvenc *s = open_on_cuda_device(
+            devs[i].dev, devs[i].pci, codec, yuv444, mode, width, height, fps, bitrate_bps,
+            out_rfi, out_status, out_pci_buf, out_pci_cap
+        );
+        if (s) return s;
+    }
+    return NULL;
+}
+
 NexaNvenc *nexa_nvenc_open(
     int codec,
     int yuv444,
@@ -166,20 +286,36 @@ NexaNvenc *nexa_nvenc_open(
     int *out_rfi,
     int *out_status
 ) {
-    if (out_rfi) *out_rfi = 0;
-    if (out_status) *out_status = -1;
-    if (ensure_loaded() != 0) return NULL;
+    return nexa_nvenc_open_pci(
+        NULL, 0, codec, yuv444, mode, width, height, fps, bitrate_bps,
+        out_rfi, out_status, NULL, 0
+    );
+}
 
+static NexaNvenc *open_on_cuda_device(
+    CUdevice dev,
+    const char *pci_id,
+    int codec,
+    int yuv444,
+    int mode,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    uint32_t bitrate_bps,
+    int *out_rfi,
+    int *out_status,
+    char *out_pci_buf,
+    size_t out_pci_cap
+) {
     GUID codec_guid = (codec == 2) ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
-    if (codec != 1 && codec != 2) return NULL;
-    if (width < 64 || height < 64 || fps == 0 || bitrate_bps == 0) return NULL;
     width &= ~1u;
     height &= ~1u;
 
-    CUdevice dev = 0;
-    if (f_cuDeviceGet(&dev, 0) != CUDA_SUCCESS) return NULL;
     CUcontext ctx = NULL;
     if (f_cuCtxCreate(&ctx, 0, dev) != CUDA_SUCCESS) return NULL;
+    if (out_pci_buf && out_pci_cap > 0 && pci_id) {
+        snprintf(out_pci_buf, out_pci_cap, "%s", pci_id);
+    }
 
     NexaNvenc *s = (NexaNvenc *)calloc(1, sizeof(NexaNvenc));
     if (!s) {
@@ -382,17 +518,20 @@ int nexa_nvenc_encode_bgra(
     int *out_key
 ) {
     if (!s || !bgra || !out_buf || !out_len || !out_key) return -1;
+    if (stride < s->width * 4u) return -2;
     *out_len = 0;
     *out_key = 0;
 
     if (f_cuCtxPushCurrent(s->cu_ctx) != CUDA_SUCCESS) return -10;
 
+    /* Force full-frame upload on first frame or on IDR/recovery so GPU surface never
+     * retains stale pixels after dropped damage or reference invalidation. */
     uint32_t copy_y = 0;
     uint32_t copy_h = s->height;
-    if (s->has_uploaded_full && dirty_h > 0 && dirty_y < s->height) {
+    if (s->has_uploaded_full && !force_idr && dirty_h > 0 && dirty_y < s->height) {
         copy_y = dirty_y;
         copy_h = dirty_h;
-        if (copy_y + copy_h > s->height) copy_h = s->height - copy_y;
+        if (copy_y > s->height - copy_h) copy_h = s->height - copy_y;
     }
 
     CUDA_MEMCPY2D cp;

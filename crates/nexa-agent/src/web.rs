@@ -175,8 +175,9 @@ impl WebHost for AgentWeb {
         let (code_asks, allow_terminal) = self.shared.upgrade().map_or((false, false), |s| {
             (
                 s.host.policy.code_asks,
-                s.allow_browser_terminal
-                    .load(std::sync::atomic::Ordering::Relaxed),
+                s.host.policy.allow_terminal
+                    && s.allow_browser_terminal
+                        .load(std::sync::atomic::Ordering::Relaxed),
             )
         });
         if r.auth == BrowserAuth::Password || (r.auth == BrowserAuth::Code && !code_asks) {

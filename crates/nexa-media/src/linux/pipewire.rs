@@ -19,12 +19,10 @@ use crate::{
     CaptureConfig, CaptureEvent, CapturedFrame, Capturer, CursorImage, CursorSample, CursorSource,
     DisplayMode, MediaError, NativeImage, Rect, Result,
     fanout::{Fanout, Feed, Source, Update},
+    frame::{BgraFrame, FrameBuf, FramePool},
 };
 
-use super::{
-    mutter::{LinuxDesktopSession, StreamTarget},
-    nvenc::BgraFrame,
-};
+use super::mutter::{LinuxDesktopSession, StreamTarget};
 
 #[derive(Clone, Default)]
 pub struct SharedCursor {
@@ -95,6 +93,7 @@ impl CursorSource for LinuxCursorSource {
 
 #[derive(Clone)]
 struct CapturedPicture {
+    seq: u64,
     frame: Arc<BgraFrame>,
     captured_at: Instant,
     dirty: Vec<Rect>,
@@ -125,10 +124,11 @@ impl PwSource {
         let info = target.clone();
 
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+        let pw_fd = target.pipewire_fd.clone();
         let thread = thread::Builder::new()
             .name(format!("pw-vid-{node_id}"))
             .spawn(move || {
-                run_video_loop(node_id, tx, quit_rx, stop_bg, cursor_hub, ready_tx);
+                run_video_loop(node_id, pw_fd, tx, quit_rx, stop_bg, cursor_hub, ready_tx);
             })
             .map_err(|e| MediaError::Other(format!("spawn pw-vid: {e}")))?;
 
@@ -214,7 +214,8 @@ impl LinuxCaptureHub {
             feed,
             config,
             last_size: init_size,
-            accum_dirty: Vec::new(),
+            last_seq: 0,
+            last_cursor_rect: None,
         }))
     }
 }
@@ -223,8 +224,79 @@ pub struct LinuxCapturer {
     feed: Feed<PwSource>,
     config: CaptureConfig,
     last_size: (u32, u32),
-    /// Per-stream accumulated damage rects (never lost when frames are skipped).
-    accum_dirty: Vec<Rect>,
+    /// Last delivered picture sequence number (`0` before the first frame).
+    last_seq: u64,
+    /// Per-Feed last software-blended cursor rectangle (for erasing old cursor on move).
+    last_cursor_rect: Option<Rect>,
+}
+
+/// Computes the clamped cursor rectangle on a `frame_w × frame_h` surface.
+fn cursor_rect(cx: f64, cy: f64, img: &CursorImage, frame_w: u32, frame_h: u32) -> Option<Rect> {
+    let x0 = (cx - img.hot_x).floor() as i64;
+    let y0 = (cy - img.hot_y).floor() as i64;
+    let x1 = x0 + i64::from(img.width);
+    let y1 = y0 + i64::from(img.height);
+    let cx0 = x0.clamp(0, i64::from(frame_w)) as u32;
+    let cy0 = y0.clamp(0, i64::from(frame_h)) as u32;
+    let cx1 = x1.clamp(0, i64::from(frame_w)) as u32;
+    let cy1 = y1.clamp(0, i64::from(frame_h)) as u32;
+    if cx1 > cx0 && cy1 > cy0 {
+        Some(Rect {
+            x: cx0,
+            y: cy0,
+            w: cx1 - cx0,
+            h: cy1 - cy0,
+        })
+    } else {
+        None
+    }
+}
+
+/// Three-way sequence damage rule (prevents stale pixels on dropped frames while keeping
+/// pointer-only updates scoped to old + new cursor rects):
+/// - `last_seq == 0 || seq > last_seq + 1`: full frame dirty (`Vec::new()`).
+/// - `seq == last_seq` (pointer-only reuse): dirty = `[last_cursor_rect, cur_cursor_rect]` only.
+/// - `seq == last_seq + 1` (contiguous): `pic_dirty` (+ old/new cursor rects when `pic_dirty` non-empty).
+fn compute_dirty_rects(
+    last_seq: u64,
+    seq: u64,
+    pic_dirty: &[Rect],
+    show_cursor: bool,
+    last_cursor: Option<Rect>,
+    cur_cursor: Option<Rect>,
+) -> Option<Vec<Rect>> {
+    if last_seq == 0 || seq > last_seq.saturating_add(1) {
+        return Some(Vec::new()); // empty = full frame dirty
+    }
+    if seq == last_seq {
+        // Pointer-only update reusing the same frame: upload only old + new cursor rects.
+        let mut rects = Vec::with_capacity(2);
+        if let Some(r) = last_cursor {
+            rects.push(r);
+        }
+        if let Some(r) = cur_cursor {
+            rects.push(r);
+        }
+        if rects.is_empty() {
+            return None; // nothing changed on screen
+        }
+        return Some(rects);
+    }
+    // Contiguous frame (`seq == last_seq + 1`): empty `pic_dirty` already means full frame.
+    if pic_dirty.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut rects = Vec::with_capacity(pic_dirty.len() + 2);
+    rects.extend_from_slice(pic_dirty);
+    if show_cursor {
+        if let Some(r) = last_cursor {
+            rects.push(r);
+        }
+        if let Some(r) = cur_cursor {
+            rects.push(r);
+        }
+    }
+    Some(rects)
 }
 
 impl Capturer for LinuxCapturer {
@@ -242,7 +314,8 @@ impl Capturer for LinuxCapturer {
         let sz = (pic.frame.width, pic.frame.height);
         if self.last_size != (0, 0) && sz != self.last_size {
             self.last_size = sz;
-            self.accum_dirty.clear();
+            self.last_seq = 0;
+            self.last_cursor_rect = None;
             return Ok(CaptureEvent::ModeChanged(DisplayMode {
                 width: sz.0,
                 height: sz.1,
@@ -251,12 +324,27 @@ impl Capturer for LinuxCapturer {
         }
         self.last_size = sz;
 
-        let mut dirty = std::mem::take(&mut self.accum_dirty);
-        if pic.dirty.is_empty() {
-            dirty.clear(); // empty = full frame dirty
+        let cur_cursor_rect = if self.config.show_cursor
+            && pic.cursor.visible
+            && let (Some((cx, cy)), Some(img)) = (pic.cursor.position, &pic.cursor.image)
+        {
+            cursor_rect(cx, cy, img, sz.0, sz.1)
         } else {
-            dirty.extend_from_slice(&pic.dirty);
-        }
+            None
+        };
+
+        let Some(dirty) = compute_dirty_rects(
+            self.last_seq,
+            pic.seq,
+            &pic.dirty,
+            self.config.show_cursor,
+            self.last_cursor_rect,
+            cur_cursor_rect,
+        ) else {
+            return Ok(CaptureEvent::Idle);
+        };
+        self.last_seq = pic.seq;
+        self.last_cursor_rect = cur_cursor_rect;
 
         let frame = if self.config.show_cursor
             && pic.cursor.visible
@@ -322,6 +410,7 @@ struct NegotiatedFormat {
 
 fn run_video_loop(
     node_id: u32,
+    pw_fd: Option<Arc<std::os::fd::OwnedFd>>,
     tx: SyncSender<PwEvent>,
     quit_rx: pipewire::channel::Receiver<()>,
     stop: Arc<AtomicBool>,
@@ -337,7 +426,18 @@ fn run_video_loop(
         let _ = ready.send(Err(MediaError::Other("pw Context::new failed".into())));
         return;
     };
-    let Ok(core) = context.connect(None) else {
+    let core = if let Some(ref fd) = pw_fd {
+        match fd.try_clone() {
+            Ok(dup_fd) => context.connect_fd(dup_fd, None),
+            Err(e) => {
+                let _ = ready.send(Err(MediaError::Other(format!("dup PipeWire fd: {e}"))));
+                return;
+            }
+        }
+    } else {
+        context.connect(None)
+    };
+    let Ok(core) = core else {
         let _ = ready.send(Err(MediaError::Other("pw Context::connect failed".into())));
         return;
     };
@@ -354,6 +454,8 @@ fn run_video_loop(
     };
 
     let epoch = Arc::new(AtomicU64::new(1));
+    let pic_seq = Arc::new(AtomicU64::new(1));
+    let frame_pool = FramePool::default();
     let fmt_state = Arc::new(Mutex::new(NegotiatedFormat::default()));
     let fmt_param = Arc::clone(&fmt_state);
     let tx_state = tx.clone();
@@ -553,10 +655,14 @@ fn run_video_loop(
                 return;
             }
 
-            let mut pixels: Option<Vec<u8>> = None;
-            if !d0.data.is_null() && offset + size <= d0.maxsize as usize {
+            let mut pixels: Option<FrameBuf> = None;
+            let end_off = offset.checked_add(size);
+            if !d0.data.is_null()
+                && let Some(end) = end_off
+                && end <= d0.maxsize as usize
+            {
                 let src = unsafe { std::slice::from_raw_parts((d0.data as *const u8).add(offset), size) };
-                let mut v = src.to_vec();
+                let mut v = frame_pool.copy_from_slice(src);
                 if fmt.2 {
                     // Convert RGBx/RGBA -> BGRA in place for NVENC ARGB input.
                     for px in v.chunks_exact_mut(4) {
@@ -564,11 +670,14 @@ fn run_video_loop(
                     }
                 }
                 pixels = Some(v);
-            } else if d0.type_ == libspa::sys::SPA_DATA_DmaBuf || d0.type_ == libspa::sys::SPA_DATA_MemFd {
-                // Fallback mmap of linear DMA-BUF / MemFd fd if PipeWire didn't auto-map it.
+            } else if d0.type_ == libspa::sys::SPA_DATA_MemFd {
+                // Fallback mmap of linear MemFd if PipeWire didn't auto-map it.
+                // Never blindly mmap DmaBuf (may be tiled/unsynced without sync timeline).
                 let fd = d0.fd as libc::c_int;
-                let map_len = offset + size;
-                if fd >= 0 && map_len > 0 {
+                if fd >= 0
+                    && let Some(map_len) = end_off
+                    && map_len > 0
+                {
                     unsafe {
                         let ptr = libc::mmap(
                             std::ptr::null_mut(),
@@ -583,7 +692,7 @@ fn run_video_loop(
                                 (ptr as *const u8).add(offset),
                                 size,
                             );
-                            let mut v = src.to_vec();
+                            let mut v = frame_pool.copy_from_slice(src);
                             libc::munmap(ptr, map_len);
                             if fmt.2 {
                                 for px in v.chunks_exact_mut(4) {
@@ -598,10 +707,16 @@ fn run_video_loop(
 
             // `pw_buf` drops at the end of this scope -> immediately returned to PipeWire!
             if let Some(data) = pixels {
-                let needed = (fmt.1 as usize) * (stride as usize);
-                if data.len() >= needed {
+                if let Some(needed) = (fmt.1 as usize).checked_mul(stride as usize)
+                    && stride >= fmt.0.saturating_mul(4)
+                    && data.len() >= needed
+                {
                     let content_epoch = epoch.fetch_add(1, Relaxed);
+                    // Increment `seq` before `try_send` so a dropped frame leaves a gap
+                    // (`pic.seq > last_seq + 1`), forcing full-frame upload on the next frame.
+                    let seq = pic_seq.fetch_add(1, Relaxed);
                     let pic = CapturedPicture {
+                        seq,
                         frame: Arc::new(BgraFrame {
                             width: fmt.0,
                             height: fmt.1,
@@ -729,4 +844,39 @@ fn build_video_format_pod() -> Vec<u8> {
     .expect("serialize SPA video format pod")
     .0
     .into_inner()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_way_seq_damage_handles_drop_pointer_and_contiguous() {
+        let r_pic = Rect { x: 10, y: 20, w: 50, h: 40 };
+        let r_old = Rect { x: 100, y: 100, w: 24, h: 24 };
+        let r_new = Rect { x: 140, y: 120, w: 24, h: 24 };
+
+        // First frame -> full frame dirty (empty vec).
+        assert_eq!(
+            compute_dirty_rects(0, 1, &[r_pic], true, None, Some(r_new)),
+            Some(Vec::new())
+        );
+        // Contiguous frame -> pic dirty + old/new cursor rects.
+        assert_eq!(
+            compute_dirty_rects(1, 2, &[r_pic], true, Some(r_old), Some(r_new)),
+            Some(vec![r_pic, r_old, r_new])
+        );
+        // Dropped frame (seq jumped from 2 to 4) -> full frame dirty.
+        assert_eq!(
+            compute_dirty_rects(2, 4, &[r_pic], true, Some(r_old), Some(r_new)),
+            Some(Vec::new())
+        );
+        // Pointer-only update (seq == last_seq) -> ONLY old + new cursor rects, never full frame!
+        assert_eq!(
+            compute_dirty_rects(4, 4, &[r_pic], true, Some(r_old), Some(r_new)),
+            Some(vec![r_old, r_new])
+        );
+        // Pointer-only update with no cursor rects -> None (skip frame).
+        assert_eq!(compute_dirty_rects(4, 4, &[r_pic], false, None, None), None);
+    }
 }

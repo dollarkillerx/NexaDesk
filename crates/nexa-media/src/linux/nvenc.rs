@@ -5,19 +5,21 @@
 //! and HEVC 4:4:4 with hardware RGB->YUV conversion, dirty-row partial CUDA upload,
 //! dynamic bitrate reconfiguration, and `NvEncInvalidateRefFrames` (RFI).
 
-use std::ffi::c_void;
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::OnceLock;
 
 use nexa_wire::control::{Caps, Chroma, Codec, CodecCap, Mode};
 
 use crate::{
     CapturedFrame, CpuFrame, EncodeOpts, EncodedMeta, Encoder, EncoderCaps, EncoderConfig,
-    FrameId, MediaError, NativeImage, Recovery, Result,
+    FrameId, MediaError, NativeImage, Recovery, Result, frame::BgraFrame,
 };
 
 unsafe extern "C" {
     fn nexa_nvenc_available() -> i32;
-    fn nexa_nvenc_open(
+    fn nexa_nvenc_open_pci(
+        preferred_pci: *const c_char,
+        strict_pci: i32,
         codec: i32,
         yuv444: i32,
         mode: i32,
@@ -27,6 +29,8 @@ unsafe extern "C" {
         bitrate_bps: u32,
         out_rfi: *mut i32,
         out_status: *mut i32,
+        out_pci_buf: *mut c_char,
+        out_pci_cap: usize,
     ) -> *mut c_void;
     fn nexa_nvenc_encode_bgra(
         s: *mut c_void,
@@ -46,22 +50,12 @@ unsafe extern "C" {
     fn nexa_nvenc_close(s: *mut c_void);
 }
 
-/// A refcounted BGRA/BGRx desktop surface copied out of PipeWire before returning `pw_buffer`.
-#[derive(Clone)]
-pub struct BgraFrame {
-    pub width: u32,
-    pub height: u32,
-    pub stride: u32,
-    /// Monotonic counter incremented only on genuinely new desktop content (not repeats).
-    pub content_epoch: u64,
-    pub data: Vec<u8>,
-}
-
 /// Initial bitstream scratch buffer (4 MiB, enough for 4K 4:4:4 IDR).
 const INITIAL_BS_CAP: usize = 4 * 1024 * 1024;
 
 pub struct NvencEncoder {
     handle: *mut c_void,
+    pci_bus_id: String,
     width: u32,
     height: u32,
     caps: EncoderCaps,
@@ -86,12 +80,64 @@ impl Drop for NvencEncoder {
     }
 }
 
+/// Reads the first DRM render node's PCI slot address (`/sys/class/drm/renderD*/device/uevent`).
+pub fn primary_drm_render_pci() -> Option<String> {
+    let mut nodes: Vec<_> = std::fs::read_dir("/sys/class/drm")
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("renderD"))
+        })
+        .collect();
+    nodes.sort_by_key(|e| e.file_name());
+    for entry in nodes {
+        let uevent = entry.path().join("device/uevent");
+        if let Ok(text) = std::fs::read_to_string(uevent) {
+            for line in text.lines() {
+                if let Some(slot) = line.strip_prefix("PCI_SLOT_NAME=") {
+                    let s = slot.trim();
+                    if !s.is_empty() {
+                        return Some(s.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 impl NvencEncoder {
     pub fn available() -> bool {
         unsafe { nexa_nvenc_available() != 0 }
     }
 
+    pub fn pci_bus_id(&self) -> &str {
+        &self.pci_bus_id
+    }
+
     pub fn new(config: EncoderConfig) -> Result<Self> {
+        let explicit = std::env::var("NEXA_NVENC_PCI")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(pci) = explicit {
+            return Self::new_on_pci(config, Some(&pci), true);
+        }
+        let preferred = primary_drm_render_pci();
+        Self::new_on_pci(config, preferred.as_deref(), false)
+    }
+
+    /// Opens NVENC on `preferred_pci`. When `strict_pci` is true (required for DMA-BUF
+    /// zero-copy), fails if that exact GPU cannot open NVENC; when false (MemFd path on
+    /// Optimus/llvmpipe hosts), falls back to the first NVENC-capable CUDA device sorted
+    /// by PCI bus ID.
+    pub fn new_on_pci(
+        config: EncoderConfig,
+        preferred_pci: Option<&str>,
+        strict_pci: bool,
+    ) -> Result<Self> {
         if !Self::available() {
             return Err(MediaError::Unsupported("NVENC driver/CUDA not available"));
         }
@@ -111,10 +157,18 @@ impl NvencEncoder {
         let fps = config.fps.max(1);
         let bitrate = config.bitrate_bps.max(100_000);
 
+        let c_pci = preferred_pci.and_then(|s| CString::new(s).ok());
+        let pci_ptr = c_pci
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr());
+
         let mut rfi = 0i32;
         let mut status = 0i32;
+        let mut out_pci = [0 as c_char; 32];
         let handle = unsafe {
-            nexa_nvenc_open(
+            nexa_nvenc_open_pci(
+                pci_ptr,
+                i32::from(strict_pci),
                 codec_id,
                 yuv444,
                 mode_id,
@@ -124,16 +178,22 @@ impl NvencEncoder {
                 bitrate,
                 &mut rfi,
                 &mut status,
+                out_pci.as_mut_ptr(),
+                out_pci.len(),
             )
         };
         if handle.is_null() {
             return Err(MediaError::Os {
-                what: "nexa_nvenc_open",
+                what: "nexa_nvenc_open_pci",
                 status,
             });
         }
+        let pci_bus_id = unsafe { CStr::from_ptr(out_pci.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
         Ok(Self {
             handle,
+            pci_bus_id,
             width,
             height,
             caps: EncoderCaps {
@@ -282,6 +342,12 @@ impl Encoder for NvencEncoder {
         };
 
         let force_idr = i32::from(opts.force_key || self.force_idr);
+        // Force full-frame upload on IDR or RFI recovery so GPU surface is always clean.
+        let (dirty_y, dirty_h) = if force_idr != 0 || self.recovery_pending {
+            (0, self.height)
+        } else {
+            (dirty_y, dirty_h)
+        };
         let mut out_len = 0u32;
         let mut out_key = 0i32;
 
@@ -364,13 +430,13 @@ pub fn probe_caps() -> Caps {
             let mut any_rfi = false;
             if NvencEncoder::available() {
                 let sample = CapturedFrame {
-                    image: NativeImage::Bgra(std::sync::Arc::new(BgraFrame {
-                        width: 256,
-                        height: 256,
-                        stride: 256 * 4,
-                        content_epoch: 1,
-                        data: vec![0x80; 256 * 256 * 4],
-                    })),
+                    image: NativeImage::Bgra(std::sync::Arc::new(BgraFrame::from_vec(
+                        256,
+                        256,
+                        256 * 4,
+                        1,
+                        vec![0x80; 256 * 256 * 4],
+                    ))),
                     captured_at: std::time::Instant::now(),
                     dirty: Vec::new(),
                 };
