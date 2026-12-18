@@ -5,11 +5,19 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Pure-Rust Wayland `ext-data-control-v1` clipboard for tiling compositors
+# (Hyprland / Sway / Niri / COSMIC). Enabled only in `nexa-agent` on Linux.
+linux-wayland = ["dep:wayland-client", "dep:wayland-protocols"]
+
 [dependencies]
 bytes.workspace = true
 thiserror.workspace = true
 prost = "0.14"
 sha2 = "0.10"
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -17,6 +25,7 @@ objc2-app-kit = "0.3"
 objc2-foundation = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
 
 [target.'cfg(windows)'.dependencies]

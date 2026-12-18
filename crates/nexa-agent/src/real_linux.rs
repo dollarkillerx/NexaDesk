@@ -58,11 +58,13 @@ impl RealPlatform {
         let eis_available = Arc::new(AtomicBool::new(false));
         let eis_regions = Arc::new(Mutex::new(Vec::new()));
 
-        // Probe EIS availability up front for MutterDirect (zero dialogs) so `input_available()`
-        // reflects real compositor state at handshake Accept time. For PortalBroker we also probe
-        // once a session is started, or defer EIS probe until connect if portal requires consent.
-        if broker.kind() == nexa_media::linux::BrokerKind::MutterDirect
-            && let Ok(fd) = broker.connect_eis()
+        // Probe EIS availability up front for non-interactive brokers (MutterDirect / ExtWayland)
+        // so `input_available()` reflects real compositor state at handshake Accept time.
+        if matches!(
+            broker.kind(),
+            nexa_media::linux::BrokerKind::MutterDirect
+                | nexa_media::linux::BrokerKind::ExtWayland
+        ) && let Ok(fd) = broker.connect_eis()
             && let Ok(mut inj) = Injector::from_eis_fd(fd)
         {
             let ready = inj.is_ready();
@@ -308,6 +310,10 @@ impl Platform for RealPlatform {
                 LinuxClipboard::new_portal(conn, session_path)
                     .map_err(|e| format!("Portal clipboard: {e}"))?
             }
+            ClipboardChannel::ExtDataControl { wayland_display } => {
+                LinuxClipboard::new_ext_data_control(wayland_display)
+                    .map_err(|e| format!("ext-data-control clipboard: {e}"))?
+            }
             ClipboardChannel::None => {
                 return Err("RemoteDesktop clipboard is not enabled by this session broker".into());
             }
@@ -476,5 +482,173 @@ mod tests {
             !caps.encode.is_empty(),
             "expected NVENC hardware encode capabilities on RTX host"
         );
+    }
+
+    /// Live `ExtWaylandBroker` end-to-end smoke test against any Wayland compositor
+    /// supporting `ext-image-copy-capture-v1` + `ext-data-control-v1` (e.g. headless Sway 1.12,
+    /// Hyprland, Niri, COSMIC, LabWC).
+    ///
+    /// Verifies:
+    /// 1. `probe_ext_wayland()` detects capture + data-control globals.
+    /// 2. `ExtWaylandBroker::displays()` enumerates the live `wl_output`.
+    /// 3. `LinuxCaptureHub` captures a real frame via `ext-image-copy-capture-v1`.
+    /// 4. `EncoderRegistry` (`create_encoder`) encodes that live captured frame.
+    /// 5. `ext-data-control-v1` clipboard round-trips viewer->host (`wl-paste`),
+    ///    host->viewer (`wl-copy`), and suppresses `x-kde-passwordManagerHint`.
+    #[test]
+    #[ignore]
+    fn live_ext_wayland_sway_capture_and_clipboard() {
+        use nexa_media::linux::{ExtWaylandBroker, probe_ext_wayland};
+        use nexa_media::{CaptureConfig, CaptureEvent, EncodeOpts, EncoderConfig, NativeImage};
+        use nexa_wire::control::{Chroma, Codec, Mode};
+        use std::time::Duration;
+
+        let display = std::env::var("WAYLAND_DISPLAY").expect("WAYLAND_DISPLAY must be set");
+        let probe = probe_ext_wayland(Some(&display));
+        eprintln!("[live-ext] probe={probe:?}");
+        assert!(probe.capture_available(), "ext-image-copy-capture-v1 unavailable");
+        assert!(probe.has_data_control, "ext-data-control-v1 unavailable");
+
+        let broker = ExtWaylandBroker::with_display(Some(display.clone()))
+            .expect("ExtWaylandBroker::with_display");
+        let plat = RealPlatform::from_broker(broker);
+        assert!(
+            !plat.input_available() || std::env::var_os("LIBEI_SOCKET").is_some(),
+            "input_available() must stay honest when LIBEI_SOCKET is unset"
+        );
+
+        let displays = plat.displays().expect("displays()");
+        eprintln!("[live-ext] displays={displays:?}");
+        assert!(!displays.is_empty(), "expected at least one wl_output");
+        let first = &displays[0];
+
+        // Capture a real frame through `ext-image-copy-capture-v1` -> `Fanout` -> `LinuxCapturer`.
+        let mut cap = plat
+            .capturer(CaptureConfig {
+                display: first.display_id,
+                width: first.size_pixels.0,
+                height: first.size_pixels.1,
+                fps: 30,
+                show_cursor: true,
+                chroma: Chroma::Yuv420,
+            })
+            .expect("open ext-wayland capturer");
+        let frame = match cap.next(Duration::from_secs(5)).expect("capture next") {
+            CaptureEvent::Frame(f) => f,
+            CaptureEvent::Idle => panic!("expected CaptureEvent::Frame, got Idle"),
+            CaptureEvent::ModeChanged(m) => panic!("expected Frame, got ModeChanged({m:?})"),
+            CaptureEvent::AccessLost => panic!("expected Frame, got AccessLost"),
+        };
+        let (fw, fh) = match &frame.image {
+            NativeImage::Bgra(b) => (b.width, b.height),
+            NativeImage::Gpu(g) => (g.width(), g.height()),
+            NativeImage::Cpu(c) => (c.width, c.height),
+        };
+        eprintln!("[live-ext] captured frame {fw}x{fh} dirty={:?}", frame.dirty);
+        assert_eq!(fw, first.size_pixels.0);
+        assert_eq!(fh, first.size_pixels.1);
+
+        // Encode the captured frame via the active EncoderRegistry backend.
+        let mut enc = plat
+            .encoder(EncoderConfig {
+                codec: Codec::H264,
+                chroma: Chroma::Yuv420,
+                mode: Mode::default(),
+                width: fw,
+                height: fh,
+                fps: 30,
+                bitrate_bps: 4_000_000,
+            })
+            .expect("create_encoder");
+        let mut encoded_bytes = Vec::new();
+        let meta = enc
+            .encode(
+                &frame,
+                1,
+                EncodeOpts { force_key: true },
+                &mut encoded_bytes,
+            )
+            .expect("encode live ext-wayland frame");
+        eprintln!(
+            "[live-ext] encoded IDR {} bytes (key={}, hw={})",
+            encoded_bytes.len(),
+            meta.key,
+            enc.caps().hardware
+        );
+        assert!(meta.key && !encoded_bytes.is_empty());
+
+        // Bidirectional `ext-data-control-v1` clipboard verification.
+        let mut clip = plat.clipboard().expect("ext-data-control clipboard");
+        let viewer_msg = "ext-wayland-viewer-to-host";
+        clip.write_promise(
+            (1, nexa_clip::DeviceId([0x42u8; 16])),
+            &[FormatInfo::of(ClipKind::Text, viewer_msg.as_bytes())],
+            &[(ClipKind::Text, Bytes::from_static(viewer_msg.as_bytes()))],
+        )
+        .expect("write_promise over ext-data-control");
+        std::thread::sleep(Duration::from_millis(100));
+
+        if let Ok(out) = std::process::Command::new("wl-paste")
+            .arg("--no-newline")
+            .output()
+        {
+            assert!(
+                out.status.success(),
+                "wl-paste failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let got = String::from_utf8_lossy(&out.stdout);
+            eprintln!("[live-ext] wl-paste got: {got:?}");
+            assert_eq!(got, viewer_msg);
+        }
+
+        // Host -> viewer direction via `wl-copy` -> `poll()`.
+        if let Ok(mut child) = std::process::Command::new("wl-copy")
+            .arg("--")
+            .arg("ext-wayland-host-to-viewer")
+            .spawn()
+        {
+            let mut got_local = None;
+            for _ in 0..40 {
+                if let Ok(Some(snap)) = clip.poll() {
+                    got_local = Some(snap);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let snap = got_local.expect("ext-data-control should deliver local wl-copy snapshot");
+            assert!(!snap.sensitive);
+            let text = snap
+                .data
+                .iter()
+                .find(|(k, _)| *k == ClipKind::Text)
+                .map(|(_, b)| String::from_utf8_lossy(b).into_owned());
+            eprintln!("[live-ext] host->viewer got: {text:?}");
+            assert_eq!(text.as_deref(), Some("ext-wayland-host-to-viewer"));
+        }
+
+        // Sensitive MIME suppression test: wl-copy advertising x-kde-passwordManagerHint
+        // must be flagged `sensitive = true` with zero payload bytes read!
+        if let Ok(mut child) = std::process::Command::new("wl-copy")
+            .args(["--type", "x-kde-passwordManagerHint", "--", "super-secret-pw"])
+            .spawn()
+        {
+            let mut got_sens = None;
+            for _ in 0..40 {
+                if let Ok(Some(snap)) = clip.poll() {
+                    got_sens = Some(snap);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let snap = got_sens.expect("sensitive selection should produce sensitive marker snapshot");
+            eprintln!("[live-ext] sensitive snapshot: sensitive={}, data_len={}", snap.sensitive, snap.data.len());
+            assert!(snap.sensitive);
+            assert!(snap.data.is_empty(), "must never read bytes from sensitive selection");
+        }
     }
 }

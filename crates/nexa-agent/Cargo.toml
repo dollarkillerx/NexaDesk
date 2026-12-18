@@ -36,6 +36,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nexa-media = { path = "../nexa-media", default-features = false, features = ["linux-desktop"] }
+nexa-clip = { path = "../nexa-clip", features = ["linux-wayland"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

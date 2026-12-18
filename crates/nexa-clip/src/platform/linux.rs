@@ -34,15 +34,15 @@ const MIME_TEXT_PLAIN: &str = "text/plain";
 const MIME_HTML: &str = "text/html";
 const MIME_PNG: &str = "image/png";
 const MIME_RTF: &str = "text/rtf";
-const MIME_OWNER: &str = "application/x-nexadesk-owner";
-const MIME_SYNTHETIC: &str = "application/x-nexadesk-synthetic";
+pub(crate) const MIME_OWNER: &str = "application/x-nexadesk-owner";
+pub(crate) const MIME_SYNTHETIC: &str = "application/x-nexadesk-synthetic";
 const MIME_SENSITIVE_MARKERS: &[&str] = &[
     "x-kde-passwordManagerHint",
     "application/x-nspasteboard-concealed",
     "x-gnome-privacy",
 ];
 
-const MAX_READ_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_READ_BYTES: usize = 32 * 1024 * 1024;
 
 /// Which D-Bus Selection protocol backs a [`LinuxClipboard`] instance.
 #[derive(Clone, Debug)]
@@ -54,27 +54,54 @@ pub enum SelectionTransport {
 }
 
 #[derive(Default)]
-struct ClipState {
+pub(crate) struct ClipState {
     /// Viewer-synced content we currently own and serve to local Linux apps.
-    owned: HashMap<ClipKind, Bytes>,
-    owned_gen: Option<Gen>,
+    pub(crate) owned: HashMap<ClipKind, Bytes>,
+    pub(crate) owned_gen: Option<Gen>,
     /// Dedicated synthetic text slot (for unmappable Unicode/CJK fallback).
     /// Kept separate from `owned` so it never overwrites viewer-synced clipboard state.
-    synthetic_text: Option<Bytes>,
+    pub(crate) synthetic_text: Option<Bytes>,
     /// Whether the currently advertised Linux selection serves `synthetic_text` rather than `owned`.
-    serving_synthetic: bool,
+    pub(crate) serving_synthetic: bool,
     /// Latest local Linux clipboard snapshot waiting to be drained by `poll()`.
-    pending_local: Option<LocalSnapshot>,
+    pub(crate) pending_local: Option<LocalSnapshot>,
     /// Last MIME types advertised by a non-NexaDesk local app.
-    remote_mimes: Vec<String>,
+    pub(crate) remote_mimes: Vec<String>,
     /// Incremented whenever a local Linux app completes reading our selection.
-    transfer_done_seq: u64,
+    pub(crate) transfer_done_seq: u64,
 }
 
-/// Shared-connection Linux Wayland clipboard backend (Mutter Selection or Portal Clipboard).
+enum ClipboardDriver {
+    Dbus {
+        conn: Connection,
+        transport: SelectionTransport,
+    },
+    #[cfg(feature = "linux-wayland")]
+    ExtDataControl(super::ext_data_control::ExtDataControlHandle),
+}
+
+impl ClipboardDriver {
+    fn set_selection(&self, mimes: Vec<String>) -> Result<()> {
+        match self {
+            Self::Dbus { conn, transport } => set_selection(conn, transport, mimes),
+            #[cfg(feature = "linux-wayland")]
+            Self::ExtDataControl(h) => h.set_selection(mimes),
+        }
+    }
+
+    fn read_mime(&self, mime: &str) -> Result<Vec<u8>> {
+        match self {
+            Self::Dbus { conn, transport } => read_selection_mime(conn, transport, mime),
+            #[cfg(feature = "linux-wayland")]
+            Self::ExtDataControl(h) => h.read_mime(mime),
+        }
+    }
+}
+
+/// Shared-connection Linux Wayland clipboard backend (Mutter Selection, Portal Clipboard,
+/// or pure-Rust `ext-data-control-v1`).
 pub struct LinuxClipboard {
-    conn: Connection,
-    transport: SelectionTransport,
+    driver: ClipboardDriver,
     state: Arc<Mutex<ClipState>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -93,6 +120,25 @@ impl LinuxClipboard {
         Self::with_transport(conn, SelectionTransport::Portal { session_path })
     }
 
+    /// Creates a pure-Rust Wayland `ext-data-control-v1` clipboard backend for modern
+    /// tiling/standalone Wayland compositors (Hyprland, Sway, Niri, COSMIC, LabWC).
+    #[cfg(feature = "linux-wayland")]
+    pub fn new_ext_data_control(wayland_display: Option<String>) -> Result<Self> {
+        let state = Arc::new(Mutex::new(ClipState::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (handle, thread) = super::ext_data_control::start_ext_data_control(
+            wayland_display,
+            Arc::clone(&state),
+            Arc::clone(&stop),
+        )?;
+        Ok(Self {
+            driver: ClipboardDriver::ExtDataControl(handle),
+            state,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
     fn with_transport(conn: Connection, transport: SelectionTransport) -> Result<Self> {
         let state = Arc::new(Mutex::new(ClipState::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -109,8 +155,7 @@ impl LinuxClipboard {
             .map_err(|_| ClipError::Busy)?;
 
         Ok(Self {
-            conn,
-            transport,
+            driver: ClipboardDriver::Dbus { conn, transport },
             state,
             stop,
             thread: Some(thread),
@@ -138,7 +183,7 @@ impl LinuxClipboard {
             MIME_OWNER.to_owned(),
             MIME_SYNTHETIC.to_owned(),
         ];
-        set_selection(&self.conn, &self.transport, mimes)
+        self.driver.set_selection(mimes)
     }
 
     /// Sequence counter bumped whenever a local app reads our advertised selection.
@@ -153,7 +198,17 @@ impl LinuxClipboard {
 impl Drop for LinuxClipboard {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
-        let _ = self.thread.take();
+        #[cfg(feature = "linux-wayland")]
+        if let ClipboardDriver::ExtDataControl(ref h) = self.driver {
+            h.stop();
+        }
+        if let Some(t) = self.thread.take() {
+            #[cfg(feature = "linux-wayland")]
+            if matches!(self.driver, ClipboardDriver::ExtDataControl(_)) {
+                let _ = t.join();
+            }
+            let _ = t;
+        }
     }
 }
 
@@ -171,7 +226,7 @@ impl ClipboardBackend for LinuxClipboard {
         let mut out = Vec::new();
         for kind in [ClipKind::Text, ClipKind::Html, ClipKind::Png] {
             if let Some(mime) = pick_mime(kind, &mimes)
-                && let Ok(bytes) = read_selection_mime(&self.conn, &self.transport, mime)
+                && let Ok(bytes) = self.driver.read_mime(mime)
             {
                 let canon = canonicalize(kind, bytes);
                 out.push(FormatInfo::of(kind, &canon));
@@ -191,7 +246,7 @@ impl ClipboardBackend for LinuxClipboard {
             return Err(ClipError::NotAvailable(kind));
         }
         let mime = pick_mime(kind, &mimes).ok_or(ClipError::NotAvailable(kind))?;
-        let bytes = read_selection_mime(&self.conn, &self.transport, mime)?;
+        let bytes = self.driver.read_mime(mime)?;
         Ok(canonicalize(kind, bytes))
     }
 
@@ -224,7 +279,7 @@ impl ClipboardBackend for LinuxClipboard {
             return Ok(());
         }
         mimes.push(MIME_OWNER.to_owned());
-        set_selection(&self.conn, &self.transport, mimes)
+        self.driver.set_selection(mimes)
     }
 }
 
@@ -236,7 +291,7 @@ pub fn is_sensitive_mimes(mimes: &[String]) -> bool {
     })
 }
 
-fn pick_mime(kind: ClipKind, mimes: &[String]) -> Option<&'static str> {
+pub(crate) fn pick_mime(kind: ClipKind, mimes: &[String]) -> Option<&'static str> {
     match kind {
         ClipKind::Text => {
             if mimes.iter().any(|m| m == MIME_TEXT) {
@@ -253,7 +308,7 @@ fn pick_mime(kind: ClipKind, mimes: &[String]) -> Option<&'static str> {
     }
 }
 
-fn canonicalize(kind: ClipKind, data: Vec<u8>) -> Vec<u8> {
+pub(crate) fn canonicalize(kind: ClipKind, data: Vec<u8>) -> Vec<u8> {
     if kind == ClipKind::Text {
         let s = String::from_utf8_lossy(&data);
         crate::format::normalize_newlines(&s, crate::format::LineEnding::Lf)
@@ -294,7 +349,7 @@ fn set_selection(conn: &Connection, transport: &SelectionTransport, mimes: Vec<S
     Ok(())
 }
 
-fn read_fd_bounded(mut file: std::fs::File, max_bytes: usize, timeout: std::time::Duration) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_fd_bounded(mut file: std::fs::File, max_bytes: usize, timeout: std::time::Duration) -> std::io::Result<Vec<u8>> {
     let deadline = std::time::Instant::now() + timeout;
     let mut out = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -325,7 +380,7 @@ fn read_fd_bounded(mut file: std::fs::File, max_bytes: usize, timeout: std::time
     }
 }
 
-fn write_fd_bounded(mut file: std::fs::File, data: &[u8], timeout: std::time::Duration) -> bool {
+pub(crate) fn write_fd_bounded(mut file: std::fs::File, data: &[u8], timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     let mut off = 0usize;
     while off < data.len() {
@@ -486,7 +541,7 @@ fn parse_is_self_from_opts(opts: &HashMap<String, OwnedValue>) -> bool {
     false
 }
 
-fn lookup_served_payload(state: &ClipState, mime: &str) -> Option<Bytes> {
+pub(crate) fn lookup_served_payload(state: &ClipState, mime: &str) -> Option<Bytes> {
     if state.serving_synthetic {
         return match mime {
             MIME_TEXT | MIME_TEXT_PLAIN => state.synthetic_text.clone(),

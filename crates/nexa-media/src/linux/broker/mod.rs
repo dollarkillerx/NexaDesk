@@ -3,6 +3,8 @@
 //!   for headless / `--consent unattended` GNOME and `--virtual-monitor`.
 //! - [`PortalBroker`] (`org.freedesktop.portal.RemoteDesktop` v2 + `ScreenCast` + `Clipboard`)
 //!   for interactive GNOME Wayland, KDE Plasma 6 Wayland, and Flatpak/Snap sandboxes.
+//! - [`ExtWaylandBroker`] (`ext-image-copy-capture-v1` + `ext-data-control-v1` + `LIBEI_SOCKET`)
+//!   for modern tiling/standalone Wayland compositors (Hyprland, Sway, Niri, COSMIC, LabWC).
 
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -13,9 +15,13 @@ use zbus::blocking::{Connection, Proxy};
 
 use crate::{MediaError, Result};
 
+pub mod ext_wayland;
 pub mod mutter;
 pub mod portal;
 
+pub use ext_wayland::{
+    ExtWaylandBroker, ExtWaylandProbe, connect_wayland, probe_ext_wayland, resolve_libei_socket,
+};
 pub use mutter::{LinuxDesktopSession, MutterDirectBroker};
 pub use portal::PortalBroker;
 
@@ -29,6 +35,7 @@ pub const DEFAULT_PORTAL_START_TIMEOUT: Duration = Duration::from_secs(60);
 pub enum BrokerKind {
     MutterDirect,
     Portal,
+    ExtWayland,
 }
 
 impl BrokerKind {
@@ -36,6 +43,7 @@ impl BrokerKind {
         match self {
             Self::MutterDirect => "mutter-direct",
             Self::Portal => "xdg-desktop-portal",
+            Self::ExtWayland => "ext-wayland",
         }
     }
 }
@@ -55,17 +63,29 @@ pub struct LinuxDisplay {
     pub mapping_id: String,
 }
 
+/// Underlying video capture transport for a [`StreamTarget`].
+#[derive(Clone, Debug)]
+pub enum StreamBackend {
+    PipeWire {
+        pipewire_fd: Option<Arc<OwnedFd>>,
+        node_id: u32,
+    },
+    ExtWayland {
+        wayland_display: Option<String>,
+        output_name: String,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct StreamTarget {
-    pub pipewire_fd: Option<Arc<OwnedFd>>,
-    pub node_id: u32,
+    pub backend: StreamBackend,
     pub mapping_id: String,
     pub connector: String,
     pub width: u32,
     pub height: u32,
 }
 
-/// Shared D-Bus clipboard channel bound to the broker's owning D-Bus connection peer.
+/// Shared clipboard channel bound to the active broker.
 pub enum ClipboardChannel {
     Mutter {
         conn: Connection,
@@ -74,6 +94,9 @@ pub enum ClipboardChannel {
     Portal {
         conn: Connection,
         session_path: String,
+    },
+    ExtDataControl {
+        wayland_display: Option<String>,
     },
     None,
 }
@@ -127,6 +150,11 @@ pub struct BrokerProbe {
     pub in_sandbox: bool,
     pub portal_rd_version: Option<u32>,
     pub mutter_rd_available: bool,
+    /// True when the Wayland compositor advertises `ext-image-copy-capture-v1` +
+    /// `ext-output-image-capture-source-manager-v1` (Hyprland, Sway, Niri, COSMIC, LabWC).
+    pub ext_wayland_capture_available: bool,
+    pub ext_wayland_data_control_available: bool,
+    pub ext_wayland_libei_available: bool,
     pub unattended: bool,
     pub use_virtual_monitor: bool,
 }
@@ -135,15 +163,18 @@ pub struct BrokerProbe {
 pub enum BrokerChoice {
     MutterDirect,
     Portal,
+    ExtWayland,
     Unsupported { reason: String, fix: String },
 }
 
-/// Selects the right Tier 1 Linux broker according to the modern-only cutline:
+/// Selects the right Linux broker according to the modern-only cutline:
 /// - Fail fast on X11 or CLI-only environments with actionable guidance.
-/// - Under `--consent unattended`, allow ONLY `MutterDirectBroker` (never `PortalBroker`).
+/// - Under `--consent unattended`, allow `MutterDirectBroker` (preferred) or
+///   `ExtWaylandBroker` (non-interactive Wayland capture), NEVER `PortalBroker`.
 /// - Under Flatpak/Snap sandbox, allow ONLY `PortalBroker` (`RemoteDesktop` v2).
 /// - On interactive desktops (GNOME / KDE Plasma 6), prefer `PortalBroker` v2,
-///   falling back to `MutterDirectBroker` if portal v2 is absent or `--virtual-monitor` is requested.
+///   falling back to `MutterDirectBroker` (when `--virtual-monitor` or portal v2 absent)
+///   or `ExtWaylandBroker` (Hyprland / Sway / Niri / COSMIC).
 pub fn select_broker_kind(p: &BrokerProbe) -> BrokerChoice {
     let session = p
         .session_type
@@ -153,36 +184,40 @@ pub fn select_broker_kind(p: &BrokerProbe) -> BrokerChoice {
         .wayland_display
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty())
-        || session.as_deref() == Some("wayland");
+        || session.as_deref() == Some("wayland")
+        || p.ext_wayland_capture_available;
 
     if session.as_deref() == Some("x11") && !has_wayland {
         return BrokerChoice::Unsupported {
-            reason: "X11 desktop sessions are not supported (modern Wayland + PipeWire + EIS required)".into(),
-            fix: "Switch to a Wayland session (GNOME Wayland or KDE Plasma 6 Wayland) at the login screen, or use `nexa-term-host` for CLI-only access.".into(),
+            reason: "X11 desktop sessions are not supported (modern Wayland + PipeWire/ext-image-copy-capture + EIS required)".into(),
+            fix: "Switch to a Wayland session (GNOME, KDE Plasma 6, Sway, Hyprland, Niri, or COSMIC) at the login screen, or use `nexa-term-host` for CLI-only access.".into(),
         };
     }
 
-    if !p.dbus_available {
+    if !p.dbus_available && !p.ext_wayland_capture_available {
         return BrokerChoice::Unsupported {
-            reason: "No user D-Bus session is reachable (CLI-only / missing XDG_RUNTIME_DIR or DBUS_SESSION_BUS_ADDRESS)".into(),
-            fix: "For CLI-only headless servers, use `nexa-term-host`. For a graphical headless desktop, start a GNOME Wayland user session and export XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS.".into(),
+            reason: "No user D-Bus session or Wayland ext-image-copy-capture compositor is reachable (CLI-only / missing XDG_RUNTIME_DIR or DBUS_SESSION_BUS_ADDRESS)".into(),
+            fix: "For CLI-only headless servers, use `nexa-term-host`. For a graphical headless desktop, start a GNOME Wayland or headless Sway/Niri user session and export XDG_RUNTIME_DIR / WAYLAND_DISPLAY / DBUS_SESSION_BUS_ADDRESS.".into(),
         };
     }
 
     if !has_wayland && !p.mutter_rd_available && p.portal_rd_version.is_none() {
         return BrokerChoice::Unsupported {
             reason: "No active Wayland desktop session detected (WAYLAND_DISPLAY unset and no Wayland desktop broker found)".into(),
-            fix: "Use `nexa-term-host` for headless CLI servers, or start a graphical Wayland session (GNOME / KDE Plasma 6 / headless gnome-shell).".into(),
+            fix: "Use `nexa-term-host` for headless CLI servers, or start a graphical Wayland session (GNOME / KDE Plasma 6 / Sway / Hyprland / Niri / COSMIC).".into(),
         };
     }
 
     if p.unattended {
-        if p.mutter_rd_available && !p.in_sandbox {
+        if !p.in_sandbox && p.mutter_rd_available {
             return BrokerChoice::MutterDirect;
+        }
+        if !p.in_sandbox && p.ext_wayland_capture_available {
+            return BrokerChoice::ExtWayland;
         }
         return BrokerChoice::Unsupported {
             reason: "`--consent unattended` cannot use xdg-desktop-portal (portal requires interactive consent dialogs and would block headless startup)".into(),
-            fix: "Run inside a headless/active GNOME Mutter session where `org.gnome.Mutter.RemoteDesktop` is available (not sandboxed), or omit `--consent unattended` on interactive desktops.".into(),
+            fix: "Run inside a headless/active GNOME Mutter session (`org.gnome.Mutter.RemoteDesktop`) or an `ext-image-copy-capture-v1` Wayland compositor (not sandboxed), or omit `--consent unattended` on interactive desktops.".into(),
         };
     }
 
@@ -213,25 +248,35 @@ pub fn select_broker_kind(p: &BrokerProbe) -> BrokerChoice {
         return BrokerChoice::MutterDirect;
     }
 
+    if p.ext_wayland_capture_available {
+        return BrokerChoice::ExtWayland;
+    }
+
     BrokerChoice::Unsupported {
         reason: match p.portal_rd_version {
             Some(v) => format!(
-                "Desktop portal RemoteDesktop version {v} is too old (version >= 2 with ConnectToEIS required) and Mutter RemoteDesktop is unavailable"
+                "Desktop portal RemoteDesktop version {v} is too old (version >= 2 with ConnectToEIS required), Mutter RemoteDesktop is unavailable, and compositor lacks ext-image-copy-capture-v1"
             ),
-            None => "No supported Wayland RemoteDesktop broker found (neither xdg-desktop-portal RemoteDesktop v2 nor GNOME Mutter RemoteDesktop)".into(),
+            None => "No supported Wayland capture broker found (neither xdg-desktop-portal RemoteDesktop v2, GNOME Mutter RemoteDesktop, nor ext-image-copy-capture-v1)".into(),
         },
-        fix: "Install and enable xdg-desktop-portal with xdg-desktop-portal-gnome (GNOME) or xdg-desktop-portal-kde (KDE Plasma 6). Tiling Wayland compositors (Hyprland/Sway/Niri/COSMIC) are planned for Phase 3 via ExtWaylandBroker.".into(),
+        fix: "Use GNOME Wayland / KDE Plasma 6 (xdg-desktop-portal RemoteDesktop v2) or a modern Wayland compositor supporting ext-image-copy-capture-v1 (Sway 1.11+/wlroots 0.19+, Hyprland, Niri, COSMIC).".into(),
     }
 }
 
-/// Probes the live Linux session environment over D-Bus without opening any screen-cast
-/// or triggering any permission dialog.
+/// Probes the live Linux session environment over D-Bus and Wayland without opening
+/// any screen-cast or triggering any permission dialog.
 pub fn probe_live(config: &BrokerConfig) -> BrokerProbe {
     let session_type = std::env::var("XDG_SESSION_TYPE").ok();
     let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
     let in_sandbox = Path::new("/.flatpak-info").exists()
         || std::env::var_os("FLATPAK_ID").is_some()
         || std::env::var_os("SNAP").is_some();
+
+    let ext_probe = if !in_sandbox {
+        probe_ext_wayland(wayland_display.as_deref())
+    } else {
+        ExtWaylandProbe::default()
+    };
 
     let mut probe = BrokerProbe {
         session_type,
@@ -240,6 +285,9 @@ pub fn probe_live(config: &BrokerConfig) -> BrokerProbe {
         in_sandbox,
         portal_rd_version: None,
         mutter_rd_available: false,
+        ext_wayland_capture_available: ext_probe.capture_available(),
+        ext_wayland_data_control_available: ext_probe.has_data_control,
+        ext_wayland_libei_available: ext_probe.libei_socket.is_some(),
         unattended: config.unattended,
         use_virtual_monitor: config.use_virtual_monitor,
     };
@@ -275,7 +323,7 @@ pub fn probe_live(config: &BrokerConfig) -> BrokerProbe {
 }
 
 /// Selects and instantiates the appropriate [`SessionBroker`] for this Linux host.
-/// Honors `NEXA_LINUX_BROKER=mutter|portal` override for deterministic testing.
+/// Honors `NEXA_LINUX_BROKER=mutter|portal|ext-wayland` override for deterministic testing.
 pub fn open_broker(config: BrokerConfig) -> Result<Arc<dyn SessionBroker>> {
     if let Ok(forced) = std::env::var("NEXA_LINUX_BROKER") {
         match forced.trim().to_ascii_lowercase().as_str() {
@@ -290,6 +338,9 @@ pub fn open_broker(config: BrokerConfig) -> Result<Arc<dyn SessionBroker>> {
                 }
                 return Ok(PortalBroker::new(config)?);
             }
+            "ext" | "ext-wayland" | "wayland" => {
+                return Ok(ExtWaylandBroker::new()?);
+            }
             _ => {}
         }
     }
@@ -298,6 +349,7 @@ pub fn open_broker(config: BrokerConfig) -> Result<Arc<dyn SessionBroker>> {
     match select_broker_kind(&probe) {
         BrokerChoice::MutterDirect => Ok(MutterDirectBroker::new(config.use_virtual_monitor)),
         BrokerChoice::Portal => Ok(PortalBroker::new(config)?),
+        BrokerChoice::ExtWayland => Ok(ExtWaylandBroker::new()?),
         BrokerChoice::Unsupported { reason, fix } => {
             Err(MediaError::Other(format!("{reason}. {fix}")))
         }
@@ -430,5 +482,51 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(choice, BrokerChoice::MutterDirect);
+    }
+
+    #[test]
+    fn tiling_wayland_selects_ext_wayland_with_or_without_dbus() {
+        let sway = select_broker_kind(&BrokerProbe {
+            session_type: Some("wayland".into()),
+            wayland_display: Some("wayland-1".into()),
+            dbus_available: false,
+            ext_wayland_capture_available: true,
+            ..Default::default()
+        });
+        assert_eq!(sway, BrokerChoice::ExtWayland);
+
+        let sway_unattended = select_broker_kind(&BrokerProbe {
+            wayland_display: Some("wayland-1".into()),
+            dbus_available: false,
+            ext_wayland_capture_available: true,
+            unattended: true,
+            ..Default::default()
+        });
+        assert_eq!(sway_unattended, BrokerChoice::ExtWayland);
+    }
+
+    #[test]
+    fn portal_and_sandbox_precedence_preserved_over_ext_wayland() {
+        // Interactive GNOME/KDE with Portal v2 still prefers PortalBroker even if ext-capture exists.
+        let kde = select_broker_kind(&BrokerProbe {
+            session_type: Some("wayland".into()),
+            wayland_display: Some("wayland-0".into()),
+            dbus_available: true,
+            portal_rd_version: Some(2),
+            ext_wayland_capture_available: true,
+            ..Default::default()
+        });
+        assert_eq!(kde, BrokerChoice::Portal);
+
+        // Flatpak/Snap sandbox must never bypass PortalBroker via ExtWayland.
+        let sandbox = select_broker_kind(&BrokerProbe {
+            wayland_display: Some("wayland-0".into()),
+            dbus_available: true,
+            in_sandbox: true,
+            portal_rd_version: Some(1),
+            ext_wayland_capture_available: true,
+            ..Default::default()
+        });
+        assert!(matches!(sandbox, BrokerChoice::Unsupported { .. }));
     }
 }

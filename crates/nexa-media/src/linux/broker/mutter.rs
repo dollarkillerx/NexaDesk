@@ -14,7 +14,9 @@ use std::time::Duration;
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-use super::{BrokerKind, ClipboardChannel, LinuxDisplay, SessionBroker, StreamTarget};
+use super::{
+    BrokerKind, ClipboardChannel, LinuxDisplay, SessionBroker, StreamBackend, StreamTarget,
+};
 use crate::{MediaError, Result};
 
 const BUS_DISPLAY: &str = "org.gnome.Mutter.DisplayConfig";
@@ -456,8 +458,10 @@ fn actor_ensure_stream(
         .unwrap_or((1920, 1080));
 
     let target = StreamTarget {
-        pipewire_fd: None,
-        node_id,
+        backend: StreamBackend::PipeWire {
+            pipewire_fd: None,
+            node_id,
+        },
         mapping_id,
         connector: key.clone(),
         width,

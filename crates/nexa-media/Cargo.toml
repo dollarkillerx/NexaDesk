@@ -10,7 +10,15 @@ default = []
 # Linux Wayland desktop capture, PipeWire audio, and dynamic NVENC/VA-API encoding.
 # Kept non-default so CLI-only binaries (`nexa-term-host`) and shared crates
 # (`nexa-session`, `nexa-web`, `nexa-client`) have zero PipeWire or C-shim dependencies.
-linux-desktop = ["dep:nexa-opus", "dep:openh264", "dep:pipewire", "dep:libspa", "dep:zbus"]
+linux-desktop = [
+    "dep:nexa-opus",
+    "dep:openh264",
+    "dep:pipewire",
+    "dep:libspa",
+    "dep:zbus",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+]
 
 [dependencies]
 nexa-wire = { path = "../nexa-wire" }
@@ -23,6 +31,8 @@ openh264 = { version = "0.9", optional = true }
 pipewire = { version = "0.10", optional = true }
 libspa = { version = "0.10", optional = true }
 zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"], optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging", "unstable"], optional = true }
 
 # VideoToolbox, CoreVideo and Metal: the decoder and presenter on macOS and iOS.
 [target.'cfg(target_vendor = "apple")'.dependencies]
