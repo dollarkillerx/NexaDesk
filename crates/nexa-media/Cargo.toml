@@ -42,7 +42,7 @@ pipewire = "0.10"
 libspa = "0.10"
 zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
 
-[target.'cfg(target_os = "linux")'.build-dependencies]
+[build-dependencies]
 cc = "1"
 
 [target.'cfg(windows)'.dependencies]
