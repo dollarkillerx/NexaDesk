@@ -560,6 +560,7 @@ pub(crate) fn parse_portal_streams(
             scale: 1.0,
             refresh_hz: 60,
             primary: idx == 0,
+            resizable: false,
             mapping_id: mapping_id.clone(),
         });
 

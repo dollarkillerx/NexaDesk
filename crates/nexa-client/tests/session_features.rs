@@ -180,6 +180,8 @@ fn display(id: u32, x: f64, w: u32, h: u32) -> ScreenInfo {
         size_pixels: (w, h),
         refresh_hz: 60,
         name: format!("screen {id}"),
+        resizable: false,
+        scale_x100: 200,
     }
 }
 
@@ -223,6 +225,7 @@ async fn host(p: Permissions) -> Host {
                 downloads: dir.path().join("Downloads/NexaDesk"),
                 limits: Default::default(),
             },
+            display_resize: Default::default(),
         },
         identity,
         store,

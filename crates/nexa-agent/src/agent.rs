@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nexa_auth::{
@@ -46,6 +46,178 @@ pub struct FileSettings {
     pub limits: nexa_session::transfer::TransferLimits,
 }
 
+/// Host-side policy controlling optional virtual-display OS resolution matching (Phase 3).
+#[derive(Clone, Debug)]
+pub struct DisplayResizeConfig {
+    pub policy: nexa_media::display_mode::DisplayResizePolicy,
+    /// Additional display names explicitly opted in by the operator (`--resizable-display`).
+    pub extra_resizable: Vec<String>,
+    /// Windows opt-in for registry-backed DPI scaling (`--allow-dpi-sync`, default `false`).
+    pub allow_dpi_sync: bool,
+    /// Agent data directory where `display-restore.json` is stored atomically.
+    pub restore_dir: Option<std::path::PathBuf>,
+}
+
+impl Default for DisplayResizeConfig {
+    fn default() -> Self {
+        Self {
+            policy: nexa_media::display_mode::DisplayResizePolicy::Virtual,
+            extra_resizable: Vec::new(),
+            allow_dpi_sync: false,
+            restore_dir: None,
+        }
+    }
+}
+
+/// Shared host-wide display-resize guard enforcing permissions, policy, exclusive-viewer
+/// ownership (across all native & browser sessions), 2s anti-thrash cooldown, and restore.
+pub(crate) struct DisplayResizeGuard {
+    pub(crate) config: DisplayResizeConfig,
+    pub(crate) journal: Option<nexa_media::display_mode::DisplayRestoreJournal>,
+    state: Mutex<DisplayResizeState>,
+    browser_active: Mutex<Option<Arc<dyn Fn() -> usize + Send + Sync>>>,
+}
+
+#[derive(Default)]
+struct DisplayResizeState {
+    /// Active native stream watchers per `display_uid`: `(session_id, stream_id)`.
+    watchers: std::collections::HashMap<u64, std::collections::HashSet<(u64, u8)>>,
+    /// Per-display last successful OS resize timestamp (2s cooldown).
+    last_resize: std::collections::HashMap<u64, Instant>,
+    /// Display UIDs currently mutated from their pre-session OS geometry.
+    mutated: std::collections::HashSet<u64>,
+}
+
+const MIN_OS_RESIZE_INTERVAL: Duration = Duration::from_secs(2);
+
+impl DisplayResizeGuard {
+    pub(crate) fn new(config: DisplayResizeConfig) -> Self {
+        let journal = config
+            .restore_dir
+            .as_deref()
+            .map(nexa_media::display_mode::DisplayRestoreJournal::new);
+        Self {
+            config,
+            journal,
+            state: Mutex::new(DisplayResizeState::default()),
+            browser_active: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn set_browser_counter(&self, counter: Arc<dyn Fn() -> usize + Send + Sync>) {
+        *self.browser_active.lock().unwrap_or_else(|e| e.into_inner()) = Some(counter);
+    }
+
+    pub(crate) fn is_display_resizable(&self, s: &crate::ScreenInfo) -> bool {
+        use nexa_media::display_mode::DisplayResizePolicy;
+        match self.config.policy {
+            DisplayResizePolicy::Never => false,
+            DisplayResizePolicy::All => true,
+            DisplayResizePolicy::Virtual => {
+                s.resizable
+                    || self
+                        .config
+                        .extra_resizable
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&s.name))
+            }
+        }
+    }
+
+    pub(crate) fn register_watcher(&self, session_id: u64, stream_id: u8, display_uid: u64) {
+        if display_uid == 0 {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for set in st.watchers.values_mut() {
+            set.remove(&(session_id, stream_id));
+        }
+        st.watchers
+            .entry(display_uid)
+            .or_default()
+            .insert((session_id, stream_id));
+    }
+
+    /// Unregisters `(session_id, stream_id)` and returns `true` if any mutated display
+    /// now has zero active watchers (meaning the host should restore pre-session modes).
+    pub(crate) fn unregister_watcher(&self, session_id: u64, stream_id: u8) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for set in st.watchers.values_mut() {
+            set.remove(&(session_id, stream_id));
+        }
+        st.watchers.retain(|_, set| !set.is_empty());
+        !st.mutated.is_empty() && st.mutated.iter().all(|uid| !st.watchers.contains_key(uid))
+    }
+
+    /// Unregisters every stream belonging to `session_id`; returns `true` if mutated
+    /// displays should now be restored.
+    pub(crate) fn unregister_session(&self, session_id: u64) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for set in st.watchers.values_mut() {
+            set.retain(|&(sid, _)| sid != session_id);
+        }
+        st.watchers.retain(|_, set| !set.is_empty());
+        !st.mutated.is_empty() && st.mutated.iter().all(|uid| !st.watchers.contains_key(uid))
+    }
+
+    /// Checks whether `session_id` (with `perms_input`) is exclusively allowed to touch
+    /// display `disp`: requires `perms_input == true`, policy allows `disp`, zero browser
+    /// sessions active, and no OTHER session watching `disp.uid`.
+    pub(crate) fn can_touch_display(
+        &self,
+        session_id: u64,
+        perms_input: bool,
+        disp: &crate::ScreenInfo,
+    ) -> bool {
+        if !perms_input || !self.is_display_resizable(disp) {
+            return false;
+        }
+        let browsers = self
+            .browser_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |f| f());
+        if browsers > 0 {
+            return false;
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = st.watchers.get(&disp.uid) {
+            set.iter().all(|&(sid, _)| sid == session_id)
+        } else {
+            true
+        }
+    }
+
+    /// Returns `true` if the 2-second per-display cooldown has elapsed.
+    pub(crate) fn cooldown_ready(&self, display_uid: u64, now: Instant) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_resize
+            .get(&display_uid)
+            .is_none_or(|t| now.saturating_duration_since(*t) >= MIN_OS_RESIZE_INTERVAL)
+    }
+
+    pub(crate) fn note_mutated(&self, display_uid: u64, now: Instant) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_resize.insert(display_uid, now);
+        st.mutated.insert(display_uid);
+    }
+
+    pub(crate) fn clear_mutated(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.mutated.clear();
+    }
+
+    pub(crate) fn has_mutated(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mutated
+            .is_empty()
+    }
+}
+
 pub struct AgentConfig {
     pub listen: SocketAddr,
     pub device_name: String,
@@ -73,6 +245,8 @@ pub struct AgentConfig {
     /// Whether secret logins (password or one-time code) may automatically grant shell
     /// (`terminal`) access (`AccessPolicy::allow_terminal`). Off in `--consent unattended`.
     pub allow_terminal: bool,
+    /// Virtual-display OS resolution matching policy & crash-restore journal settings.
+    pub display_resize: DisplayResizeConfig,
 }
 
 #[derive(Debug, Error)]
@@ -523,6 +697,14 @@ impl Agent {
                 .unwrap_or_else(|e| e.into_inner())
                 .take(),
         );
+        if self.shared.env.display_resize.has_mutated() {
+            let _ = self
+                .shared
+                .env
+                .platform
+                .restore_displays(self.shared.env.display_resize.journal.as_ref());
+            self.shared.env.display_resize.clear_mutated();
+        }
     }
 
     /// Completes once the agent has shut down and closed its session.
@@ -587,6 +769,16 @@ pub async fn start(
     if caps.max_streams == 0 {
         caps.max_streams = nexa_wire::control::DEFAULT_MAX_STREAMS;
     }
+    let display_resize = Arc::new(DisplayResizeGuard::new(config.display_resize));
+    if let Some(ref journal) = display_resize.journal
+        && !journal.load().is_empty()
+    {
+        if let Err(e) = platform.restore_displays(Some(journal)) {
+            eprintln!("nexa-agent: display-restore replay deferred: {e}");
+        } else {
+            eprintln!("nexa-agent: restored display mode from crash-recovery journal");
+        }
+    }
     let env = Arc::new(SessionEnv {
         platform: platform.clone(),
         ui: ui.clone(),
@@ -596,6 +788,7 @@ pub async fn start(
         files: config.files.clone(),
         shell: crate::shell::login_shell(),
         budget,
+        display_resize: display_resize.clone(),
     });
     let signal_setup = config.signal.clone();
     let shared = Arc::new(Shared {
@@ -630,7 +823,8 @@ pub async fn start(
             host_name: config.device_name.clone(),
             displays: {
                 let platform = platform.clone();
-                Arc::new(move || describe_displays(&*platform))
+                let guard = display_resize.clone();
+                Arc::new(move || describe_displays_with_guard(&*platform, Some(&guard)))
             },
             timeouts: config.timeouts,
         },
@@ -684,6 +878,19 @@ pub async fn start(
             Ok(g) => {
                 g.set_password(password.clone().map(|p| (p, password_guard.clone())));
                 *shared.web.lock().unwrap_or_else(|e| e.into_inner()) = Some(g);
+                let weak_shared = Arc::downgrade(&shared);
+                shared.env.display_resize.set_browser_counter(Arc::new(move || {
+                    weak_shared
+                        .upgrade()
+                        .and_then(|s| {
+                            s.web
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .map(|w| w.active_count())
+                        })
+                        .unwrap_or(0)
+                }));
             }
             Err(e) => ui.event(AgentEvent::Warning(format!(
                 "browser access is off: cannot listen on {addr}: {e}"
@@ -717,21 +924,30 @@ fn os_label(os: Os) -> &'static str {
 
 /// `SessionAccept.displays` (§3.4, §3.6): `id` is the index a viewer asks for,
 /// `x`/`y` the origin in points (so the layout can be drawn), `w`/`h` pixels.
-pub(crate) fn describe_displays(platform: &dyn Platform) -> Vec<Display> {
+pub(crate) fn describe_displays_with_guard(
+    platform: &dyn Platform,
+    guard: Option<&DisplayResizeGuard>,
+) -> Vec<Display> {
     let mut list = platform.displays().unwrap_or_default();
     crate::disambiguate_display_uids(&mut list);
     list.into_iter()
         .enumerate()
         .take(usize::from(u8::MAX))
-        .map(|(i, s)| Display {
-            id: i as u32,
-            x: s.origin_points.0.round() as i32,
-            y: s.origin_points.1.round() as i32,
-            w: s.size_pixels.0,
-            h: s.size_pixels.1,
-            name: s.name,
-            refresh_hz: s.refresh_hz,
-            uid: s.uid,
+        .map(|(i, s)| {
+            let resizable = guard.map_or(s.resizable, |g| g.is_display_resizable(&s));
+            let scale_x100 = if s.scale_x100 > 0 { s.scale_x100 } else { 100 };
+            Display {
+                id: i as u32,
+                x: s.origin_points.0.round() as i32,
+                y: s.origin_points.1.round() as i32,
+                w: s.size_pixels.0,
+                h: s.size_pixels.1,
+                name: s.name,
+                refresh_hz: s.refresh_hz,
+                uid: s.uid,
+                resizable,
+                scale_x100,
+            }
         })
         .collect()
 }

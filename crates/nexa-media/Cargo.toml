@@ -66,6 +66,7 @@ cc = "1"
 [target.'cfg(windows)'.dependencies]
 nexa-opus = { path = "../nexa-opus" }
 windows = { version = "0.62", features = [
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",

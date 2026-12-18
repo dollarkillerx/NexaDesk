@@ -14,6 +14,7 @@ use nexa_wire::control::{Chroma, Codec, Mode};
 pub mod caps_cache;
 pub mod convert;
 pub mod diag;
+pub mod display_mode;
 pub mod fanout;
 pub mod layout;
 pub mod sw_probe;

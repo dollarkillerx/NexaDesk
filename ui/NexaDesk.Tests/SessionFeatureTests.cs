@@ -279,6 +279,33 @@ public class SessionFeatureTests
         Assert.Equal((7ul, 2u, "unplugged"), (sc.Tag, sc.StreamId, sc.Reason));
     }
 
+    [Fact]
+    public void Match_display_only_enabled_on_resizable_displays_with_input_permission()
+    {
+        IReadOnlyList<DisplayInfo> mixed =
+        [
+            new DisplayInfo(0, "Virtual Display", 1920, 1080, Uid: 0xAA, Resizable: true, ScaleX100: 100),
+            new DisplayInfo(1, "DELL P2425D", 2560, 1440, Uid: 0xBB, Resizable: false, ScaleX100: 100),
+        ];
+        // View-only session must never offer MatchDisplay.
+        var viewOnly = new SessionViewModel(
+            new FakeSession(5),
+            new ConnectedEvent(5, Samples.HostKey, "host", new Permissions(true, false, false), 1, false, mixed, 4),
+            "127.0.0.1:47800",
+            () => Samples.T0);
+        Assert.False(viewOnly.CanMatchDisplay);
+
+        var (vm, session) = Make(displays: mixed, maxStreams: 4);
+        Assert.True(vm.CanMatchDisplay);
+        vm.MatchDisplay = true;
+        Assert.Contains(new SessionCommand.SetMatchDisplay(true, 0), session.Commands);
+
+        // Switching to the physical monitor disables CanMatchDisplay and resets MatchDisplay.
+        vm.SelectedDisplay = vm.Displays[1];
+        Assert.False(vm.CanMatchDisplay);
+        Assert.False(vm.MatchDisplay);
+    }
+
     [AvaloniaFact]
     public void Consent_dialog_offers_sound_unticked()
     {

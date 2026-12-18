@@ -518,6 +518,8 @@ impl Platform for FakePlatform {
             size_pixels: *lock(&self.state.pixels),
             refresh_hz: 60,
             name: "fake".into(),
+            resizable: false,
+            scale_x100: 200,
         })
     }
     fn capturer(&self, _: CaptureConfig) -> nexa_media::Result<Box<dyn Capturer>> {
@@ -735,6 +737,7 @@ async fn host_built(
                 downloads: dir.path().join("Downloads/NexaDesk"),
                 limits: Default::default(),
             },
+            display_resize: Default::default(),
         },
         identity,
         store,

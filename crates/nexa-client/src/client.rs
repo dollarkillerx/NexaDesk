@@ -408,6 +408,7 @@ impl Core {
             audio_switch: Arc::new(AudioSwitch::default()),
             lock_stats: Arc::new(Mutex::new(LockStats::default())),
             transfers: Mutex::new(None),
+            match_debounce: Mutex::new(HashMap::new()),
         });
         let s = session.clone();
         let core = self.clone();
@@ -496,6 +497,18 @@ pub struct Session {
     lock_stats: Arc<Mutex<LockStats>>,
     /// Only while connected, and only if the host granted `file`.
     transfers: Mutex<Option<Transfers>>,
+    /// Per-stream 600 ms debounce timers for `match_display` window resizes (Phase 3).
+    match_debounce: Mutex<HashMap<u8, tokio::task::AbortHandle>>,
+}
+
+const MATCH_DISPLAY_DEBOUNCE: Duration = Duration::from_millis(600);
+
+fn scale_to_x100(scale: f32) -> u32 {
+    if scale.is_finite() && scale > 0.1 {
+        (scale * 100.0).round().clamp(50.0, 400.0) as u32
+    } else {
+        100
+    }
 }
 
 impl Session {
@@ -542,6 +555,47 @@ impl Session {
             *view
         };
         lock(&self.cursor).set_view(view);
+    }
+
+    fn cancel_match_debounce(&self, stream_id: u8) {
+        if let Some(handle) = lock(&self.match_debounce).remove(&stream_id) {
+            handle.abort();
+        }
+    }
+
+    fn schedule_match_display_resize(&self, stream_id: u8, w: u32, h: u32, scale_x100: u32) {
+        let request = if stream_id == 0 {
+            let mut r = lock(&self.stream);
+            r.window_w = w;
+            r.window_h = h;
+            r.scale_x100 = scale_x100;
+            r.stream_id = 0;
+            r.close_stream = false;
+            r.clone()
+        } else {
+            let mut extras = lock(&self.extra_streams);
+            let Some(slot) = extras.get_mut(&stream_id) else {
+                return;
+            };
+            slot.request.window_w = w;
+            slot.request.window_h = h;
+            slot.request.scale_x100 = scale_x100;
+            slot.request.stream_id = u32::from(stream_id);
+            slot.request.close_stream = false;
+            slot.request.clone()
+        };
+        let Some(ctl) = lock(&self.command).clone() else {
+            return;
+        };
+        let mut timers = lock(&self.match_debounce);
+        if let Some(prev) = timers.remove(&stream_id) {
+            prev.abort();
+        }
+        let task = self.core.handle.spawn(async move {
+            tokio::time::sleep(MATCH_DISPLAY_DEBOUNCE).await;
+            let _ = ctl.send(SessionCtl::Stream(request));
+        });
+        timers.insert(stream_id, task.abort_handle());
     }
 
     fn send_stream_request(&self, f: impl FnOnce(&mut StreamRequest)) {
@@ -627,6 +681,8 @@ impl Session {
             window_h,
             stream_id: u32::from(stream_id),
             close_stream: false,
+            scale_x100: base_req.scale_x100,
+            match_display: false,
             display_uid,
         };
         let view = Arc::new(Mutex::new(ViewGeometry {
@@ -803,6 +859,9 @@ impl Session {
             }
         }
         self.stop_input();
+        for (_, h) in std::mem::take(&mut *lock(&self.match_debounce)) {
+            h.abort();
+        }
         let _ = self.close.send(true);
     }
 
@@ -863,6 +922,14 @@ impl Session {
                 view.view_h = h;
                 view.scale = scale;
             });
+            {
+                let mut r = lock(&self.stream);
+                r.scale_x100 = scale_to_x100(scale);
+                if w > 0 && h > 0 {
+                    r.window_w = w;
+                    r.window_h = h;
+                }
+            }
             if self.input_granted.get().copied().unwrap_or(true) {
                 let mut slot = lock(&self.fallback);
                 if slot.is_none() {
@@ -913,6 +980,7 @@ impl Session {
     }
 
     pub fn resize_stream_view(&self, stream_id: u8, w: u32, h: u32, scale: f32) {
+        let scale_x100 = scale_to_x100(scale);
         if stream_id == 0 {
             self.presenter.resize(w, h, scale);
             self.update_view(|view| {
@@ -921,15 +989,23 @@ impl Session {
                 view.scale = scale;
             });
             self.repaint_stream(0);
-            let (sent_w, sent_h) = {
+            let (sent_w, sent_h, sent_scale, match_disp) = {
                 let r = lock(&self.stream);
-                (r.window_w, r.window_h)
+                (r.window_w, r.window_h, r.scale_x100, r.match_display)
             };
-            if w > 0 && h > 0 && window_changed((sent_w, sent_h), (w, h)) {
-                self.send_stream_request(|r| {
-                    r.window_w = w;
-                    r.window_h = h;
-                });
+            if w > 0
+                && h > 0
+                && (window_changed((sent_w, sent_h), (w, h)) || (match_disp && sent_scale != scale_x100))
+            {
+                if match_disp {
+                    self.schedule_match_display_resize(0, w, h, scale_x100);
+                } else {
+                    self.send_stream_request(|r| {
+                        r.window_w = w;
+                        r.window_h = h;
+                        r.scale_x100 = scale_x100;
+                    });
+                }
             }
             return;
         }
@@ -940,11 +1016,16 @@ impl Session {
                     s.presenter.clone(),
                     s.view.clone(),
                     s.cursor.clone(),
-                    (s.request.window_w, s.request.window_h),
+                    (
+                        s.request.window_w,
+                        s.request.window_h,
+                        s.request.scale_x100,
+                        s.request.match_display,
+                    ),
                 )
             })
         };
-        if let Some((presenter, view_arc, cursor_arc, (sent_w, sent_h))) = info {
+        if let Some((presenter, view_arc, cursor_arc, (sent_w, sent_h, sent_scale, match_disp))) = info {
             presenter.resize(w, h, scale);
             let updated = {
                 let mut view = lock(&view_arc);
@@ -955,11 +1036,19 @@ impl Session {
             };
             lock(&cursor_arc).set_view(updated);
             self.repaint_stream(stream_id);
-            if w > 0 && h > 0 && window_changed((sent_w, sent_h), (w, h)) {
-                self.send_stream_request_for(stream_id, |r| {
-                    r.window_w = w;
-                    r.window_h = h;
-                });
+            if w > 0
+                && h > 0
+                && (window_changed((sent_w, sent_h), (w, h)) || (match_disp && sent_scale != scale_x100))
+            {
+                if match_disp {
+                    self.schedule_match_display_resize(stream_id, w, h, scale_x100);
+                } else {
+                    self.send_stream_request_for(stream_id, |r| {
+                        r.window_w = w;
+                        r.window_h = h;
+                        r.scale_x100 = scale_x100;
+                    });
+                }
             }
         }
     }
@@ -1070,6 +1159,31 @@ impl Session {
             Command::Resolution(res) => {
                 let sid = res.stream_id.min(255) as u8;
                 self.send_stream_request_for(sid, |r| r.lines = res.lines);
+                return Ok(());
+            }
+            Command::MatchDisplay(md) => {
+                let sid = md.stream_id.min(255) as u8;
+                self.cancel_match_debounce(sid);
+                let (vw, vh, scale_x100) = if sid == 0 {
+                    let v = *lock(&self.view);
+                    (v.view_w, v.view_h, scale_to_x100(v.scale))
+                } else {
+                    lock(&self.extra_streams)
+                        .get(&sid)
+                        .map(|s| {
+                            let v = *lock(&s.view);
+                            (v.view_w, v.view_h, scale_to_x100(v.scale))
+                        })
+                        .unwrap_or((0, 0, 100))
+                };
+                self.send_stream_request_for(sid, |r| {
+                    r.match_display = md.enabled;
+                    if vw > 0 && vh > 0 {
+                        r.window_w = vw;
+                        r.window_h = vh;
+                    }
+                    r.scale_x100 = scale_x100;
+                });
                 return Ok(());
             }
             Command::Display(d) => {
@@ -2024,6 +2138,8 @@ async fn stream_session(
             w: d.w,
             h: d.h,
             uid: d.uid,
+            resizable: d.resizable,
+            scale_x100: d.scale_x100,
         })
         .collect();
     let paired_now = match store_pairing(&device, &accepted, &host_name) {
@@ -2302,6 +2418,8 @@ async fn stream_session(
                             w: d.w,
                             h: d.h,
                             uid: d.uid,
+                            resizable: d.resizable,
+                            scale_x100: d.scale_x100,
                         })
                         .collect();
                     core.events.send(

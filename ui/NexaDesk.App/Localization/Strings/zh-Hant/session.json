@@ -65,6 +65,8 @@
   "Toolbar.QualityTip": "自動：隨網路調整；清晰：對方螢幕的原始畫素；均衡：限制位元率，大多數網路都流暢；弱網：最多 720 行、30 幀、低位元率。",
   "Toolbar.Resolution": "解析度",
   "Toolbar.ResolutionTip": "自動：跟這個視窗一樣清晰；原生：對方螢幕的原始解析度；1080p / 720p：最多這麼多行，省流量。",
+  "Toolbar.MatchDisplay": "配對視窗",
+  "Toolbar.MatchDisplayTip": "動態調整對方虛擬顯示器的解析度與縮放以配對目前視窗（中斷連線後自動恢復）。",
   "Toolbar.NetTip": "連線方式、延遲和幀率。點開看丟包、位元率和各段延遲。",
   "Session.Quality.Auto": "自動",
   "Session.Quality.Clear": "清晰",

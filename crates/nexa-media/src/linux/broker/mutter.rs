@@ -59,6 +59,17 @@ enum MutterCmd {
     ClipboardHandle(mpsc::Sender<Result<(Connection, String, bool)>>),
     ConnectEis(mpsc::Sender<Result<OwnedFd>>),
     EnsureStream(u32, mpsc::Sender<Result<StreamTarget>>),
+    ResizeVirtual {
+        width: u32,
+        height: u32,
+        scale_x100: u32,
+        reply: mpsc::Sender<Result<(u32, u32, f64)>>,
+    },
+    ApplyVirtualScale {
+        scale_x100: u32,
+        reply: mpsc::Sender<Result<f64>>,
+    },
+    RestoreVirtual(mpsc::Sender<Result<(u32, u32)>>),
     Shutdown(mpsc::Sender<()>),
 }
 
@@ -161,6 +172,51 @@ impl SessionBroker for LinuxDesktopSession {
         }
     }
 
+    fn resize_display(
+        &self,
+        _display_id: u32,
+        width: u32,
+        height: u32,
+        scale_x100: u32,
+    ) -> Result<(u32, u32, f64)> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(MutterCmd::ResizeVirtual {
+                width,
+                height,
+                scale_x100,
+                reply: reply_tx,
+            })
+            .map_err(|_| MediaError::Other("mutter-dbus thread exited".into()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| MediaError::Other("mutter-dbus thread dropped reply".into()))?
+    }
+
+    fn apply_virtual_scale(&self, scale_x100: u32) -> Result<f64> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(MutterCmd::ApplyVirtualScale {
+                scale_x100,
+                reply: reply_tx,
+            })
+            .map_err(|_| MediaError::Other("mutter-dbus thread exited".into()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| MediaError::Other("mutter-dbus thread dropped reply".into()))?
+    }
+
+    fn restore_displays(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(MutterCmd::RestoreVirtual(reply_tx))
+            .map_err(|_| MediaError::Other("mutter-dbus thread exited".into()))?;
+        let _ = reply_rx
+            .recv()
+            .map_err(|_| MediaError::Other("mutter-dbus thread dropped reply".into()))??;
+        Ok(())
+    }
+
     fn shutdown(&self) {
         LinuxDesktopSession::shutdown(self);
     }
@@ -169,12 +225,14 @@ impl SessionBroker for LinuxDesktopSession {
 fn run_mutter_actor(use_virtual: bool, rx: mpsc::Receiver<MutterCmd>) {
     let mut state: Option<SessionInner> = None;
     let mut display_conn: Option<Connection> = None;
+    let mut virtual_size: (u32, u32) = (1920, 1080);
+    let mut virtual_scale: f64 = 1.0;
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
             MutterCmd::Displays(reply) => {
                 let res = if use_virtual {
-                    actor_virtual_displays(&mut state)
+                    actor_virtual_displays(&mut state, virtual_size, virtual_scale)
                 } else {
                     let r = (|| {
                         if display_conn.is_none() {
@@ -201,8 +259,68 @@ fn run_mutter_actor(use_virtual: bool, rx: mpsc::Receiver<MutterCmd>) {
                 let _ = reply.send(res);
             }
             MutterCmd::EnsureStream(display_id, reply) => {
-                let res = actor_ensure_stream(use_virtual, display_id, &mut state);
+                let res = actor_ensure_stream(use_virtual, display_id, virtual_size, &mut state);
                 let _ = reply.send(res);
+            }
+            MutterCmd::ResizeVirtual {
+                width,
+                height,
+                scale_x100,
+                reply,
+            } => {
+                let res = if !use_virtual {
+                    Err(MediaError::Unsupported(
+                        "only Mutter --virtual-monitor streams support live resize",
+                    ))
+                } else {
+                    let w = width.clamp(640, 3840) & !1;
+                    let h = height.clamp(480, 2160) & !1;
+                    let s = if scale_x100 >= 100 {
+                        (f64::from(scale_x100) / 100.0).clamp(1.0, 3.0)
+                    } else {
+                        1.0
+                    };
+                    virtual_size = (w, h);
+                    virtual_scale = s;
+                    if let Some(sess) = state.as_mut()
+                        && let Some(active) = sess.streams.get_mut("__virtual__")
+                    {
+                        active.target.width = w;
+                        active.target.height = h;
+                    }
+                    Ok((w, h, s))
+                };
+                let _ = reply.send(res);
+            }
+            MutterCmd::ApplyVirtualScale { scale_x100, reply } => {
+                let res = if !use_virtual {
+                    Ok(1.0)
+                } else {
+                    match ensure_session(&mut state) {
+                        Ok(sess) => {
+                            let applied = apply_temporary_virtual_scale(&sess.conn, scale_x100)
+                                .unwrap_or(1.0);
+                            virtual_scale = applied;
+                            Ok(applied)
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                let _ = reply.send(res);
+            }
+            MutterCmd::RestoreVirtual(reply) => {
+                if use_virtual {
+                    virtual_size = (1920, 1080);
+                    virtual_scale = 1.0;
+                    if let Some(sess) = state.as_mut() {
+                        if let Some(active) = sess.streams.get_mut("__virtual__") {
+                            active.target.width = 1920;
+                            active.target.height = 1080;
+                        }
+                        let _ = apply_temporary_virtual_scale(&sess.conn, 100);
+                    }
+                }
+                let _ = reply.send(Ok(virtual_size));
             }
             MutterCmd::Shutdown(reply) => {
                 stop_session(&mut state);
@@ -214,18 +332,28 @@ fn run_mutter_actor(use_virtual: bool, rx: mpsc::Receiver<MutterCmd>) {
     stop_session(&mut state);
 }
 
-fn actor_virtual_displays(state: &mut Option<SessionInner>) -> Result<Vec<LinuxDisplay>> {
-    let target = actor_ensure_stream(true, 0, state)?;
+fn actor_virtual_displays(
+    state: &mut Option<SessionInner>,
+    virtual_size: (u32, u32),
+    virtual_scale: f64,
+) -> Result<Vec<LinuxDisplay>> {
+    let target = actor_ensure_stream(true, 0, virtual_size, state)?;
+    let s = if virtual_scale > 0.1 {
+        virtual_scale
+    } else {
+        1.0
+    };
     Ok(vec![LinuxDisplay {
         display_id: 0,
         connector: target.connector,
         name: "Virtual Display".to_owned(),
         origin_points: (0.0, 0.0),
-        size_points: (f64::from(target.width), f64::from(target.height)),
+        size_points: (f64::from(target.width) / s, f64::from(target.height) / s),
         size_pixels: (target.width, target.height),
-        scale: 1.0,
+        scale: s,
         refresh_hz: 60,
         primary: true,
+        resizable: true,
         mapping_id: target.mapping_id,
     }])
 }
@@ -324,6 +452,7 @@ fn actor_connect_eis(guard: &mut Option<SessionInner>) -> Result<OwnedFd> {
 fn actor_ensure_stream(
     use_virtual: bool,
     display_id: u32,
+    virtual_size: (u32, u32),
     guard: &mut Option<SessionInner>,
 ) -> Result<StreamTarget> {
     let sess = ensure_session(guard)?;
@@ -452,9 +581,13 @@ fn actor_ensure_stream(
         .filter(|&(w, h)| w > 0 && h > 0)
         .map(|(w, h)| (w as u32, h as u32));
 
-    let (width, height) = param_size
-        .or_else(|| disp.as_ref().map(|d| d.size_pixels))
-        .unwrap_or((1920, 1080));
+    let (width, height) = if key == "__virtual__" {
+        param_size.unwrap_or(virtual_size)
+    } else {
+        param_size
+            .or_else(|| disp.as_ref().map(|d| d.size_pixels))
+            .unwrap_or((1920, 1080))
+    };
 
     let target = StreamTarget {
         backend: StreamBackend::PipeWire {
@@ -607,6 +740,7 @@ fn query_display_config(conn: &Connection) -> Result<Vec<LinuxDisplay>> {
                     scale: s,
                     refresh_hz: *hz,
                     primary: *primary,
+                    resizable: false,
                     mapping_id: String::new(),
                 });
             }
@@ -631,6 +765,7 @@ fn query_display_config(conn: &Connection) -> Result<Vec<LinuxDisplay>> {
                 scale: 1.0,
                 refresh_hz: hz,
                 primary: true,
+                resizable: false,
                 mapping_id: String::new(),
             });
         } else {
@@ -642,9 +777,110 @@ fn query_display_config(conn: &Connection) -> Result<Vec<LinuxDisplay>> {
     Ok(out)
 }
 
+/// Picks the closest Mutter-supported fractional/integer scale for `scale_x100`.
+pub(crate) fn pick_supported_scale(supported: &[f64], scale_x100: u32) -> f64 {
+    let want = if scale_x100 >= 100 {
+        f64::from(scale_x100) / 100.0
+    } else {
+        1.0
+    };
+    supported
+        .iter()
+        .copied()
+        .filter(|s| (0.5..=4.0).contains(s))
+        .min_by(|a, b| {
+            (a - want)
+                .abs()
+                .partial_cmp(&(b - want).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(1.0)
+}
+
+/// Applies a **temporary** (`method = 1`, non-persistent) Mutter DisplayConfig scale
+/// update on the newest `MetaVirtualMonitor` logical monitor so HiDPI Retina viewers
+/// get crisp native scaling without writing `monitors.xml`.
+fn apply_temporary_virtual_scale(conn: &Connection, scale_x100: u32) -> Result<f64> {
+    let proxy = Proxy::new(conn, BUS_DISPLAY, PATH_DISPLAY, BUS_DISPLAY)
+        .map_err(|e| MediaError::Other(format!("DisplayConfig proxy: {e}")))?;
+    let (serial, monitors, logicals, _props): DisplayState = proxy
+        .call("GetCurrentState", &())
+        .map_err(|e| MediaError::Other(format!("DisplayConfig.GetCurrentState: {e}")))?;
+
+    let mut cur_mode: HashMap<String, (String, Vec<f64>, bool)> = HashMap::new();
+    for ((connector, _vendor, product, _ser), modes, _mprops) in &monitors {
+        let is_virtual = product == "MetaVirtualMonitor" || connector.starts_with("Meta-");
+        let chosen = modes
+            .iter()
+            .find(|m| {
+                m.6.get("is-current")
+                    .and_then(|v| bool::try_from(v).ok())
+                    .unwrap_or(false)
+            })
+            .or_else(|| modes.first());
+        if let Some(m) = chosen {
+            cur_mode.insert(connector.clone(), (m.0.clone(), m.5.clone(), is_virtual));
+        }
+    }
+
+    // Target the last virtual monitor connector (RecordVirtual creates the highest Meta-N).
+    let target_connector = monitors
+        .iter()
+        .rev()
+        .find(|((c, _, p, _), _, _)| p == "MetaVirtualMonitor" || c.starts_with("Meta-"))
+        .map(|((c, _, _, _), _, _)| c.clone());
+    let Some(target_connector) = target_connector else {
+        return Ok(1.0);
+    };
+
+    let mut applied_scale = 1.0;
+    type ApplyMonitor<'a> = (&'a str, &'a str, HashMap<&'a str, Value<'a>>);
+    type ApplyLogical<'a> = (i32, i32, f64, u32, bool, Vec<ApplyMonitor<'a>>);
+    let mut cfg_logicals: Vec<ApplyLogical<'_>> = Vec::with_capacity(logicals.len());
+
+    for (x, y, scale, transform, primary, members, _lprops) in &logicals {
+        let mut new_scale = *scale;
+        let mut cfg_members: Vec<ApplyMonitor<'_>> = Vec::with_capacity(members.len());
+        for (connector, _, _, _) in members {
+            if let Some((mode_id, supported, _)) = cur_mode.get(connector) {
+                if connector == &target_connector {
+                    new_scale = pick_supported_scale(supported, scale_x100);
+                    applied_scale = new_scale;
+                }
+                cfg_members.push((connector.as_str(), mode_id.as_str(), HashMap::new()));
+            }
+        }
+        if !cfg_members.is_empty() {
+            cfg_logicals.push((*x, *y, new_scale, *transform, *primary, cfg_members));
+        }
+    }
+    if cfg_logicals.is_empty() {
+        return Ok(1.0);
+    }
+
+    // method = 1 is MUTTER_APPLY_MONITORS_CONFIG_METHOD_TEMPORARY (non-persistent).
+    let props: HashMap<&str, Value<'_>> = HashMap::new();
+    proxy
+        .call::<_, _, ()>(
+            "ApplyMonitorsConfig",
+            &(serial, 1u32, cfg_logicals, props),
+        )
+        .map_err(|e| MediaError::Other(format!("DisplayConfig.ApplyMonitorsConfig: {e}")))?;
+    Ok(applied_scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_supported_scale_selects_nearest_mutter_scale() {
+        let scales = [1.0, 1.25, 1.5, 2.0];
+        assert_eq!(pick_supported_scale(&scales, 200), 2.0);
+        assert_eq!(pick_supported_scale(&scales, 145), 1.5);
+        assert_eq!(pick_supported_scale(&scales, 100), 1.0);
+        assert_eq!(pick_supported_scale(&scales, 0), 1.0);
+    }
 
     #[test]
     fn display_config_geometry_honors_layout_mode_and_rotation() {

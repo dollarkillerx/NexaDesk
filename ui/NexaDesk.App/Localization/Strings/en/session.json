@@ -65,6 +65,8 @@
   "Toolbar.QualityTip": "Auto follows the network; Clear sends the host's own pixels; Balanced caps the bitrate, smooth on most networks; Weak: at most 720 lines, 30 fps and a low bitrate.",
   "Toolbar.Resolution": "Resolution",
   "Toolbar.ResolutionTip": "Auto: as sharp as this window; Native: the host screen's own resolution; 1080p / 720p: at most that many lines, to save data.",
+  "Toolbar.MatchDisplay": "Match window",
+  "Toolbar.MatchDisplayTip": "Resize the host's virtual display to match this window's resolution and scale (restored automatically on disconnect).",
   "Toolbar.NetTip": "How the picture travels, latency and frame rate. Click for loss, bitrate and latency by stage.",
   "Session.Quality.Auto": "Auto",
   "Session.Quality.Clear": "Clear",

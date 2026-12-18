@@ -167,6 +167,13 @@ pub struct Display {
     /// Stable display identity derived from hardware topology (0 = legacy host without UIDs).
     #[prost(uint64, tag = "8")]
     pub uid: u64,
+    /// True when the host permits dynamic OS resolution matching on this display (e.g.
+    /// an allowlisted virtual display driver or Mutter `MetaVirtualMonitor`).
+    #[prost(bool, tag = "9")]
+    pub resizable: bool,
+    /// Display logical scale factor × 100 (e.g. `100` = 1.0×, `150` = 1.5×, `200` = 2.0×; `0` = unspecified/100%).
+    #[prost(uint32, tag = "10")]
+    pub scale_x100: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]

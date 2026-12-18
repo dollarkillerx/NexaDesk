@@ -373,6 +373,9 @@ struct Args {
     virtual_monitor: bool,
     allow_public_bind: bool,
     sw_max_resolution: Option<String>,
+    display_resize_policy: nexa_agent::DisplayResizePolicy,
+    resizable_displays: Vec<String>,
+    allow_dpi_sync: bool,
 }
 
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
@@ -392,6 +395,9 @@ fn parse_args() -> Result<Args, String> {
     let mut virtual_monitor = false;
     let mut allow_public_bind = false;
     let mut sw_max_resolution = None;
+    let mut display_resize_policy = nexa_agent::DisplayResizePolicy::Virtual;
+    let mut resizable_displays = Vec::new();
+    let mut allow_dpi_sync = false;
     let mut downloads = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -429,6 +435,13 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|e| format!("--sw-max-resolution: {e}\n{USAGE}"))?;
                 sw_max_resolution = Some(raw);
             }
+            "--allow-display-resize" => {
+                let raw = value()?;
+                display_resize_policy = nexa_agent::DisplayResizePolicy::parse(&raw)
+                    .map_err(|e| format!("{e}\n{USAGE}"))?;
+            }
+            "--resizable-display" => resizable_displays.push(value()?),
+            "--allow-dpi-sync" => allow_dpi_sync = true,
             "--relay-only" => relay_only = true,
             "--no-lan-discovery" => lan_discovery = false,
             "--web" => {
@@ -487,6 +500,9 @@ fn parse_args() -> Result<Args, String> {
         virtual_monitor,
         allow_public_bind,
         sw_max_resolution,
+        display_resize_policy,
+        resizable_displays,
+        allow_dpi_sync,
     })
 }
 
@@ -757,6 +773,12 @@ fn run() -> Result<(), String> {
         password,
         code_asks: args.consent == ConsentMode::Unattended,
         allow_terminal: args.consent != ConsentMode::Unattended,
+        display_resize: nexa_agent::DisplayResizeConfig {
+            policy: args.display_resize_policy,
+            extra_resizable: args.resizable_displays,
+            allow_dpi_sync: args.allow_dpi_sync,
+            restore_dir: Some(args.data_dir.clone()),
+        },
     };
     let platform = os::platform()?;
     // Held until exit: dropping it removes the socket.

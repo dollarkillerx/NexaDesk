@@ -194,6 +194,8 @@ fn describe(d: &Display, index: usize) -> ScreenInfo {
         } else {
             format!("Display {}", index + 1)
         },
+        resizable: d.resizable,
+        scale_x100: d.scale_x100,
     }
 }
 
@@ -284,5 +286,140 @@ impl Platform for RealPlatform {
 
     fn clipboard(&self) -> Result<Box<dyn ClipPlatform>, String> {
         Ok(Box::new(Clipboard(WindowsClipboard::new())))
+    }
+
+    fn resize_display(
+        &self,
+        display_uid: u64,
+        _display_id: u32,
+        req_w: u32,
+        req_h: u32,
+        scale_x100: u32,
+        max_w: u32,
+        max_h: u32,
+        allow_dpi_sync: bool,
+        journal: Option<&nexa_agent::DisplayRestoreJournal>,
+        can_touch: &dyn Fn(u64) -> bool,
+    ) -> Result<bool, String> {
+        use nexa_media::display_mode::{
+            DisplayRect, DisplayRestoreEntry, choose_best_mode, compute_target_pixels,
+            is_significant_resize, reflow_display_rects,
+        };
+        use nexa_media::windows::display_mode::{
+            DisplayUpdate, apply_display_updates_atomic, enumerate_modes,
+        };
+
+        let all = displays()?;
+        let mut infos: Vec<(Display, ScreenInfo)> = all
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let s = describe(&d, i);
+                (d, s)
+            })
+            .collect();
+        let mut screen_list: Vec<ScreenInfo> = infos.iter().map(|(_, s)| s.clone()).collect();
+        nexa_agent::disambiguate_display_uids(&mut screen_list);
+        for ((_, s), disambig) in infos.iter_mut().zip(screen_list.into_iter()) {
+            s.uid = disambig.uid;
+        }
+
+        let (target_d, target_s) = infos
+            .iter()
+            .find(|(_, s)| s.uid == display_uid)
+            .ok_or_else(|| "target display not found".to_owned())?;
+
+        let (want_w, want_h) =
+            compute_target_pixels(req_w, req_h, scale_x100, allow_dpi_sync, max_w, max_h);
+        let available = enumerate_modes(&target_d.name);
+        let chosen = choose_best_mode(&available, want_w, want_h, max_w, max_h)
+            .ok_or_else(|| format!("no supported mode within {max_w}x{max_h} for {}", target_d.name))?;
+
+        if !is_significant_resize(
+            target_d.rect.2,
+            target_d.rect.3,
+            chosen.width,
+            chosen.height,
+        ) {
+            return Ok(false);
+        }
+
+        let rects: Vec<DisplayRect> = infos
+            .iter()
+            .map(|(d, s)| DisplayRect {
+                uid: s.uid,
+                x: d.rect.0,
+                y: d.rect.1,
+                width: d.rect.2,
+                height: d.rect.3,
+            })
+            .collect();
+        let (updated_rects, touched_uids) =
+            reflow_display_rects(&rects, target_s.uid, chosen.width, chosen.height);
+        for &uid in &touched_uids {
+            if !can_touch(uid) {
+                return Err("reflow would disturb a display not exclusively owned or resizable".into());
+            }
+        }
+
+        if let Some(j) = journal {
+            let originals: Vec<DisplayRestoreEntry> = touched_uids
+                .iter()
+                .filter_map(|&uid| infos.iter().find(|(_, s)| s.uid == uid))
+                .map(|(d, s)| DisplayRestoreEntry {
+                    display_uid: s.uid,
+                    device_name: d.name.clone(),
+                    adapter_luid_hi: d.adapter_luid.0,
+                    adapter_luid_lo: d.adapter_luid.1,
+                    target_id: d.target_id,
+                    width: d.rect.2,
+                    height: d.rect.3,
+                    refresh_hz: d.refresh_hz,
+                    pos_x: d.rect.0,
+                    pos_y: d.rect.1,
+                    dpi_scale_x100: d.scale_x100,
+                })
+                .collect();
+            j.record_originals(&originals)
+                .map_err(|e| format!("write display-restore journal: {e}"))?;
+        }
+
+        let updates: Vec<DisplayUpdate> = touched_uids
+            .iter()
+            .filter_map(|&uid| {
+                let (d, _) = infos.iter().find(|(_, s)| s.uid == uid)?;
+                let r = updated_rects.iter().find(|r| r.uid == uid)?;
+                Some(DisplayUpdate {
+                    device_name: d.name.clone(),
+                    width: r.width,
+                    height: r.height,
+                    pos_x: r.x,
+                    pos_y: r.y,
+                })
+            })
+            .collect();
+        apply_display_updates_atomic(&updates)?;
+        eprintln!(
+            "nexa-agent: resized Windows virtual display {} to {}x{}@{}Hz (non-persistent)",
+            target_d.name, chosen.width, chosen.height, chosen.refresh_hz
+        );
+        Ok(true)
+    }
+
+    fn restore_displays(
+        &self,
+        journal: Option<&nexa_agent::DisplayRestoreJournal>,
+    ) -> Result<(), String> {
+        let Some(j) = journal else {
+            return Ok(());
+        };
+        let entries = j.load();
+        if entries.is_empty() {
+            return Ok(());
+        }
+        follow_input_desktop(true);
+        nexa_media::windows::display_mode::replay_restore_entries(&entries)?;
+        let _ = j.clear();
+        Ok(())
     }
 }
