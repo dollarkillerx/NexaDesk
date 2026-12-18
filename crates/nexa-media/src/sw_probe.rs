@@ -308,50 +308,77 @@ fn bitrate_cap_for_pixels(max_pixels: u32, max_fps: u32) -> u32 {
 /// bands, thin 1 px borders, and smooth gradient panels) so software encoders exercise real
 /// transform/quantization/motion-estimation work instead of flat-gray skip blocks.
 ///
-/// `shift_x` translates an inner UI panel horizontally to simulate window scrolling / dragging
-/// for realistic P-frame residual coding.
+/// `shift_x` translates an active ~25% foreground window/editor viewport horizontally to
+/// simulate typical desktop interaction (scrolling/typing/dragging a window) without
+/// triggering pathological full-screen hash-search stalls in screen-content encoders.
 pub fn make_procedural_bgra(width: u32, height: u32, shift_x: u32) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
     let mut buf = vec![0u8; w * h * 4];
     let shift = shift_x as usize;
 
+    // Active moving foreground region (~50% width x 50% height = ~25% of frame area).
+    let win_y0 = h / 4;
+    let win_y1 = (h * 3) / 4;
+    let win_x0 = (w / 4 + shift).min(w);
+    let win_x1 = ((w * 3) / 4 + shift).min(w);
+
     for y in 0..h {
         let row = &mut buf[y * w * 4..(y + 1) * w * 4];
-        let in_panel_y = y >= h / 6 && y < (h * 5) / 6;
-        let is_border_y = y == h / 6 || y == (h * 5) / 6 - 1 || y % 48 == 0;
+        let in_win_y = y >= win_y0 && y < win_y1;
+        let is_grid_y = y % 48 == 0;
+        let in_bg_panel_y = y >= h / 8 && y < (h * 7) / 8;
         for x in 0..w {
             let p = x * 4;
-            let in_panel_x = x >= (w / 10 + shift) && x < ((w * 9) / 10 + shift).min(w);
-            let (b, g, r) = if is_border_y || x % 128 == 0 {
-                // Crisp 1 px window/grid lines.
+            let in_win = in_win_y && x >= win_x0 && x < win_x1;
+            let (b, g, r) = if in_win {
+                let is_win_border =
+                    y == win_y0 || y + 1 == win_y1 || x == win_x0 || x + 1 == win_x1;
+                if is_win_border {
+                    (140u8, 152u8, 168u8)
+                } else {
+                    let lx = x.wrapping_sub(win_x0);
+                    let ly = y.wrapping_sub(win_y0);
+                    let char_row = ly % 18;
+                    let char_col = lx % 10;
+                    let line_hash = ((ly / 18).wrapping_mul(31) ^ (lx / 10).wrapping_mul(17)) & 7;
+                    if (3..=12).contains(&char_row)
+                        && (1..=7).contains(&char_col)
+                        && ((char_row ^ char_col ^ line_hash) & 3) != 0
+                    {
+                        match line_hash & 3 {
+                            0 => (230, 232, 236),
+                            1 => (240, 196, 120),
+                            2 => (140, 212, 168),
+                            _ => (150, 186, 245),
+                        }
+                    } else {
+                        (30, 32, 38)
+                    }
+                }
+            } else if is_grid_y || x % 128 == 0 {
                 (76u8, 82u8, 92u8)
-            } else if in_panel_y && in_panel_x {
-                // Simulated high-contrast text rows on dark IDE surface.
-                let lx = x.wrapping_sub(shift);
-                let ly = y;
-                let char_row = ly % 18;
-                let char_col = lx % 10;
-                let line_hash = ((ly / 18).wrapping_mul(31) ^ (lx / 10).wrapping_mul(17)) & 7;
-                if (3..=12).contains(&char_row)
-                    && (1..=7).contains(&char_col)
+            } else if in_bg_panel_y && x >= w / 10 && x < (w * 9) / 10 {
+                // Static background IDE/text content (exercises full-frame IDR complexity).
+                let char_row = y % 18;
+                let char_col = x % 10;
+                let line_hash = ((y / 18).wrapping_mul(29) ^ (x / 10).wrapping_mul(13)) & 7;
+                if (3..=11).contains(&char_row)
+                    && (1..=6).contains(&char_col)
                     && ((char_row ^ char_col ^ line_hash) & 3) != 0
                 {
-                    // Light text glyphs with syntax-like color variation.
-                    match line_hash & 3 {
-                        0 => (230, 232, 236),
-                        1 => (240, 196, 120),
-                        2 => (140, 212, 168),
-                        _ => (150, 186, 245),
-                    }
+                    (192, 198, 206)
                 } else {
-                    (28, 29, 34)
+                    (24, 25, 30)
                 }
             } else {
-                // Smooth desktop wallpaper gradient (exercises subtle luma/chroma quantization).
                 let gx = ((x * 160) / w.max(1)) as u8;
                 let gy = ((y * 140) / h.max(1)) as u8;
-                (40u8.saturating_add(gx), 34u8.saturating_add(gy / 2), 30u8.saturating_add(gy))
+                (
+                    40u8.saturating_add(gx),
+                    34u8.saturating_add(gy / 2),
+                    30u8.saturating_add(gy),
+                )
             };
             row[p] = b;
             row[p + 1] = g;

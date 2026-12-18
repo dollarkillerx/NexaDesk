@@ -34,6 +34,9 @@ use crate::{
 pub const OPENH264_MAX_WIDTH: u32 = 1920;
 pub const OPENH264_MAX_HEIGHT: u32 = 1080;
 pub const OPENH264_MAX_FPS: u32 = 30;
+/// Hard dimension limit enforced by the `openh264` crate's `Encoder::reinit` (Level 5.2).
+const OPENH264_HARD_MAX_EDGE: u32 = 3840;
+const OPENH264_HARD_MAX_MINOR: u32 = 2160;
 
 pub struct OpenH264Encoder {
     inner: O264Encoder,
@@ -49,6 +52,9 @@ pub struct OpenH264Encoder {
     last_acked: Option<FrameId>,
     started_at: Instant,
     last_ts_ms: Option<u64>,
+    /// Reusable NV12 scratch buffer fed by `convert::bgra_to_nv12_into` (AVX2 1:1 fast path
+    /// + multi-threaded area-averaging downscaler so 1 px text strokes stay crisp when scaling).
+    nv12_scratch: CpuFrame,
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
     v_buf: Vec<u8>,
@@ -98,8 +104,16 @@ impl OpenH264Encoder {
     /// Creates an encoder bounded by the probed [`sw_profile()`].
     pub fn new(config: EncoderConfig) -> Result<Self> {
         let profile = sw_profile();
-        let width = (config.width.min(profile.max_edge) & !1).max(16);
-        let height = (config.height.min(profile.max_edge) & !1).max(16);
+        let max_edge = profile.max_edge.min(OPENH264_HARD_MAX_EDGE);
+        let mut width = (config.width.min(max_edge) & !1).max(16);
+        let mut height = (config.height.min(max_edge) & !1).max(16);
+        if width.min(height) > OPENH264_HARD_MAX_MINOR {
+            if width <= height {
+                width = OPENH264_HARD_MAX_MINOR;
+            } else {
+                height = OPENH264_HARD_MAX_MINOR;
+            }
+        }
         let fps = config.fps.clamp(1, profile.max_fps.max(1));
         Self::new_with_limits(
             EncoderConfig {
@@ -144,6 +158,12 @@ impl OpenH264Encoder {
             last_acked: None,
             started_at: Instant::now(),
             last_ts_ms: None,
+            nv12_scratch: CpuFrame {
+                width: 0,
+                height: 0,
+                y: Vec::new(),
+                uv: Vec::new(),
+            },
             y_buf: vec![16; y_len],
             u_buf: vec![128; uv_len],
             v_buf: vec![128; uv_len],
@@ -158,59 +178,22 @@ impl OpenH264Encoder {
             return Err(MediaError::Other("invalid BGRA frame geometry".into()));
         }
 
-        let dw = self.width as usize;
-        let dh = self.height as usize;
-        let uv_w = dw / 2;
-        let data: &[u8] = &src.data;
-
-        // BT.709 limited-range RGB -> I420 (fixed-point 8-bit) with nearest-neighbor scale if needed.
-        for y in 0..dh {
-            let sy = if sh == dh { y } else { (y * sh) / dh };
-            let row = &data[sy * stride..sy * stride + sw * 4];
-            let y_row = &mut self.y_buf[y * dw..(y + 1) * dw];
-            for (x, dst_y) in y_row.iter_mut().enumerate().take(dw) {
-                let sx = if sw == dw { x } else { (x * sw) / dw };
-                let p = sx * 4;
-                let b = i32::from(row[p]);
-                let g = i32::from(row[p + 1]);
-                let r = i32::from(row[p + 2]);
-                let yv = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-                *dst_y = yv.clamp(16, 235) as u8;
-            }
-        }
-
-        for cy in 0..(dh / 2) {
-            let sy = if sh == dh { cy * 2 } else { (cy * 2 * sh) / dh };
-            let sy2 = (sy + 1).min(sh - 1);
-            let r0 = &data[sy * stride..sy * stride + sw * 4];
-            let r1 = &data[sy2 * stride..sy2 * stride + sw * 4];
-            let u_row = &mut self.u_buf[cy * uv_w..(cy + 1) * uv_w];
-            let v_row = &mut self.v_buf[cy * uv_w..(cy + 1) * uv_w];
-            for cx in 0..uv_w {
-                let sx = if sw == dw { cx * 2 } else { (cx * 2 * sw) / dw };
-                let sx2 = (sx + 1).min(sw - 1);
-                let p00 = sx * 4;
-                let p01 = sx2 * 4;
-                let b = (i32::from(r0[p00])
-                    + i32::from(r0[p01])
-                    + i32::from(r1[p00])
-                    + i32::from(r1[p01]))
-                    >> 2;
-                let g = (i32::from(r0[p00 + 1])
-                    + i32::from(r0[p01 + 1])
-                    + i32::from(r1[p00 + 1])
-                    + i32::from(r1[p01 + 1]))
-                    >> 2;
-                let r = (i32::from(r0[p00 + 2])
-                    + i32::from(r0[p01 + 2])
-                    + i32::from(r1[p00 + 2])
-                    + i32::from(r1[p01 + 2]))
-                    >> 2;
-                let u = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-                u_row[cx] = u.clamp(16, 240) as u8;
-                v_row[cx] = v.clamp(16, 240) as u8;
-            }
+        // Reuse the shared BT.709 converter: AVX2 fast path on 1:1 frames, and
+        // multi-threaded area-averaging downscale when `sw != dw || sh != dh` so thin
+        // UI/text strokes never drop out as they did under nearest-neighbor point sampling.
+        crate::convert::bgra_to_nv12_into(
+            &src.data,
+            src.width,
+            src.height,
+            stride,
+            self.width,
+            self.height,
+            &mut self.nv12_scratch,
+        );
+        self.y_buf.copy_from_slice(&self.nv12_scratch.y);
+        for (i, pair) in self.nv12_scratch.uv.chunks_exact(2).enumerate() {
+            self.u_buf[i] = pair[0];
+            self.v_buf[i] = pair[1];
         }
         Ok(())
     }
@@ -454,11 +437,12 @@ pub fn probe_caps() -> Caps {
     // If at least one rung passed (or an explicit override was set), advertise H.264 4:2:0
     // using `max_edge x max_edge` on the wire while host `Builder::build` enforces `max_pixels`.
     if !profile.probed_rungs.is_empty() || profile.override_applied.is_some() {
+        let max_edge = profile.max_edge.min(OPENH264_HARD_MAX_EDGE);
         encode.push(CodecCap {
             codec: Codec::H264 as i32,
             chroma: Chroma::Yuv420 as i32,
-            max_w: profile.max_edge,
-            max_h: profile.max_edge,
+            max_w: max_edge,
+            max_h: max_edge,
         });
     }
     let ltr = !encode.is_empty();
@@ -563,6 +547,7 @@ mod tests {
     #[test]
     fn openh264_probe_caps_matches_probed_sw_profile_with_ltr() {
         let profile = sw_profile();
+        eprintln!("linux openh264 sw_profile: {}", profile.summary());
         assert!(profile.probed);
         assert!(!profile.probed_rungs.is_empty());
 
@@ -570,9 +555,38 @@ mod tests {
         assert_eq!(caps.encode.len(), 1);
         assert_eq!(caps.encode[0].codec, Codec::H264 as i32);
         assert_eq!(caps.encode[0].chroma, Chroma::Yuv420 as i32);
-        assert_eq!(caps.encode[0].max_w, profile.max_edge);
-        assert_eq!(caps.encode[0].max_h, profile.max_edge);
+        assert_eq!(caps.encode[0].max_w, profile.max_edge.min(OPENH264_HARD_MAX_EDGE));
+        assert_eq!(caps.encode[0].max_h, profile.max_edge.min(OPENH264_HARD_MAX_EDGE));
         assert!(caps.ltr);
         assert_eq!(caps.max_fps, profile.max_fps);
+    }
+
+    #[test]
+    fn openh264_downscale_preserves_one_pixel_stroke() {
+        // 192 -> 128 (2:3 ratio, same as 1920 -> 1280): nearest-neighbor drops column 2,
+        // whereas area-averaging keeps a visible bright luma stroke.
+        let (sw, sh, dw, dh) = (192u32, 64u32, 128u32, 64u32);
+        let mut bgra = vec![0u8; (sw * sh * 4) as usize];
+        for y in 0..sh as usize {
+            let p = (y * sw as usize + 2) * 4;
+            bgra[p..p + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let cfg = EncoderConfig {
+            codec: Codec::H264,
+            chroma: Chroma::Yuv420,
+            mode: nexa_wire::control::Mode::Office,
+            width: dw,
+            height: dh,
+            fps: 30,
+            bitrate_bps: 2_000_000,
+        };
+        let mut enc = OpenH264Encoder::new_with_limits(cfg, 12_000_000).expect("init");
+        let src = BgraFrame::from_vec(sw, sh, sw * 4, 1, bgra);
+        enc.fill_i420_from_bgra(&src).expect("fill");
+        let row_max = *enc.y_buf[..dw as usize].iter().max().unwrap();
+        assert!(
+            row_max > 60,
+            "1 px stroke vanished during downscale (row_max={row_max})"
+        );
     }
 }
