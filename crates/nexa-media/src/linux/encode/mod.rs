@@ -204,13 +204,10 @@ fn probe_live_uncached() -> EncoderReport {
                 skipped,
             };
         }
-    } else {
+    } else if let Some(kind) = forced {
         skipped.push((
             EncoderKind::Nvenc,
-            format!(
-                "skipped by NEXA_LINUX_ENCODER={} override",
-                forced.unwrap().as_str()
-            ),
+            format!("skipped by NEXA_LINUX_ENCODER={} override", kind.as_str()),
         ));
     }
 

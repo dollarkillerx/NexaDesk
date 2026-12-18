@@ -754,63 +754,64 @@ fn run_video_loop(
             // Safe in-callback DMA-BUF zero-copy path (NVIDIA EGL-CUDA):
             // Requires SPA_META_SyncTimeline on NVIDIA; imports + GPU-copies into owned
             // pooled CUDA surface synchronously before `_pw_guard` requeues `pw_buffer`.
-            if d0.type_ == libspa::sys::SPA_DATA_DmaBuf && !dmabuf_locked_off {
-                if let Some(ref importer) = egl_cuda {
-                    let sync_fds: Vec<i32> = datas
-                        .iter()
-                        .skip(1)
-                        .filter(|d| d.type_ == libspa::sys::SPA_DATA_SyncObj && d.fd >= 0)
-                        .map(|d| d.fd as i32)
-                        .collect();
-                    let timeline = sync_points.and_then(|(acq_pt, rel_pt)| {
-                        let acq_fd = *sync_fds.first()?;
-                        let rel_fd = *sync_fds.get(1).unwrap_or(&acq_fd);
-                        Some(SyncTimelineInfo {
-                            acquire_fd: acq_fd,
-                            acquire_point: acq_pt,
-                            release_fd: rel_fd,
-                            release_point: rel_pt,
-                        })
-                    });
-                    if timeline.is_none() {
-                        // Mandatory SPA_META_SyncTimeline absent on NVIDIA -> lock to FramePool MemFd.
-                        eprintln!(
-                            "[nexa-media/pipewire] NVIDIA DMA-BUF missing SPA_META_SyncTimeline; locking stream to FramePool MemFd"
-                        );
-                        dmabuf_locked_off = true;
-                    } else if d0.fd >= 0 {
-                        // DRM_FORMAT_XRGB8888 ('XR24') / DRM_FORMAT_XBGR8888 ('XB24')
-                        let fourcc: u32 = if fmt.2 { 0x3432_4258 } else { 0x3432_5258 };
-                        let content_epoch = epoch.fetch_add(1, Relaxed);
-                        match importer.import_in_callback(
-                            d0.fd as i32,
-                            fourcc,
-                            fmt.0,
-                            fmt.1,
-                            stride,
-                            offset as u32,
-                            0x00ff_ffff_ffff_ffffu64, // DRM_FORMAT_MOD_INVALID (implicit modifier)
-                            content_epoch,
-                            timeline,
-                        ) {
-                            Ok(gpu_surf) => {
-                                let seq = pic_seq.fetch_add(1, Relaxed);
-                                let pic = CapturedPicture {
-                                    seq,
-                                    surface: PictureSurface::Gpu(gpu_surf),
-                                    captured_at,
-                                    dirty: Vec::new(), // Drop dirty-row partial upload on GPU zero-copy path
-                                    cursor: cursor_hub.snapshot(),
-                                };
-                                let _ = tx.try_send(PwEvent::Picture(pic));
-                                return;
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "[nexa-media/pipewire] EGL-CUDA DMA-BUF import failed ({e}); locking stream to FramePool MemFd"
-                                );
-                                dmabuf_locked_off = true;
-                            }
+            if d0.type_ == libspa::sys::SPA_DATA_DmaBuf
+                && !dmabuf_locked_off
+                && let Some(ref importer) = egl_cuda
+            {
+                let sync_fds: Vec<i32> = datas
+                    .iter()
+                    .skip(1)
+                    .filter(|d| d.type_ == libspa::sys::SPA_DATA_SyncObj && d.fd >= 0)
+                    .map(|d| d.fd as i32)
+                    .collect();
+                let timeline = sync_points.and_then(|(acq_pt, rel_pt)| {
+                    let acq_fd = *sync_fds.first()?;
+                    let rel_fd = *sync_fds.get(1).unwrap_or(&acq_fd);
+                    Some(SyncTimelineInfo {
+                        acquire_fd: acq_fd,
+                        acquire_point: acq_pt,
+                        release_fd: rel_fd,
+                        release_point: rel_pt,
+                    })
+                });
+                if timeline.is_none() {
+                    // Mandatory SPA_META_SyncTimeline absent on NVIDIA -> lock to FramePool MemFd.
+                    eprintln!(
+                        "[nexa-media/pipewire] NVIDIA DMA-BUF missing SPA_META_SyncTimeline; locking stream to FramePool MemFd"
+                    );
+                    dmabuf_locked_off = true;
+                } else if d0.fd >= 0 {
+                    // DRM_FORMAT_XRGB8888 ('XR24') / DRM_FORMAT_XBGR8888 ('XB24')
+                    let fourcc: u32 = if fmt.2 { 0x3432_4258 } else { 0x3432_5258 };
+                    let content_epoch = epoch.fetch_add(1, Relaxed);
+                    match importer.import_in_callback(
+                        d0.fd as i32,
+                        fourcc,
+                        fmt.0,
+                        fmt.1,
+                        stride,
+                        offset as u32,
+                        0x00ff_ffff_ffff_ffffu64, // DRM_FORMAT_MOD_INVALID (implicit modifier)
+                        content_epoch,
+                        timeline,
+                    ) {
+                        Ok(gpu_surf) => {
+                            let seq = pic_seq.fetch_add(1, Relaxed);
+                            let pic = CapturedPicture {
+                                seq,
+                                surface: PictureSurface::Gpu(gpu_surf),
+                                captured_at,
+                                dirty: Vec::new(), // Drop dirty-row partial upload on GPU zero-copy path
+                                cursor: cursor_hub.snapshot(),
+                            };
+                            let _ = tx.try_send(PwEvent::Picture(pic));
+                            return;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[nexa-media/pipewire] EGL-CUDA DMA-BUF import failed ({e}); locking stream to FramePool MemFd"
+                            );
+                            dmabuf_locked_off = true;
                         }
                     }
                 }
@@ -867,30 +868,29 @@ fn run_video_loop(
             }
 
             // `pw_buf` drops at the end of this scope -> immediately returned to PipeWire!
-            if let Some(data) = pixels {
-                if let Some(needed) = (fmt.1 as usize).checked_mul(stride as usize)
-                    && stride >= fmt.0.saturating_mul(4)
-                    && data.len() >= needed
-                {
-                    let content_epoch = epoch.fetch_add(1, Relaxed);
-                    // Increment `seq` before `try_send` so a dropped frame leaves a gap
-                    // (`pic.seq > last_seq + 1`), forcing full-frame upload on the next frame.
-                    let seq = pic_seq.fetch_add(1, Relaxed);
-                    let pic = CapturedPicture {
-                        seq,
-                        surface: PictureSurface::Bgra(Arc::new(BgraFrame {
-                            width: fmt.0,
-                            height: fmt.1,
-                            stride,
-                            content_epoch,
-                            data,
-                        })),
-                        captured_at,
-                        dirty,
-                        cursor: cursor_hub.snapshot(),
-                    };
-                    let _ = tx.try_send(PwEvent::Picture(pic));
-                }
+            if let Some(data) = pixels
+                && let Some(needed) = (fmt.1 as usize).checked_mul(stride as usize)
+                && stride >= fmt.0.saturating_mul(4)
+                && data.len() >= needed
+            {
+                let content_epoch = epoch.fetch_add(1, Relaxed);
+                // Increment `seq` before `try_send` so a dropped frame leaves a gap
+                // (`pic.seq > last_seq + 1`), forcing full-frame upload on the next frame.
+                let seq = pic_seq.fetch_add(1, Relaxed);
+                let pic = CapturedPicture {
+                    seq,
+                    surface: PictureSurface::Bgra(Arc::new(BgraFrame {
+                        width: fmt.0,
+                        height: fmt.1,
+                        stride,
+                        content_epoch,
+                        data,
+                    })),
+                    captured_at,
+                    dirty,
+                    cursor: cursor_hub.snapshot(),
+                };
+                let _ = tx.try_send(PwEvent::Picture(pic));
             }
         })
         .register()

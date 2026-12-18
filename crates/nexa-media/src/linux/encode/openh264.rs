@@ -120,14 +120,14 @@ impl OpenH264Encoder {
             let sy = if sh == dh { y } else { (y * sh) / dh };
             let row = &data[sy * stride..sy * stride + sw * 4];
             let y_row = &mut self.y_buf[y * dw..(y + 1) * dw];
-            for x in 0..dw {
+            for (x, dst_y) in y_row.iter_mut().enumerate().take(dw) {
                 let sx = if sw == dw { x } else { (x * sw) / dw };
                 let p = sx * 4;
                 let b = i32::from(row[p]);
                 let g = i32::from(row[p + 1]);
                 let r = i32::from(row[p + 2]);
                 let yv = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-                y_row[x] = yv.clamp(16, 235) as u8;
+                *dst_y = yv.clamp(16, 235) as u8;
             }
         }
 

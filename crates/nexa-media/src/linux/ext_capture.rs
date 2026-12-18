@@ -2,7 +2,7 @@
 //! [`super::broker::ExtWaylandBroker`].
 //!
 //! Captures frames from a `wl_output` via `ext_output_image_capture_source_manager_v1`
-//! + `ext_image_copy_capture_manager_v1` into a `memfd_create` `wl_shm` buffer, copies
+//! and `ext_image_copy_capture_manager_v1` into a `memfd_create` `wl_shm` buffer, copies
 //! pixels into our bounded [`FramePool`] with monotonic `seq` + compositor `damage`
 //! rectangles, and feeds directly into the shared `Fanout` / `LinuxCapturer` pipeline.
 
@@ -183,17 +183,15 @@ struct CaptureState {
 
 fn pick_shm_format(formats: &[wl_shm::Format]) -> Option<wl_shm::Format> {
     // Prefer native little-endian BGRX/BGRA (zero swizzle into NexaDesk BgraFrame).
-    for &preferred in &[
+    [
         wl_shm::Format::Xrgb8888,
         wl_shm::Format::Argb8888,
         wl_shm::Format::Xbgr8888,
         wl_shm::Format::Abgr8888,
-    ] {
-        if formats.contains(&preferred) {
-            return Some(preferred);
-        }
-    }
-    None
+    ]
+    .iter()
+    .find(|&&preferred| formats.contains(&preferred))
+    .copied()
 }
 
 fn copy_shm_to_bgra(src: &[u8], dst: &mut [u8], format: wl_shm::Format) {
@@ -384,10 +382,10 @@ impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, (
                 state.pending_width = width;
                 state.pending_height = height;
             }
-            ext_image_copy_capture_session_v1::Event::ShmFormat { format } => {
-                if let WEnum::Value(fmt) = format {
-                    state.pending_formats.push(fmt);
-                }
+            ext_image_copy_capture_session_v1::Event::ShmFormat {
+                format: WEnum::Value(fmt),
+            } => {
+                state.pending_formats.push(fmt);
             }
             ext_image_copy_capture_session_v1::Event::Done => {
                 if state.pending_width > 0 && state.pending_height > 0 {
@@ -425,20 +423,18 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()> f
                 y,
                 width,
                 height,
-            } => {
-                if width > 0 && height > 0 && state.width > 0 && state.height > 0 {
-                    let x0 = x.clamp(0, state.width as i32) as u32;
-                    let y0 = y.clamp(0, state.height as i32) as u32;
-                    let x1 = x.saturating_add(width).clamp(0, state.width as i32) as u32;
-                    let y1 = y.saturating_add(height).clamp(0, state.height as i32) as u32;
-                    if x1 > x0 && y1 > y0 {
-                        state.frame_damage.push(Rect {
-                            x: x0,
-                            y: y0,
-                            w: x1 - x0,
-                            h: y1 - y0,
-                        });
-                    }
+            } if width > 0 && height > 0 && state.width > 0 && state.height > 0 => {
+                let x0 = x.clamp(0, state.width as i32) as u32;
+                let y0 = y.clamp(0, state.height as i32) as u32;
+                let x1 = x.saturating_add(width).clamp(0, state.width as i32) as u32;
+                let y1 = y.saturating_add(height).clamp(0, state.height as i32) as u32;
+                if x1 > x0 && y1 > y0 {
+                    state.frame_damage.push(Rect {
+                        x: x0,
+                        y: y0,
+                        w: x1 - x0,
+                        h: y1 - y0,
+                    });
                 }
             }
             ext_image_copy_capture_frame_v1::Event::Ready => {

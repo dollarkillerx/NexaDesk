@@ -289,15 +289,11 @@ impl Dispatch<wl_output::WlOutput, usize> for OutputEnumState {
             wl_output::Event::Scale { factor } => {
                 out.scale = factor.max(1);
             }
-            wl_output::Event::Name { name } => {
-                if !name.is_empty() {
-                    out.name = name;
-                }
+            wl_output::Event::Name { name } if !name.is_empty() => {
+                out.name = name;
             }
-            wl_output::Event::Description { description } => {
-                if !description.is_empty() {
-                    out.description = description;
-                }
+            wl_output::Event::Description { description } if !description.is_empty() => {
+                out.description = description;
             }
             _ => {}
         }
@@ -332,20 +328,16 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, usize> for OutputEnumState {
             zxdg_output_v1::Event::LogicalPosition { x, y } => {
                 out.xdg_pos = Some((x, y));
             }
-            zxdg_output_v1::Event::LogicalSize { width, height } => {
-                if width > 0 && height > 0 {
-                    out.xdg_size = Some((width, height));
-                }
+            zxdg_output_v1::Event::LogicalSize { width, height } if width > 0 && height > 0 => {
+                out.xdg_size = Some((width, height));
             }
-            zxdg_output_v1::Event::Name { name } => {
-                if out.name.is_empty() && !name.is_empty() {
-                    out.name = name;
-                }
+            zxdg_output_v1::Event::Name { name } if out.name.is_empty() && !name.is_empty() => {
+                out.name = name;
             }
-            zxdg_output_v1::Event::Description { description } => {
-                if out.description.is_empty() && !description.is_empty() {
-                    out.description = description;
-                }
+            zxdg_output_v1::Event::Description { description }
+                if out.description.is_empty() && !description.is_empty() =>
+            {
+                out.description = description;
             }
             _ => {}
         }

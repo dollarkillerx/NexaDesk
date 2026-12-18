@@ -306,13 +306,11 @@ impl Dispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for WlClip
                 }
                 state.current_offer = Some((offer, mimes));
             }
-            ext_data_control_device_v1::Event::PrimarySelection { id } => {
+            ext_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
                 // We sync regular clipboard only; destroy primary selection offers immediately
                 // to avoid leaking protocol objects.
-                if let Some(offer) = id {
-                    state.pending_offers.remove(&offer.id());
-                    offer.destroy();
-                }
+                state.pending_offers.remove(&offer.id());
+                offer.destroy();
             }
             ext_data_control_device_v1::Event::Finished => {
                 state.finished = true;
