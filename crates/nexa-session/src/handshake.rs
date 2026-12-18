@@ -670,19 +670,13 @@ pub async fn host_handshake_from(
         answer = Some(got);
     }
 
-    let mut perms = match (&decision, &answer) {
-        (_, Some(a)) => a.perms.clone(),
-        (AccessDecision::Allow { perms }, None) => perms.clone(),
-        // By a secret: everything a person at the host could grant, subject to
-        // `policy.allow_terminal` (disabled in `--consent unattended`).
-        (AccessDecision::NeedsConsent(_), None) if by_secret => {
-            let mut p = owner_perms();
-            p.terminal &= cfg.policy.allow_terminal;
-            p
-        }
-        _ => unreachable!("every other decision returned above or produced an answer"),
-    };
-    perms.input &= (cfg.input_available)();
+    let perms = resolve_granted_perms(
+        &decision,
+        answer.as_ref(),
+        by_secret,
+        cfg.policy.allow_terminal,
+        (cfg.input_available)(),
+    );
     if !perms.view {
         return Err(refuse(
             conn,
@@ -946,6 +940,27 @@ async fn viewer_inner(
     }
 }
 
+/// Resolves effective session permissions after access decision & optional consent,
+/// enforcing `policy.allow_terminal` across EVERY path (including previously saved
+/// `AccessDecision::Allow` pairings when running under `--consent unattended`).
+fn resolve_granted_perms(
+    decision: &AccessDecision,
+    answer: Option<&ConsentAnswer>,
+    by_secret: bool,
+    policy_allow_terminal: bool,
+    input_available: bool,
+) -> Permissions {
+    let mut perms = match (decision, answer) {
+        (_, Some(a)) => a.perms.clone(),
+        (AccessDecision::Allow { perms }, None) => perms.clone(),
+        (AccessDecision::NeedsConsent(_), None) if by_secret => owner_perms(),
+        _ => unreachable!("every other decision returned above or produced an answer"),
+    };
+    perms.terminal &= policy_allow_terminal;
+    perms.input &= input_available;
+    perms
+}
+
 /// Whether an agent may go on with this host: only one that let it in as an agent,
 /// so its person was told (docs/MCP.md §4.1). Other viewers always may.
 fn agent_acknowledged(agent: bool, accept: &SessionAccept) -> bool {
@@ -1003,5 +1018,41 @@ mod tests {
         }
         let fresh: IpAddr = "2001:db8:5:6:dead::1".parse().unwrap();
         assert!(!limiter.allow_at(Source::of(fresh), t));
+    }
+
+    #[test]
+    fn unattended_clamps_terminal_on_saved_pairing_and_secret_login() {
+        let saved = AccessDecision::Allow {
+            perms: Permissions {
+                view: true,
+                input: true,
+                clipboard: true,
+                file: false,
+                audio: true,
+                terminal: true,
+            },
+        };
+        // Under --consent unattended (`policy_allow_terminal = false`), even a previously
+        // saved pairing with `terminal = true` must NOT receive automatic shell access.
+        let clamped_saved = resolve_granted_perms(&saved, None, false, false, true);
+        assert!(clamped_saved.view);
+        assert!(clamped_saved.input);
+        assert!(!clamped_saved.terminal);
+
+        // Secret login under unattended must also clamp terminal.
+        let secret_decision = AccessDecision::NeedsConsent(ConsentPrompt {
+            perms: owner_perms(),
+            offer_save: false,
+            save_default: false,
+            offer_skip_next_time: false,
+        });
+        let clamped_secret = resolve_granted_perms(&secret_decision, None, true, false, true);
+        assert!(clamped_secret.view);
+        assert!(!clamped_secret.terminal);
+
+        // Interactive mode (`policy_allow_terminal = true`) preserves terminal permission.
+        let allowed_saved = resolve_granted_perms(&saved, None, false, true, false);
+        assert!(allowed_saved.terminal);
+        assert!(!allowed_saved.input);
     }
 }

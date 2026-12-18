@@ -92,8 +92,137 @@ impl Drop for NvencEncoder {
     }
 }
 
-/// Reads the first DRM render node's PCI slot address (`/sys/class/drm/renderD*/device/uevent`).
+fn pci_slot_from_uevent(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(slot) = line.strip_prefix("PCI_SLOT_NAME=") {
+            let s = slot.trim();
+            if !s.is_empty() {
+                return Some(s.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn wayland_compositor_main_device_pci() -> Option<String> {
+    use wayland_client::{Connection, Dispatch, QueueHandle, protocol::wl_registry};
+    use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+        zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
+    };
+
+    struct State {
+        dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
+        main_dev: Option<libc::dev_t>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for State {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+                && interface == "zwp_linux_dmabuf_v1"
+                && version >= 4
+                && state.dmabuf.is_none()
+            {
+                state.dmabuf = Some(registry.bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(
+                    name,
+                    4,
+                    qh,
+                    (),
+                ));
+            }
+        }
+    }
+
+    impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for State {
+        fn event(
+            _: &mut Self,
+            _: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+            _: zwp_linux_dmabuf_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for State {
+        fn event(
+            state: &mut Self,
+            _: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+            event: zwp_linux_dmabuf_feedback_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } = event
+                && device.len() == std::mem::size_of::<libc::dev_t>()
+            {
+                let mut dev: libc::dev_t = 0;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        device.as_ptr(),
+                        (&mut dev as *mut libc::dev_t).cast::<u8>(),
+                        std::mem::size_of::<libc::dev_t>(),
+                    );
+                }
+                state.main_dev = Some(dev);
+            }
+        }
+    }
+
+    let conn = Connection::connect_to_env().ok()?;
+    let mut queue = conn.new_event_queue::<State>();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut state = State {
+        dmabuf: None,
+        main_dev: None,
+    };
+    queue.roundtrip(&mut state).ok()?;
+    let dmabuf = state.dmabuf.as_ref()?;
+    let feedback = dmabuf.get_default_feedback(&qh, ());
+    queue.roundtrip(&mut state).ok()?;
+    feedback.destroy();
+
+    let dev = state.main_dev?;
+    let major = libc::major(dev);
+    let minor = libc::minor(dev);
+    let uevent = std::path::PathBuf::from(format!("/sys/dev/char/{major}:{minor}/device/uevent"));
+    pci_slot_from_uevent(&uevent)
+}
+
+/// Identifies the active Wayland compositor's DRM render GPU PCI slot:
+/// 1. Explicit `NEXA_LINUX_RENDER_NODE` override (PCI slot or `/dev/dri/renderD*` path).
+/// 2. Authoritative Wayland `zwp_linux_dmabuf_v1::get_default_feedback` `main_device`.
+/// 3. Unambiguous single-GPU fallback (returns `Some` only when `/sys/class/drm/renderD*`
+///    exposes a single GPU PCI slot; fails closed with `None` on ambiguous multi-GPU hosts).
 pub fn primary_drm_render_pci() -> Option<String> {
+    if let Ok(raw) = std::env::var("NEXA_LINUX_RENDER_NODE") {
+        let s = raw.trim();
+        if !s.is_empty() {
+            if let Some(node) = s.strip_prefix("/dev/dri/") {
+                let uevent = std::path::PathBuf::from(format!("/sys/class/drm/{node}/device/uevent"));
+                return pci_slot_from_uevent(&uevent);
+            }
+            return Some(s.to_owned());
+        }
+    }
+
+    if let Some(pci) = wayland_compositor_main_device_pci() {
+        return Some(pci);
+    }
+
     let mut nodes: Vec<_> = std::fs::read_dir("/sys/class/drm")
         .ok()?
         .filter_map(|e| e.ok())
@@ -104,20 +233,19 @@ pub fn primary_drm_render_pci() -> Option<String> {
         })
         .collect();
     nodes.sort_by_key(|e| e.file_name());
+    let mut slots: Vec<String> = Vec::new();
     for entry in nodes {
-        let uevent = entry.path().join("device/uevent");
-        if let Ok(text) = std::fs::read_to_string(uevent) {
-            for line in text.lines() {
-                if let Some(slot) = line.strip_prefix("PCI_SLOT_NAME=") {
-                    let s = slot.trim();
-                    if !s.is_empty() {
-                        return Some(s.to_owned());
-                    }
-                }
-            }
+        if let Some(slot) = pci_slot_from_uevent(&entry.path().join("device/uevent"))
+            && !slots.iter().any(|existing| existing.eq_ignore_ascii_case(&slot))
+        {
+            slots.push(slot);
         }
     }
-    None
+    if slots.len() == 1 {
+        slots.into_iter().next()
+    } else {
+        None
+    }
 }
 
 impl NvencEncoder {

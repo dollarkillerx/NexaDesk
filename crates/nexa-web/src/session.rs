@@ -462,7 +462,8 @@ pub(crate) async fn run(mut ws: Pipe, peer: SocketAddr, path: rtc::Path, shared:
         )
     });
     let (audio_tx, audio_rx) = mpsc::channel(8);
-    let audio = if screen.is_some() && audio_enabled {
+    let audio_allowed = screen.is_some() && answer.audio && audio_enabled;
+    let audio = if audio_allowed {
         AudioThread::spawn(host.clone(), audio_tx)
     } else {
         None

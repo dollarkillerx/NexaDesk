@@ -37,6 +37,12 @@ unsafe extern "C" {
         drm_render_path: *const c_char,
     ) -> *mut c_void;
     fn nexa_egl_cuda_drm_fd(ptr: *mut c_void) -> c_int;
+    fn nexa_egl_cuda_query_modifiers(
+        ptr: *mut c_void,
+        drm_fourcc: u32,
+        out_mods: *mut u64,
+        max_mods: c_int,
+    ) -> c_int;
     fn nexa_egl_cuda_alloc_bgra(
         ptr: *mut c_void,
         width: u32,
@@ -299,6 +305,38 @@ impl EglCudaImporter {
         })
     }
 
+    /// Queries DRM format modifiers supported by this headless EGLDisplay for `drm_fourcc`.
+    /// Always ensures `DRM_FORMAT_MOD_LINEAR` (0) is present as a safe fallback.
+    pub fn query_modifiers(&self, drm_fourcc: u32) -> Vec<u64> {
+        let mut buf = [0u64; 64];
+        let n = unsafe {
+            nexa_egl_cuda_query_modifiers(
+                self.ctx.handle,
+                drm_fourcc,
+                buf.as_mut_ptr(),
+                buf.len() as c_int,
+            )
+        };
+        let mut mods: Vec<u64> = if n > 0 {
+            buf[..(n as usize).min(buf.len())].to_vec()
+        } else {
+            Vec::new()
+        };
+        if !mods.contains(&0u64) {
+            mods.push(0u64); // DRM_FORMAT_MOD_LINEAR
+        }
+        mods
+    }
+
+    /// Signals a PipeWire `SPA_META_SyncTimeline` release point directly (e.g. when discarding
+    /// an in-flight DMA-BUF frame after locking the stream back to MemFd).
+    pub fn signal_release(&self, tl: SyncTimelineInfo) {
+        let drm_fd = unsafe { nexa_egl_cuda_drm_fd(self.ctx.handle) };
+        if drm_fd >= 0 && tl.release_fd >= 0 {
+            let _ = unsafe { nexa_syncobj_timeline_signal(drm_fd, tl.release_fd, tl.release_point) };
+        }
+    }
+
     fn acquire_slot(&self, width: u32, height: u32) -> Result<(u64, u32)> {
         {
             let mut pool = self.ctx.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -340,7 +378,28 @@ impl EglCudaImporter {
         content_epoch: u64,
         timeline: Option<SyncTimelineInfo>,
     ) -> Result<Arc<dyn GpuSurfaceOps>> {
+        struct SyncReleaseGuard {
+            drm_fd: i32,
+            timeline: Option<SyncTimelineInfo>,
+        }
+        impl Drop for SyncReleaseGuard {
+            fn drop(&mut self) {
+                if let Some(tl) = self.timeline
+                    && self.drm_fd >= 0
+                    && tl.release_fd >= 0
+                {
+                    let _ = unsafe {
+                        nexa_syncobj_timeline_signal(self.drm_fd, tl.release_fd, tl.release_point)
+                    };
+                }
+            }
+        }
+
         let drm_fd = unsafe { nexa_egl_cuda_drm_fd(self.ctx.handle) };
+        // Always signal the release timeline point before returning (even if acquire wait,
+        // allocation, or EGL/CUDA import fails) so the compositor producer never stalls.
+        let _release_guard = SyncReleaseGuard { drm_fd, timeline };
+
         if let Some(tl) = timeline
             && drm_fd >= 0
             && tl.acquire_fd >= 0
@@ -376,13 +435,6 @@ impl EglCudaImporter {
                 pitch,
             )
         };
-
-        if let Some(tl) = timeline
-            && drm_fd >= 0
-            && tl.release_fd >= 0
-        {
-            let _ = unsafe { nexa_syncobj_timeline_signal(drm_fd, tl.release_fd, tl.release_point) };
-        }
 
         if rc != 0 {
             unsafe { nexa_egl_cuda_free_bgra(self.ctx.handle, dev_ptr) };

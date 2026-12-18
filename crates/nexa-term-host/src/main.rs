@@ -326,6 +326,7 @@ impl WebHost for TermHost {
             allow: true,
             input: false,
             clipboard: false,
+            audio: false,
             terminal: true,
         };
         if r.auth == BrowserAuth::Password {

@@ -334,14 +334,11 @@ pub fn run_doctor(data_dir: &Path, unattended: bool, virtual_monitor: bool) -> R
     }
 }
 
-pub fn platform() -> Arc<dyn Platform> {
+pub fn platform() -> Result<Arc<dyn Platform>, String> {
     let cfg = broker_config();
-    let broker = open_broker(cfg.clone()).unwrap_or_else(|e| {
-        eprintln!("nexa-agent: warning: broker selection failed ({e}); falling back to MutterDirect");
-        nexa_media::linux::MutterDirectBroker::new(cfg.use_virtual_monitor)
-    });
+    let broker = open_broker(cfg).map_err(|e| e.to_string())?;
     eprintln!("nexa-agent: Linux session broker = {}", broker.kind().as_str());
-    Arc::new(crate::real::RealPlatform::from_broker(broker))
+    Ok(Arc::new(crate::real::RealPlatform::from_broker(broker)))
 }
 
 pub async fn stop_signal() {

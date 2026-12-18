@@ -742,6 +742,7 @@ fn run() -> Result<(), String> {
         code_asks: args.consent == ConsentMode::Unattended,
         allow_terminal: args.consent != ConsentMode::Unattended,
     };
+    let platform = os::platform()?;
     // Held until exit: dropping it removes the socket.
     let mut _ipc = None;
     let agent = match args.consent {
@@ -751,7 +752,7 @@ fn run() -> Result<(), String> {
                     config,
                     identity,
                     store,
-                    os::platform(),
+                    platform,
                     Arc::new(UnattendedUi) as Arc<dyn AgentUi>,
                 ))
                 .map_err(|e| e.to_string())?,
@@ -766,7 +767,7 @@ fn run() -> Result<(), String> {
                         config,
                         identity,
                         store,
-                        os::platform(),
+                        platform,
                         ui.clone() as Arc<dyn AgentUi>,
                     ))
                     .map_err(|e| e.to_string())?,
@@ -789,7 +790,7 @@ fn run() -> Result<(), String> {
                     config,
                     identity,
                     store,
-                    os::platform(),
+                    platform,
                     fallback,
                     IpcConfig::in_dir(&args.data_dir),
                     on_shutdown,

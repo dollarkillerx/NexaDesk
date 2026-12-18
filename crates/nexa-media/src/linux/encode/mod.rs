@@ -6,9 +6,13 @@
 //! 2. `[Phase 2 slot]` `VaapiBackend` (`dlopen` libva + libva-drm: Intel / AMD hardware)
 //! 3. [`OpenH264Encoder`] (CPU BSD-2-Clause fallback: H.264 4:2:0 @ 1080p30 + LTR)
 
-use std::sync::OnceLock;
+use std::{
+    path::Path,
+    sync::OnceLock,
+};
 
 use nexa_wire::control::{Caps, Chroma, Codec};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Encoder, EncoderConfig, MediaError, Result,
@@ -26,10 +30,10 @@ pub use openh264::{OPENH264_MAX_FPS, OPENH264_MAX_HEIGHT, OPENH264_MAX_WIDTH, Op
 pub use vaapi::{VaapiEncoder, VaapiNode, VaapiProbeResult};
 pub use vulkan_probe::{VulkanVideoDevice, VulkanVideoProbe, probe_vulkan_video};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EncoderKind {
     Nvenc,
-    /// Reserved for Phase 2 (`dlopen libva.so.2 + libva-drm.so.2`).
+    /// `dlopen libva.so.2 + libva-drm.so.2` (Intel iHD / AMD radeonsi).
     Vaapi,
     OpenH264,
 }
@@ -64,20 +68,24 @@ pub struct EncoderReport {
     pub skipped: Vec<(EncoderKind, String)>,
 }
 
-/// Pure inputs for computing the Linux `caps.json` cache key.
+/// Pure inputs for computing the Linux `caps.json` cache key BEFORE running any GPU probe.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinuxCapsKeyInputs {
     pub kernel_release: String,
     pub render_node_pci: String,
-    pub selected_cuda_pci: String,
+    /// Deterministic sorted inventory of all DRM render nodes (`pci=driver`, plus any
+    /// explicit `NEXA_NVENC_PCI` override) computable purely from sysfs/env before probing.
+    pub drm_topology: String,
     pub nvidia_driver: String,
     pub drm_driver: String,
     pub libva_driver_override: String,
     pub encoder_override: String,
 }
 
-/// Builds a complete Linux [`CapsKey`] capturing render node PCI ID, selected CUDA PCI ID,
-/// NVIDIA driver version, DRM/VA driver identity, kernel release, and any explicit override.
+/// Builds a complete Linux [`CapsKey`] capturing compositor render node PCI ID, full DRM
+/// GPU topology / explicit CUDA PCI override, NVIDIA driver version, DRM/VA driver identity,
+/// kernel release, and any explicit encoder override — computable prior to probing so
+/// `caps.json` can be queried before invoking hardware probes.
 pub fn build_linux_caps_key(inp: &LinuxCapsKeyInputs) -> CapsKey {
     CapsKey {
         os_build: format!(
@@ -89,9 +97,57 @@ pub fn build_linux_caps_key(inp: &LinuxCapsKeyInputs) -> CapsKey {
             inp.encoder_override
         ),
         gpu: format!(
-            "render={}|cuda={}",
-            inp.render_node_pci, inp.selected_cuda_pci
+            "render={}|topo={}",
+            inp.render_node_pci, inp.drm_topology
         ),
+    }
+}
+
+/// Collects a sorted, deterministic inventory of all readable `/sys/class/drm/renderD*`
+/// devices (`pci:driver`) plus any explicit `NEXA_NVENC_PCI` override, without opening
+/// any GPU driver or running a probe.
+pub fn detect_drm_topology() -> String {
+    let mut items: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        let mut nodes: Vec<_> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("renderD"))
+            })
+            .collect();
+        nodes.sort_by_key(|e| e.file_name());
+        for entry in nodes {
+            let Ok(text) = std::fs::read_to_string(entry.path().join("device/uevent")) else {
+                continue;
+            };
+            let mut pci = String::new();
+            let mut drv = String::new();
+            for line in text.lines() {
+                if let Some(slot) = line.strip_prefix("PCI_SLOT_NAME=") {
+                    pci = slot.trim().to_owned();
+                } else if let Some(d) = line.strip_prefix("DRIVER=") {
+                    drv = d.trim().to_owned();
+                }
+            }
+            if !pci.is_empty() || !drv.is_empty() {
+                items.push(format!("{pci}:{drv}"));
+            }
+        }
+    }
+    items.sort();
+    items.dedup();
+    if let Ok(ov) = std::env::var("NEXA_NVENC_PCI") {
+        let s = ov.trim();
+        if !s.is_empty() {
+            items.push(format!("nvenc_pci={s}"));
+        }
+    }
+    if items.is_empty() {
+        "none".into()
+    } else {
+        items.join(",")
     }
 }
 
@@ -282,43 +338,122 @@ fn probe_live_uncached() -> EncoderReport {
     }
 }
 
-/// Probes and caches Linux video encoder capabilities, persisting valid results in
-/// `caps.json` keyed by `(render_node_pci, selected_cuda_pci, nvidia_driver, drm_driver,
-/// libva_driver, encoder_override, PROBE_VERSION)`.
+const REPORT_CACHE_FILE: &str = "linux-encoder-report.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedReportMeta {
+    key: CapsKey,
+    probe_version: u32,
+    primary: EncoderKind,
+    render_node_pci: Option<String>,
+    selected_cuda_pci: Option<String>,
+    vaapi_vendor: Option<String>,
+    nvidia_driver: Option<String>,
+    drm_driver: Option<String>,
+    degraded_reason: Option<String>,
+    skipped: Vec<(EncoderKind, String)>,
+}
+
+fn pre_probe_key_inputs() -> LinuxCapsKeyInputs {
+    let va_env = match (
+        std::env::var("LIBVA_DRIVER_NAME").ok(),
+        std::env::var("LIBVA_DRIVERS_PATH").ok(),
+    ) {
+        (Some(n), Some(p)) => format!("{n}@{p}"),
+        (Some(n), None) => n,
+        (None, Some(p)) => format!("auto@{p}"),
+        (None, None) => "auto".into(),
+    };
+    LinuxCapsKeyInputs {
+        kernel_release: kernel_release(),
+        render_node_pci: nvenc::primary_drm_render_pci().unwrap_or_else(|| "none".into()),
+        drm_topology: detect_drm_topology(),
+        nvidia_driver: detect_nvidia_driver_version().unwrap_or_else(|| "none".into()),
+        drm_driver: detect_primary_drm_driver().unwrap_or_else(|| "none".into()),
+        libva_driver_override: va_env,
+        encoder_override: std::env::var("NEXA_LINUX_ENCODER").unwrap_or_else(|_| "auto".into()),
+    }
+}
+
+fn load_cached_report(cache_dir: &Path, key: &CapsKey) -> Option<EncoderReport> {
+    let caps = caps_cache::load(&cache_dir.join(caps_cache::FILE_NAME), key)?;
+    let meta_path = cache_dir.join(REPORT_CACHE_FILE);
+    let raw = std::fs::read(&meta_path).ok()?;
+    if raw.len() > 64 * 1024 {
+        return None;
+    }
+    let meta: CachedReportMeta = serde_json::from_slice(&raw).ok()?;
+    if meta.key != *key || meta.probe_version != caps_cache::PROBE_VERSION {
+        return None;
+    }
+    Some(EncoderReport {
+        caps,
+        primary: meta.primary,
+        render_node_pci: meta.render_node_pci,
+        selected_cuda_pci: meta.selected_cuda_pci,
+        vaapi_vendor: meta.vaapi_vendor,
+        nvidia_driver: meta.nvidia_driver,
+        drm_driver: meta.drm_driver,
+        degraded_reason: meta.degraded_reason,
+        skipped: meta.skipped,
+    })
+}
+
+fn store_cached_report(cache_dir: &Path, key: &CapsKey, report: &EncoderReport) {
+    if report.caps.encode.is_empty() {
+        return;
+    }
+    if caps_cache::store(&cache_dir.join(caps_cache::FILE_NAME), key, &report.caps).is_err() {
+        return;
+    }
+    let meta = CachedReportMeta {
+        key: key.clone(),
+        probe_version: caps_cache::PROBE_VERSION,
+        primary: report.primary,
+        render_node_pci: report.render_node_pci.clone(),
+        selected_cuda_pci: report.selected_cuda_pci.clone(),
+        vaapi_vendor: report.vaapi_vendor.clone(),
+        nvidia_driver: report.nvidia_driver.clone(),
+        drm_driver: report.drm_driver.clone(),
+        degraded_reason: report.degraded_reason.clone(),
+        skipped: report.skipped.clone(),
+    };
+    let Ok(json) = serde_json::to_vec_pretty(&meta) else {
+        return;
+    };
+    let tmp = cache_dir.join(format!(".{REPORT_CACHE_FILE}.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, cache_dir.join(REPORT_CACHE_FILE));
+    }
+}
+
+fn probe_report_with_cache(
+    cache_dir: Option<&Path>,
+    key: &CapsKey,
+    live_probe: impl FnOnce() -> EncoderReport,
+) -> EncoderReport {
+    if let Some(dir) = cache_dir
+        && let Some(cached) = load_cached_report(dir, key)
+    {
+        return cached;
+    }
+    let report = live_probe();
+    if let Some(dir) = cache_dir {
+        store_cached_report(dir, key, &report);
+    }
+    report
+}
+
+/// Probes and caches Linux video encoder capabilities, querying `caps.json` (plus
+/// companion metadata) using a pre-probe sysfs/env hardware fingerprint BEFORE invoking
+/// any live hardware probe.
 pub fn probe_report() -> EncoderReport {
     static CACHED_REPORT: OnceLock<EncoderReport> = OnceLock::new();
     CACHED_REPORT
         .get_or_init(|| {
-            let report = probe_live_uncached();
-            let key = build_linux_caps_key(&LinuxCapsKeyInputs {
-                kernel_release: kernel_release(),
-                render_node_pci: report
-                    .render_node_pci
-                    .clone()
-                    .unwrap_or_else(|| "none".into()),
-                selected_cuda_pci: report
-                    .selected_cuda_pci
-                    .clone()
-                    .unwrap_or_else(|| "none".into()),
-                nvidia_driver: report
-                    .nvidia_driver
-                    .clone()
-                    .unwrap_or_else(|| "none".into()),
-                drm_driver: report.drm_driver.clone().unwrap_or_else(|| "none".into()),
-                libva_driver_override: report
-                    .vaapi_vendor
-                    .clone()
-                    .or_else(|| std::env::var("LIBVA_DRIVER_NAME").ok())
-                    .unwrap_or_else(|| "auto".into()),
-                encoder_override: std::env::var("NEXA_LINUX_ENCODER")
-                    .unwrap_or_else(|_| "auto".into()),
-            });
-            if let Some(path) = caps_cache::default_path()
-                && !report.caps.encode.is_empty()
-            {
-                let _ = caps_cache::store(&path, &key, &report.caps);
-            }
-            report
+            let key = build_linux_caps_key(&pre_probe_key_inputs());
+            let cache_dir = caps_cache::default_path().and_then(|p| p.parent().map(Path::to_path_buf));
+            probe_report_with_cache(cache_dir.as_deref(), &key, probe_live_uncached)
         })
         .clone()
 }
@@ -387,11 +522,13 @@ mod tests {
     use nexa_wire::control::CodecCap;
 
     #[test]
-    fn linux_caps_key_invalidates_on_driver_or_cuda_pci_change() {
+    fn linux_caps_key_invalidates_on_driver_or_topology_change_and_hits_disk_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let base = LinuxCapsKeyInputs {
             kernel_release: "6.12.0".into(),
             render_node_pci: "0000:01:00.0".into(),
-            selected_cuda_pci: "0000:01:00.0".into(),
+            drm_topology: "0000:01:00.0:nvidia".into(),
             nvidia_driver: "570.124".into(),
             drm_driver: "nvidia".into(),
             libva_driver_override: "auto".into(),
@@ -401,19 +538,20 @@ mod tests {
 
         let mut nv_bumped = base.clone();
         nv_bumped.nvidia_driver = "575.01".into();
-        assert_ne!(k_base, build_linux_caps_key(&nv_bumped));
+        let k_nv = build_linux_caps_key(&nv_bumped);
+        assert_ne!(k_base, k_nv);
 
-        let mut cuda_changed = base.clone();
-        cuda_changed.selected_cuda_pci = "0000:02:00.0".into();
-        assert_ne!(k_base, build_linux_caps_key(&cuda_changed));
+        let mut topo_changed = base.clone();
+        topo_changed.drm_topology = "0000:02:00.0:nvidia".into();
+        let k_topo = build_linux_caps_key(&topo_changed);
+        assert_ne!(k_base, k_topo);
 
         let mut ov_changed = base.clone();
         ov_changed.encoder_override = "openh264".into();
         assert_ne!(k_base, build_linux_caps_key(&ov_changed));
 
-        // Verify caps_cache round-trip + invalidation with Linux keys.
+        // Verify `probe_report_with_cache` actually reads from disk and skips live probing on hit.
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("caps.json");
         let caps = Caps {
             encode: vec![CodecCap {
                 codec: Codec::H264 as i32,
@@ -422,15 +560,50 @@ mod tests {
                 max_h: 1080,
             }],
             decode: vec![],
-            rfi: false,
-            ltr: true,
-            max_fps: 30,
+            rfi: true,
+            ltr: false,
+            max_fps: 60,
         };
-        caps_cache::store(&path, &k_base, &caps).unwrap();
-        assert_eq!(caps_cache::load(&path, &k_base), Some(caps));
-        assert_eq!(caps_cache::load(&path, &build_linux_caps_key(&nv_bumped)), None);
+        let mk_report = |c: &Caps| EncoderReport {
+            caps: c.clone(),
+            primary: EncoderKind::Nvenc,
+            render_node_pci: Some("0000:01:00.0".into()),
+            selected_cuda_pci: Some("0000:01:00.0".into()),
+            vaapi_vendor: None,
+            nvidia_driver: Some("570.124".into()),
+            drm_driver: Some("nvidia".into()),
+            degraded_reason: None,
+            skipped: Vec::new(),
+        };
+
+        let probes = AtomicUsize::new(0);
+        // 1. Cold cache -> runs live probe once and persists to disk.
+        let r1 = probe_report_with_cache(Some(dir.path()), &k_base, || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            mk_report(&caps)
+        });
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.primary, EncoderKind::Nvenc);
+        assert_eq!(r1.caps, caps);
+
+        // 2. Warm cache with identical key -> MUST NOT call live probe!
+        let r2 = probe_report_with_cache(Some(dir.path()), &k_base, || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            panic!("warm cache hit must skip live hardware probe");
+        });
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert_eq!(r2.primary, EncoderKind::Nvenc);
+        assert_eq!(r2.selected_cuda_pci.as_deref(), Some("0000:01:00.0"));
+        assert_eq!(r2.caps, caps);
+
+        // 3. Key change (driver bumped or topology changed) -> cache miss -> re-probes.
+        let _r3 = probe_report_with_cache(Some(dir.path()), &k_nv, || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            mk_report(&caps)
+        });
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
         assert_eq!(
-            caps_cache::load(&path, &build_linux_caps_key(&cuda_changed)),
+            caps_cache::load(&dir.path().join(caps_cache::FILE_NAME), &k_topo),
             None
         );
     }

@@ -460,11 +460,126 @@ fn blend_cursor_bgra(dst: &mut BgraFrame, cx: f64, cy: f64, img: &CursorImage) {
     }
 }
 
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+const MAX_CURSOR_DIM: u32 = 1024;
+
 #[derive(Default)]
 struct NegotiatedFormat {
     width: u32,
     height: u32,
     is_rgbx: bool,
+    modifier: u64,
+    is_dmabuf: bool,
+}
+
+/// Safely extracts and converts a `spa_meta_bitmap` payload from a PipeWire cursor
+/// metadata buffer using checked arithmetic throughout (preventing overflow or OOB
+/// panics inside the C PipeWire process callback).
+fn parse_spa_cursor_bitmap(
+    meta_bytes: &[u8],
+    bitmap_offset: u32,
+    width: u32,
+    height: u32,
+    stride: i32,
+    data_offset: u32,
+    format: u32,
+) -> Option<Vec<u8>> {
+    if bitmap_offset == 0
+        || width == 0
+        || height == 0
+        || width > MAX_CURSOR_DIM
+        || height > MAX_CURSOR_DIM
+        || stride <= 0
+    {
+        return None;
+    }
+    let row_bytes = (width as usize).checked_mul(4)?;
+    let stride_usize = stride as usize;
+    if stride_usize < row_bytes {
+        return None;
+    }
+    let data_off = (bitmap_offset as usize).checked_add(data_offset as usize)?;
+    let needed = (height as usize).checked_mul(stride_usize)?;
+    let end = data_off.checked_add(needed)?;
+    if end > meta_bytes.len() {
+        return None;
+    }
+    let rgba_len = (height as usize).checked_mul(row_bytes)?;
+    let src = &meta_bytes[data_off..end];
+    let mut rgba = Vec::with_capacity(rgba_len);
+    let is_bgra = format == libspa::sys::SPA_VIDEO_FORMAT_BGRA
+        || format == libspa::sys::SPA_VIDEO_FORMAT_BGRx;
+    for row in 0..height as usize {
+        let row_start = row * stride_usize;
+        let r = &src[row_start..row_start + row_bytes];
+        if is_bgra {
+            for px in r.chunks_exact(4) {
+                rgba.push(px[2]);
+                rgba.push(px[1]);
+                rgba.push(px[0]);
+                rgba.push(px[3]);
+            }
+        } else {
+            rgba.extend_from_slice(r);
+        }
+    }
+    Some(rgba)
+}
+
+/// Inspects a raw `SPA_PARAM_Format` pod to check whether `SPA_FORMAT_VIDEO_modifier`
+/// is present, whether it still carries `SPA_POD_PROP_FLAG_DONT_FIXATE` (unfixated),
+/// and extracts the modifier value safely (handling both `SPA_TYPE_Long` and
+/// `SPA_TYPE_Choice`, since `VideoInfoRaw::parse` leaves `modifier()` at 0 for choices).
+fn inspect_format_modifier(param: &libspa::pod::Pod) -> (bool, bool, Option<u64>) {
+    unsafe {
+        let pod_ptr = param.as_raw_ptr() as *const libspa::sys::spa_pod_object;
+        if pod_ptr.is_null() {
+            return (false, false, None);
+        }
+        let prop = libspa::sys::spa_pod_object_find_prop(
+            pod_ptr,
+            std::ptr::null(),
+            libspa::param::format::FormatProperties::VideoModifier.as_raw(),
+        );
+        if prop.is_null() {
+            return (false, false, None);
+        }
+        let dont_fixate = ((*prop).flags & libspa::sys::SPA_POD_PROP_FLAG_DONT_FIXATE) != 0;
+        let val = &(*prop).value;
+        if val.type_ == libspa::sys::SPA_TYPE_Long && val.size as usize >= std::mem::size_of::<i64>()
+        {
+            let lp = val as *const libspa::sys::spa_pod as *const libspa::sys::spa_pod_long;
+            return (true, dont_fixate, Some((*lp).value as u64));
+        }
+        if val.type_ == libspa::sys::SPA_TYPE_Choice {
+            let body_hdr = std::mem::size_of::<libspa::sys::spa_pod_choice_body>();
+            let min_size = body_hdr.saturating_add(std::mem::size_of::<i64>());
+            if (val.size as usize) >= min_size {
+                let ch = val as *const libspa::sys::spa_pod as *const libspa::sys::spa_pod_choice;
+                let unfixated = dont_fixate && (*ch).body.type_ != libspa::sys::SPA_CHOICE_None;
+                if (*ch).body.child.type_ == libspa::sys::SPA_TYPE_Long
+                    && (*ch).body.child.size as usize == std::mem::size_of::<i64>()
+                {
+                    let vals_ptr = (ch as *const u8)
+                        .add(std::mem::size_of::<libspa::sys::spa_pod_choice>())
+                        as *const i64;
+                    let first = std::ptr::read_unaligned(vals_ptr) as u64;
+                    return (true, unfixated, Some(first));
+                }
+                return (true, unfixated, None);
+            }
+            return (true, dont_fixate, None);
+        }
+        (true, dont_fixate, None)
+    }
+}
+
+fn renegotiate_stream_to_memfd(stream: &pipewire::stream::Stream) {
+    let memfd_fmt = build_video_format_pod(None, None);
+    if let Some(pod) = libspa::pod::Pod::from_bytes(&memfd_fmt) {
+        let mut params = [pod];
+        let _ = stream.update_params(&mut params);
+    }
 }
 
 fn run_video_loop(
@@ -546,7 +661,24 @@ fn run_video_loop(
     } else {
         None
     };
-    let mut dmabuf_locked_off = egl_cuda.is_none();
+    let egl_modifiers: Vec<u64> = egl_cuda
+        .as_ref()
+        .map(|imp| imp.query_modifiers(0x3432_5241 /* AR24 */))
+        .unwrap_or_default();
+    let pw_debug = std::env::var_os("NEXA_PW_DEBUG").is_some();
+    if pw_debug {
+        eprintln!(
+            "[nexa-media/pipewire] startup: primary={:?} render_pci={:?} cuda_pci={:?} egl_cuda={} mods={:?}",
+            enc_report.primary,
+            enc_report.render_node_pci,
+            enc_report.selected_cuda_pci,
+            egl_cuda.is_some(),
+            egl_modifiers.iter().map(|m| format!("0x{m:016x}")).collect::<Vec<_>>()
+        );
+    }
+    let dmabuf_locked_off = Arc::new(AtomicBool::new(egl_cuda.is_none()));
+    let dmabuf_locked_param = Arc::clone(&dmabuf_locked_off);
+    let dmabuf_locked_proc = Arc::clone(&dmabuf_locked_off);
 
     let _listener = match stream
         .add_local_listener_with_user_data(())
@@ -555,23 +687,89 @@ fn run_video_loop(
                 let _ = tx_state.try_send(PwEvent::Lost);
             }
         })
-        .param_changed(move |_, _, id, param| {
+        .param_changed(move |stream, _, id, param| {
             if id != libspa::param::ParamType::Format.as_raw() {
                 return;
             }
             let Some(param) = param else { return };
             let mut info = libspa::param::video::VideoInfoRaw::new();
             if info.parse(param).is_ok() {
+                let (has_modifier, modifier_is_choice, parsed_modifier) =
+                    inspect_format_modifier(param);
                 let size = info.size();
+                let modifier = parsed_modifier.unwrap_or_else(|| info.modifier());
+                let allow_dmabuf = has_modifier && !dmabuf_locked_param.load(Relaxed);
+                if pw_debug {
+                    eprintln!(
+                        "[nexa-media/pipewire] param_changed: {}x{} fmt={:?} has_mod={} choice={} mod=0x{:016x} allow_dmabuf={}",
+                        size.width, size.height, info.format(), has_modifier, modifier_is_choice, modifier, allow_dmabuf
+                    );
+                }
+
+                // PipeWire DONT_FIXATE modifier negotiation: when the compositor sends an
+                // unfixated choice of modifiers, reply with the fixated EnumFormat pod
+                // (plus MemFd fallback) and wait for the fixated `param_changed` callback.
+                if allow_dmabuf && modifier_is_choice {
+                    let fixated_pod =
+                        build_video_format_pod(None, Some((size.width, size.height, info.format(), modifier)));
+                    let memfd_pod = build_video_format_pod(None, None);
+                    if let (Some(p1), Some(p2)) = (
+                        libspa::pod::Pod::from_bytes(&fixated_pod),
+                        libspa::pod::Pod::from_bytes(&memfd_pod),
+                    ) {
+                        let mut params = [p1, p2];
+                        let _ = stream.update_params(&mut params);
+                    }
+                    return;
+                }
+
                 let is_rgbx = matches!(
                     info.format(),
                     libspa::param::video::VideoFormat::RGBx
                         | libspa::param::video::VideoFormat::RGBA
                 );
-                let mut g = fmt_param.lock().unwrap_or_else(|e| e.into_inner());
-                g.width = size.width;
-                g.height = size.height;
-                g.is_rgbx = is_rgbx;
+                {
+                    let mut g = fmt_param.lock().unwrap_or_else(|e| e.into_inner());
+                    g.width = size.width;
+                    g.height = size.height;
+                    g.is_rgbx = is_rgbx;
+                    g.modifier = if allow_dmabuf {
+                        modifier
+                    } else {
+                        DRM_FORMAT_MOD_INVALID
+                    };
+                    g.is_dmabuf = allow_dmabuf;
+                }
+
+                // Advertise SPA_PARAM_Buffers (DmaBuf+SyncObj when negotiated, plus MemFd)
+                // and SPA_PARAM_Meta (SyncTimeline, VideoDamage, Cursor) so real compositors
+                // (Mutter/KWin) deliver explicit-sync DMA-BUF or linear MemFd buffers cleanly.
+                let mut raw_pods: Vec<Vec<u8>> = Vec::new();
+                if allow_dmabuf {
+                    raw_pods.push(build_buffers_param_pod(true));
+                    raw_pods.push(build_buffers_param_pod(false));
+                    raw_pods.push(build_meta_param_pod(
+                        libspa::sys::SPA_META_SyncTimeline,
+                        std::mem::size_of::<libspa::sys::spa_meta_sync_timeline>() as i32,
+                    ));
+                } else {
+                    raw_pods.push(build_buffers_param_pod(false));
+                }
+                raw_pods.push(build_meta_param_pod(
+                    libspa::sys::SPA_META_VideoDamage,
+                    (16 * std::mem::size_of::<libspa::sys::spa_meta_region>()) as i32,
+                ));
+                raw_pods.push(build_meta_param_pod(
+                    libspa::sys::SPA_META_Cursor,
+                    64 * 1024,
+                ));
+                let mut pods: Vec<&libspa::pod::Pod> = raw_pods
+                    .iter()
+                    .filter_map(|b| libspa::pod::Pod::from_bytes(b))
+                    .collect();
+                if !pods.is_empty() {
+                    let _ = stream.update_params(&mut pods);
+                }
             }
         })
         .process(move |stream, _| {
@@ -603,7 +801,7 @@ fn run_video_loop(
             let raw_buf = unsafe { (*raw_pw).buffer };
             let mut dirty = Vec::new();
             let mut cursor_changed = false;
-            let mut sync_points: Option<(u64, u64)> = None;
+            let mut sync_points: Option<(u64, u64, *mut libspa::sys::spa_meta_sync_timeline)> = None;
             if !raw_buf.is_null() {
                 unsafe {
                     let metas = std::slice::from_raw_parts(
@@ -616,8 +814,9 @@ fn run_video_loop(
                             && m.size as usize
                                 >= std::mem::size_of::<libspa::sys::spa_meta_sync_timeline>()
                         {
-                            let tl = &*(m.data as *const libspa::sys::spa_meta_sync_timeline);
-                            sync_points = Some((tl.acquire_point, tl.release_point));
+                            let tl_ptr = m.data as *mut libspa::sys::spa_meta_sync_timeline;
+                            let tl = &*tl_ptr;
+                            sync_points = Some((tl.acquire_point, tl.release_point, tl_ptr));
                         } else if m.type_ == libspa::sys::SPA_META_VideoDamage && !m.data.is_null() {
                             let count = m.size as usize / std::mem::size_of::<libspa::sys::spa_meta_region>();
                             let regions = std::slice::from_raw_parts(
@@ -648,53 +847,34 @@ fn run_video_loop(
                                     visible,
                                 );
                                 cursor_changed = true;
-                                if mc.bitmap_offset > 0
-                                    && (mc.bitmap_offset as usize)
-                                        + std::mem::size_of::<libspa::sys::spa_meta_bitmap>()
-                                        <= m.size as usize
+                                if let Some(bm_end) = (mc.bitmap_offset as usize)
+                                    .checked_add(std::mem::size_of::<libspa::sys::spa_meta_bitmap>())
+                                    && mc.bitmap_offset > 0
+                                    && bm_end <= m.size as usize
                                 {
                                     let bm_ptr = (m.data as *const u8)
                                         .add(mc.bitmap_offset as usize)
                                         as *const libspa::sys::spa_meta_bitmap;
                                     let bm = &*bm_ptr;
-                                    if bm.size.width > 0 && bm.size.height > 0 && bm.stride > 0 {
-                                        let data_off = mc.bitmap_offset as usize + bm.offset as usize;
-                                        let needed = (bm.size.height as usize) * (bm.stride as usize);
-                                        if data_off + needed <= m.size as usize {
-                                            let src = std::slice::from_raw_parts(
-                                                (m.data as *const u8).add(data_off),
-                                                needed,
-                                            );
-                                            let mut rgba = Vec::with_capacity(
-                                                (bm.size.width * bm.size.height * 4) as usize,
-                                            );
-                                            let is_bgra = bm.format
-                                                == libspa::sys::SPA_VIDEO_FORMAT_BGRA
-                                                || bm.format
-                                                    == libspa::sys::SPA_VIDEO_FORMAT_BGRx;
-                                            for row in 0..bm.size.height as usize {
-                                                let r = &src[row * bm.stride as usize..];
-                                                for col in 0..bm.size.width as usize {
-                                                    let p = col * 4;
-                                                    if is_bgra {
-                                                        rgba.push(r[p + 2]);
-                                                        rgba.push(r[p + 1]);
-                                                        rgba.push(r[p]);
-                                                        rgba.push(r[p + 3]);
-                                                    } else {
-                                                        rgba.extend_from_slice(&r[p..p + 4]);
-                                                    }
-                                                }
-                                            }
-                                            cursor_hub.update_image(CursorImage {
-                                                width: bm.size.width,
-                                                height: bm.size.height,
-                                                rgba,
-                                                hot_x: f64::from(mc.hotspot.x),
-                                                hot_y: f64::from(mc.hotspot.y),
-                                                scale: 1.0,
-                                            });
-                                        }
+                                    let meta_bytes =
+                                        std::slice::from_raw_parts(m.data as *const u8, m.size as usize);
+                                    if let Some(rgba) = parse_spa_cursor_bitmap(
+                                        meta_bytes,
+                                        mc.bitmap_offset,
+                                        bm.size.width,
+                                        bm.size.height,
+                                        bm.stride,
+                                        bm.offset,
+                                        bm.format,
+                                    ) {
+                                        cursor_hub.update_image(CursorImage {
+                                            width: bm.size.width,
+                                            height: bm.size.height,
+                                            rgba,
+                                            hot_x: f64::from(mc.hotspot.x),
+                                            hot_y: f64::from(mc.hotspot.y),
+                                            scale: 1.0,
+                                        });
                                     }
                                 }
                             }
@@ -705,7 +885,7 @@ fn run_video_loop(
 
             let fmt = {
                 let g = fmt_state.lock().unwrap_or_else(|e| e.into_inner());
-                (g.width, g.height, g.is_rgbx)
+                (g.width, g.height, g.is_rgbx, g.modifier)
             };
             if fmt.0 == 0 || fmt.1 == 0 {
                 return;
@@ -741,10 +921,36 @@ fn run_video_loop(
             let stride = if chunk.stride > 0 {
                 chunk.stride as u32
             } else {
-                fmt.0 * 4
+                fmt.0.saturating_mul(4)
             };
 
+            let sync_fds: Vec<i32> = datas
+                .iter()
+                .skip(1)
+                .filter(|d| d.type_ == libspa::sys::SPA_DATA_SyncObj && d.fd >= 0)
+                .map(|d| d.fd as i32)
+                .collect();
+            let timeline = sync_points.and_then(|(acq_pt, rel_pt, tl_ptr)| {
+                let acq_fd = *sync_fds.first()?;
+                let rel_fd = *sync_fds.get(1).unwrap_or(&acq_fd);
+                Some((
+                    SyncTimelineInfo {
+                        acquire_fd: acq_fd,
+                        acquire_point: acq_pt,
+                        release_fd: rel_fd,
+                        release_point: rel_pt,
+                    },
+                    tl_ptr,
+                ))
+            });
+
             if size == 0 {
+                if let (Some((tl, tl_ptr)), Some(importer)) = (timeline, egl_cuda.as_ref()) {
+                    unsafe {
+                        (*tl_ptr).flags &= !libspa::sys::SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE;
+                    }
+                    importer.signal_release(tl);
+                }
                 if cursor_changed {
                     let _ = tx.try_send(PwEvent::Pointer);
                 }
@@ -754,67 +960,72 @@ fn run_video_loop(
             // Safe in-callback DMA-BUF zero-copy path (NVIDIA EGL-CUDA):
             // Requires SPA_META_SyncTimeline on NVIDIA; imports + GPU-copies into owned
             // pooled CUDA surface synchronously before `_pw_guard` requeues `pw_buffer`.
-            if d0.type_ == libspa::sys::SPA_DATA_DmaBuf
-                && !dmabuf_locked_off
-                && let Some(ref importer) = egl_cuda
-            {
-                let sync_fds: Vec<i32> = datas
-                    .iter()
-                    .skip(1)
-                    .filter(|d| d.type_ == libspa::sys::SPA_DATA_SyncObj && d.fd >= 0)
-                    .map(|d| d.fd as i32)
-                    .collect();
-                let timeline = sync_points.and_then(|(acq_pt, rel_pt)| {
-                    let acq_fd = *sync_fds.first()?;
-                    let rel_fd = *sync_fds.get(1).unwrap_or(&acq_fd);
-                    Some(SyncTimelineInfo {
-                        acquire_fd: acq_fd,
-                        acquire_point: acq_pt,
-                        release_fd: rel_fd,
-                        release_point: rel_pt,
-                    })
-                });
-                if timeline.is_none() {
-                    // Mandatory SPA_META_SyncTimeline absent on NVIDIA -> lock to FramePool MemFd.
-                    eprintln!(
-                        "[nexa-media/pipewire] NVIDIA DMA-BUF missing SPA_META_SyncTimeline; locking stream to FramePool MemFd"
-                    );
-                    dmabuf_locked_off = true;
-                } else if d0.fd >= 0 {
-                    // DRM_FORMAT_XRGB8888 ('XR24') / DRM_FORMAT_XBGR8888 ('XB24')
-                    let fourcc: u32 = if fmt.2 { 0x3432_4258 } else { 0x3432_5258 };
-                    let content_epoch = epoch.fetch_add(1, Relaxed);
-                    match importer.import_in_callback(
-                        d0.fd as i32,
-                        fourcc,
-                        fmt.0,
-                        fmt.1,
-                        stride,
-                        offset as u32,
-                        0x00ff_ffff_ffff_ffffu64, // DRM_FORMAT_MOD_INVALID (implicit modifier)
-                        content_epoch,
-                        timeline,
-                    ) {
-                        Ok(gpu_surf) => {
-                            let seq = pic_seq.fetch_add(1, Relaxed);
-                            let pic = CapturedPicture {
-                                seq,
-                                surface: PictureSurface::Gpu(gpu_surf),
-                                captured_at,
-                                dirty: Vec::new(), // Drop dirty-row partial upload on GPU zero-copy path
-                                cursor: cursor_hub.snapshot(),
-                            };
-                            let _ = tx.try_send(PwEvent::Picture(pic));
-                            return;
+            if d0.type_ == libspa::sys::SPA_DATA_DmaBuf {
+                if !dmabuf_locked_proc.load(Relaxed)
+                    && let Some(ref importer) = egl_cuda
+                {
+                    if timeline.is_none() {
+                        // Mandatory SPA_META_SyncTimeline absent on NVIDIA -> lock & renegotiate to MemFd.
+                        eprintln!(
+                            "[nexa-media/pipewire] NVIDIA DMA-BUF missing SPA_META_SyncTimeline; locking and renegotiating stream to FramePool MemFd"
+                        );
+                        dmabuf_locked_proc.store(true, Relaxed);
+                        renegotiate_stream_to_memfd(stream);
+                        return;
+                    }
+                    if let (Some((tl, tl_ptr)), true) = (timeline, d0.fd >= 0) {
+                        // Clear UNSCHEDULED_RELEASE to promise PipeWire we will signal `release_point`
+                        // (guaranteed by RAII `SyncReleaseGuard` inside `import_in_callback`).
+                        unsafe {
+                            (*tl_ptr).flags &=
+                                !libspa::sys::SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE;
                         }
-                        Err(e) => {
-                            eprintln!(
-                                "[nexa-media/pipewire] EGL-CUDA DMA-BUF import failed ({e}); locking stream to FramePool MemFd"
-                            );
-                            dmabuf_locked_off = true;
+                        // DRM_FORMAT_XRGB8888 ('XR24') / DRM_FORMAT_XBGR8888 ('XB24')
+                        let fourcc: u32 = if fmt.2 { 0x3432_4258 } else { 0x3432_5258 };
+                        let content_epoch = epoch.fetch_add(1, Relaxed);
+                        match importer.import_in_callback(
+                            d0.fd as i32,
+                            fourcc,
+                            fmt.0,
+                            fmt.1,
+                            stride,
+                            offset as u32,
+                            fmt.3,
+                            content_epoch,
+                            Some(tl),
+                        ) {
+                            Ok(gpu_surf) => {
+                                let seq = pic_seq.fetch_add(1, Relaxed);
+                                let pic = CapturedPicture {
+                                    seq,
+                                    surface: PictureSurface::Gpu(gpu_surf),
+                                    captured_at,
+                                    dirty: Vec::new(), // Drop dirty-row partial upload on GPU zero-copy path
+                                    cursor: cursor_hub.snapshot(),
+                                };
+                                let _ = tx.try_send(PwEvent::Picture(pic));
+                                return;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[nexa-media/pipewire] EGL-CUDA DMA-BUF import failed ({e}); locking and renegotiating stream to FramePool MemFd"
+                                );
+                                dmabuf_locked_proc.store(true, Relaxed);
+                                renegotiate_stream_to_memfd(stream);
+                                return;
+                            }
                         }
                     }
                 }
+                // In-flight DMA-BUF arrived while locked off / renegotiating back to MemFd:
+                // signal release timeline if present and drop cleanly (never mmap/read DmaBuf).
+                if let (Some((tl, tl_ptr)), Some(importer)) = (timeline, egl_cuda.as_ref()) {
+                    unsafe {
+                        (*tl_ptr).flags &= !libspa::sys::SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE;
+                    }
+                    importer.signal_release(tl);
+                }
+                return;
             }
 
             let mut pixels: Option<FrameBuf> = None;
@@ -903,8 +1114,19 @@ fn run_video_loop(
     };
 
     // Build SPA_PARAM_EnumFormat negotiating BGRx / BGRA / RGBx / RGBA up to 4K@120.
-    let fmt_pod = build_video_format_pod();
-    let mut params = [libspa::pod::Pod::from_bytes(&fmt_pod).unwrap()];
+    // When EGL-CUDA DMA-BUF zero-copy is enabled, offer a modifier-bearing EnumFormat first
+    // followed by a MemFd fallback EnumFormat so compositors can negotiate explicit-sync DMA-BUF.
+    let memfd_pod = build_video_format_pod(None, None);
+    let dmabuf_pod = if !dmabuf_locked_off.load(Relaxed) && !egl_modifiers.is_empty() {
+        Some(build_video_format_pod(Some(&egl_modifiers), None))
+    } else {
+        None
+    };
+    let mut params: Vec<&libspa::pod::Pod> = Vec::with_capacity(2);
+    if let Some(ref dp) = dmabuf_pod {
+        params.push(libspa::pod::Pod::from_bytes(dp).unwrap());
+    }
+    params.push(libspa::pod::Pod::from_bytes(&memfd_pod).unwrap());
 
     if let Err(e) = stream.connect(
         libspa::utils::Direction::Input,
@@ -936,7 +1158,10 @@ fn find_drm_render_node_for_pci(target_pci: &str) -> Option<String> {
         .collect();
     names.sort();
     for name in names {
-        let uevent = std::fs::read_to_string(format!("/sys/class/drm/{name}/device/uevent")).ok()?;
+        let Ok(uevent) = std::fs::read_to_string(format!("/sys/class/drm/{name}/device/uevent"))
+        else {
+            continue;
+        };
         for line in uevent.lines() {
             if let Some(slot) = line.strip_prefix("PCI_SLOT_NAME=")
                 && slot.trim().eq_ignore_ascii_case(target_pci)
@@ -948,74 +1173,120 @@ fn find_drm_render_node_for_pci(target_pci: &str) -> Option<String> {
     None
 }
 
-fn build_video_format_pod() -> Vec<u8> {
+fn build_video_format_pod(
+    modifiers: Option<&[u64]>,
+    fixated: Option<(u32, u32, libspa::param::video::VideoFormat, u64)>,
+) -> Vec<u8> {
     use libspa::pod::{ChoiceValue, Object, Property, PropertyFlags, Value, ValueArray};
     use libspa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
+
+    let mut properties = vec![
+        Property {
+            key: libspa::param::format::FormatProperties::MediaType.as_raw(),
+            flags: PropertyFlags::empty(),
+            value: Value::Id(Id(libspa::param::format::MediaType::Video.as_raw())),
+        },
+        Property {
+            key: libspa::param::format::FormatProperties::MediaSubtype.as_raw(),
+            flags: PropertyFlags::empty(),
+            value: Value::Id(Id(libspa::param::format::MediaSubtype::Raw.as_raw())),
+        },
+    ];
+
+    if let Some((w, h, fmt, modifier)) = fixated {
+        properties.push(Property {
+            key: libspa::param::format::FormatProperties::VideoFormat.as_raw(),
+            flags: PropertyFlags::empty(),
+            value: Value::Id(Id(fmt.as_raw())),
+        });
+        properties.push(Property {
+            key: libspa::param::format::FormatProperties::VideoModifier.as_raw(),
+            flags: PropertyFlags::MANDATORY,
+            value: Value::Long(modifier as i64),
+        });
+        properties.push(Property {
+            key: libspa::param::format::FormatProperties::VideoSize.as_raw(),
+            flags: PropertyFlags::empty(),
+            value: Value::Rectangle(Rectangle {
+                width: w,
+                height: h,
+            }),
+        });
+    } else {
+        properties.push(Property {
+            key: libspa::param::format::FormatProperties::VideoFormat.as_raw(),
+            flags: PropertyFlags::empty(),
+            value: Value::Choice(ChoiceValue::Id(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Enum {
+                    default: Id(libspa::param::video::VideoFormat::BGRx.as_raw()),
+                    alternatives: vec![
+                        Id(libspa::param::video::VideoFormat::BGRx.as_raw()),
+                        Id(libspa::param::video::VideoFormat::BGRA.as_raw()),
+                        Id(libspa::param::video::VideoFormat::RGBx.as_raw()),
+                        Id(libspa::param::video::VideoFormat::RGBA.as_raw()),
+                    ],
+                },
+            ))),
+        });
+        if let Some(mods) = modifiers
+            && !mods.is_empty()
+        {
+            properties.push(Property {
+                key: libspa::param::format::FormatProperties::VideoModifier.as_raw(),
+                flags: PropertyFlags::from_bits_retain(
+                    libspa::sys::SPA_POD_PROP_FLAG_MANDATORY
+                        | libspa::sys::SPA_POD_PROP_FLAG_DONT_FIXATE,
+                ),
+                value: Value::Choice(ChoiceValue::Long(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Enum {
+                        default: mods[0] as i64,
+                        alternatives: mods.iter().map(|&m| m as i64).collect(),
+                    },
+                ))),
+            });
+        }
+        properties.push(Property {
+            key: libspa::param::format::FormatProperties::VideoSize.as_raw(),
+            flags: PropertyFlags::empty(),
+            value: Value::Choice(ChoiceValue::Rectangle(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range {
+                    default: Rectangle {
+                        width: 1920,
+                        height: 1080,
+                    },
+                    min: Rectangle {
+                        width: 64,
+                        height: 64,
+                    },
+                    max: Rectangle {
+                        width: 7680,
+                        height: 4320,
+                    },
+                },
+            ))),
+        });
+    }
+
+    properties.push(Property {
+        key: libspa::param::format::FormatProperties::VideoFramerate.as_raw(),
+        flags: PropertyFlags::empty(),
+        value: Value::Choice(ChoiceValue::Fraction(Choice(
+            ChoiceFlags::empty(),
+            ChoiceEnum::Range {
+                default: Fraction { num: 60, denom: 1 },
+                min: Fraction { num: 0, denom: 1 },
+                max: Fraction { num: 120, denom: 1 },
+            },
+        ))),
+    });
 
     let obj = Object {
         type_: SpaTypes::ObjectParamFormat.as_raw(),
         id: libspa::param::ParamType::EnumFormat.as_raw(),
-        properties: vec![
-            Property {
-                key: libspa::param::format::FormatProperties::MediaType.as_raw(),
-                flags: PropertyFlags::empty(),
-                value: Value::Id(Id(libspa::param::format::MediaType::Video.as_raw())),
-            },
-            Property {
-                key: libspa::param::format::FormatProperties::MediaSubtype.as_raw(),
-                flags: PropertyFlags::empty(),
-                value: Value::Id(Id(libspa::param::format::MediaSubtype::Raw.as_raw())),
-            },
-            Property {
-                key: libspa::param::format::FormatProperties::VideoFormat.as_raw(),
-                flags: PropertyFlags::empty(),
-                value: Value::Choice(ChoiceValue::Id(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Enum {
-                        default: Id(libspa::param::video::VideoFormat::BGRx.as_raw()),
-                        alternatives: vec![
-                            Id(libspa::param::video::VideoFormat::BGRx.as_raw()),
-                            Id(libspa::param::video::VideoFormat::BGRA.as_raw()),
-                            Id(libspa::param::video::VideoFormat::RGBx.as_raw()),
-                            Id(libspa::param::video::VideoFormat::RGBA.as_raw()),
-                        ],
-                    },
-                ))),
-            },
-            Property {
-                key: libspa::param::format::FormatProperties::VideoSize.as_raw(),
-                flags: PropertyFlags::empty(),
-                value: Value::Choice(ChoiceValue::Rectangle(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Range {
-                        default: Rectangle {
-                            width: 1920,
-                            height: 1080,
-                        },
-                        min: Rectangle {
-                            width: 64,
-                            height: 64,
-                        },
-                        max: Rectangle {
-                            width: 7680,
-                            height: 4320,
-                        },
-                    },
-                ))),
-            },
-            Property {
-                key: libspa::param::format::FormatProperties::VideoFramerate.as_raw(),
-                flags: PropertyFlags::empty(),
-                value: Value::Choice(ChoiceValue::Fraction(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Range {
-                        default: Fraction { num: 60, denom: 1 },
-                        min: Fraction { num: 0, denom: 1 },
-                        max: Fraction { num: 120, denom: 1 },
-                    },
-                ))),
-            },
-        ],
+        properties,
     };
 
     let _ = ValueArray::Id(Vec::new()); // keep import used cleanly
@@ -1024,6 +1295,88 @@ fn build_video_format_pod() -> Vec<u8> {
         &Value::Object(obj),
     )
     .expect("serialize SPA video format pod")
+    .0
+    .into_inner()
+}
+
+fn build_buffers_param_pod(dmabuf_sync: bool) -> Vec<u8> {
+    use libspa::pod::{ChoiceValue, Object, Property, PropertyFlags, Value};
+    use libspa::utils::{Choice, ChoiceEnum, ChoiceFlags, SpaTypes};
+
+    let mut properties = Vec::new();
+    if dmabuf_sync {
+        let data_mask = 1i32 << libspa::sys::SPA_DATA_DmaBuf;
+        properties.push(Property {
+            key: libspa::sys::SPA_PARAM_BUFFERS_dataType,
+            flags: PropertyFlags::empty(),
+            value: Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Flags {
+                    default: data_mask,
+                    flags: vec![data_mask],
+                },
+            ))),
+        });
+        properties.push(Property {
+            key: libspa::sys::SPA_PARAM_BUFFERS_metaType,
+            flags: PropertyFlags::empty(),
+            value: Value::Int(1i32 << libspa::sys::SPA_META_SyncTimeline),
+        });
+    } else {
+        let data_mask =
+            (1i32 << libspa::sys::SPA_DATA_MemFd) | (1i32 << libspa::sys::SPA_DATA_MemPtr);
+        properties.push(Property {
+            key: libspa::sys::SPA_PARAM_BUFFERS_dataType,
+            flags: PropertyFlags::empty(),
+            value: Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Flags {
+                    default: data_mask,
+                    flags: vec![data_mask],
+                },
+            ))),
+        });
+    }
+
+    let obj = Object {
+        type_: SpaTypes::ObjectParamBuffers.as_raw(),
+        id: libspa::param::ParamType::Buffers.as_raw(),
+        properties,
+    };
+    libspa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &Value::Object(obj),
+    )
+    .expect("serialize SPA buffers param pod")
+    .0
+    .into_inner()
+}
+
+fn build_meta_param_pod(meta_type: u32, size: i32) -> Vec<u8> {
+    use libspa::pod::{Object, Property, PropertyFlags, Value};
+    use libspa::utils::{Id, SpaTypes};
+
+    let obj = Object {
+        type_: SpaTypes::ObjectParamMeta.as_raw(),
+        id: libspa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            Property {
+                key: libspa::sys::SPA_PARAM_META_type,
+                flags: PropertyFlags::empty(),
+                value: Value::Id(Id(meta_type)),
+            },
+            Property {
+                key: libspa::sys::SPA_PARAM_META_size,
+                flags: PropertyFlags::empty(),
+                value: Value::Int(size),
+            },
+        ],
+    };
+    libspa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &Value::Object(obj),
+    )
+    .expect("serialize SPA meta param pod")
     .0
     .into_inner()
 }
@@ -1060,5 +1413,80 @@ mod tests {
         );
         // Pointer-only update with no cursor rects -> None (skip frame).
         assert_eq!(compute_dirty_rects(4, 4, &[r_pic], false, None, None), None);
+    }
+
+    #[test]
+    fn cursor_bitmap_parser_uses_checked_arithmetic_and_converts_bgra() {
+        // Overflowing dimensions must return None (never panic inside C callback).
+        assert!(
+            parse_spa_cursor_bitmap(&[0u8; 64], 16, u32::MAX, 2, 16, 0, libspa::sys::SPA_VIDEO_FORMAT_BGRA)
+                .is_none()
+        );
+        // Oversized cursor dimension above MAX_CURSOR_DIM rejected.
+        assert!(
+            parse_spa_cursor_bitmap(&[0u8; 64], 16, MAX_CURSOR_DIM + 1, 1, 8192, 0, libspa::sys::SPA_VIDEO_FORMAT_BGRA)
+                .is_none()
+        );
+        // Stride smaller than width * 4 rejected (would OOB slice on last row).
+        assert!(
+            parse_spa_cursor_bitmap(&[0u8; 64], 16, 4, 2, 12, 0, libspa::sys::SPA_VIDEO_FORMAT_BGRA)
+                .is_none()
+        );
+        // Offset addition overflow rejected.
+        assert!(
+            parse_spa_cursor_bitmap(&[0u8; 64], u32::MAX, 1, 1, 4, 16, libspa::sys::SPA_VIDEO_FORMAT_BGRA)
+                .is_none()
+        );
+        // Truncated buffer rejected.
+        assert!(
+            parse_spa_cursor_bitmap(&[0u8; 20], 16, 2, 2, 8, 0, libspa::sys::SPA_VIDEO_FORMAT_BGRA)
+                .is_none()
+        );
+        // Valid 2x1 BGRA bitmap with stride padding (stride=12 > width*4=8) converts cleanly to RGBA.
+        let mut buf = vec![0u8; 32];
+        // bitmap_offset=8, data_offset=4 -> pixel data starts at byte 12.
+        buf[12..16].copy_from_slice(&[0x10, 0x20, 0x30, 0xff]); // B,G,R,A -> R=30,G=20,B=10,A=ff
+        buf[16..20].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0x80]); // -> R=cc,G=bb,B=aa,A=80
+        let rgba = parse_spa_cursor_bitmap(
+            &buf,
+            8,
+            2,
+            1,
+            12,
+            4,
+            libspa::sys::SPA_VIDEO_FORMAT_BGRA,
+        )
+        .expect("valid cursor bitmap");
+        assert_eq!(rgba, vec![0x30, 0x20, 0x10, 0xff, 0xcc, 0xbb, 0xaa, 0x80]);
+    }
+
+    #[test]
+    fn spa_format_buffers_and_meta_pods_serialize_and_inspect_modifiers() {
+        let memfd_pod = build_video_format_pod(None, None);
+        let p_mem = libspa::pod::Pod::from_bytes(&memfd_pod).expect("memfd pod");
+        assert_eq!(inspect_format_modifier(p_mem), (false, false, None));
+
+        let mods = [0x0300_0000_0060_6014u64, 0u64];
+        let dmabuf_pod = build_video_format_pod(Some(&mods), None);
+        let p_dma = libspa::pod::Pod::from_bytes(&dmabuf_pod).expect("dmabuf choice pod");
+        assert_eq!(
+            inspect_format_modifier(p_dma),
+            (true, true, Some(0x0300_0000_0060_6014u64))
+        );
+
+        let fixated_pod = build_video_format_pod(
+            None,
+            Some((1920, 1080, libspa::param::video::VideoFormat::BGRx, 0u64)),
+        );
+        let p_fix = libspa::pod::Pod::from_bytes(&fixated_pod).expect("fixated pod");
+        assert_eq!(inspect_format_modifier(p_fix), (true, false, Some(0u64)));
+
+        assert!(libspa::pod::Pod::from_bytes(&build_buffers_param_pod(true)).is_some());
+        assert!(libspa::pod::Pod::from_bytes(&build_buffers_param_pod(false)).is_some());
+        assert!(libspa::pod::Pod::from_bytes(&build_meta_param_pod(
+            libspa::sys::SPA_META_SyncTimeline,
+            std::mem::size_of::<libspa::sys::spa_meta_sync_timeline>() as i32,
+        ))
+        .is_some());
     }
 }

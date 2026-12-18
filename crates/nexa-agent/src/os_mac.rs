@@ -108,8 +108,8 @@ pub fn caps() -> Caps {
     }
 }
 
-pub fn platform() -> Arc<dyn Platform> {
-    Arc::new(crate::real::RealPlatform)
+pub fn platform() -> Result<Arc<dyn Platform>, String> {
+    Ok(Arc::new(crate::real::RealPlatform))
 }
 
 /// Resolves on SIGTERM or SIGINT.
