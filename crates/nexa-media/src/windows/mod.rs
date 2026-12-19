@@ -57,12 +57,16 @@ pub struct Display {
     /// Stable adapter LUID (`HighPart`, `LowPart`) from `DXGI_ADAPTER_DESC1`, used with
     /// `name` to derive a topology-stable `Display.uid` across hotplugs.
     pub adapter_luid: (i32, u32),
-    /// Windows CCD `targetInfo.id` (0 when unavailable).
+    /// Windows CCD `targetInfo.id` (valid when `has_ccd_target` is true).
     pub target_id: u32,
+    /// True when CCD metadata was positively retrieved for this output.
+    pub has_ccd_target: bool,
     /// Stable CCD monitor PnP device path (`DISPLAYCONFIG_TARGET_DEVICE_NAME.monitorDevicePath`).
     pub monitor_path: String,
     /// Stable CCD adapter PnP device path (`DISPLAYCONFIG_ADAPTER_NAME.adapterDevicePath`).
     pub adapter_path: String,
+    /// Friendly monitor name reported by CCD (`monitorFriendlyDeviceName`).
+    pub friendly_name: String,
     /// True when matched by the explicit virtual-display PnP/hardware allowlist (Plan H5).
     pub resizable: bool,
     /// Logical display scale factor × 100 (`100` = 100% DPI).
@@ -115,8 +119,10 @@ pub fn displays() -> Result<Vec<Display>, String> {
                 id: ((a << 8) | o) + 1,
                 adapter_luid,
                 target_id: meta.map_or(0, |m| m.target_id),
+                has_ccd_target: meta.is_some(),
                 monitor_path: meta.map_or_else(String::new, |m| m.monitor_path.clone()),
                 adapter_path: meta.map_or_else(String::new, |m| m.adapter_path.clone()),
+                friendly_name: meta.map_or_else(String::new, |m| m.friendly_name.clone()),
                 resizable: meta.is_some_and(|m| m.resizable),
                 scale_x100: dpi_scale_of(&r),
                 rect: (

@@ -74,12 +74,45 @@ pub struct DisplayRestoreEntry {
     pub adapter_luid_hi: i32,
     pub adapter_luid_lo: u32,
     pub target_id: u32,
+    /// True when `target_id` was populated from a live CCD query (distinguishes valid
+    /// `target_id == 0` from legacy/unpopulated entries).
+    #[serde(default)]
+    pub has_target_id: bool,
     pub width: u32,
     pub height: u32,
     pub refresh_hz: u32,
     pub pos_x: i32,
     pub pos_y: i32,
     pub dpi_scale_x100: u32,
+}
+
+impl DisplayRestoreEntry {
+    /// True when two entries identify the same physical/virtual monitor via stable CCD
+    /// identity (falling back to `display_uid` only when neither carries CCD metadata).
+    pub fn same_monitor(&self, other: &Self) -> bool {
+        if !self.monitor_path.is_empty() && !other.monitor_path.is_empty() {
+            if !self.monitor_path.eq_ignore_ascii_case(&other.monitor_path) {
+                return false;
+            }
+            if !self.adapter_path.is_empty() && !other.adapter_path.is_empty() {
+                return self.adapter_path.eq_ignore_ascii_case(&other.adapter_path);
+            }
+            return true;
+        }
+        let self_has_luid = (self.adapter_luid_hi != 0 || self.adapter_luid_lo != 0)
+            && (self.has_target_id || self.target_id != 0);
+        let other_has_luid = (other.adapter_luid_hi != 0 || other.adapter_luid_lo != 0)
+            && (other.has_target_id || other.target_id != 0);
+        if self_has_luid && other_has_luid {
+            return self.adapter_luid_hi == other.adapter_luid_hi
+                && self.adapter_luid_lo == other.adapter_luid_lo
+                && self.target_id == other.target_id;
+        }
+        if !self.monitor_path.is_empty() || !other.monitor_path.is_empty() {
+            return false;
+        }
+        self.display_uid == other.display_uid
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,8 +160,9 @@ impl DisplayRestoreJournal {
     }
 
     /// Records the original snapshot for each display if not already recorded.
-    /// Existing entries for the same `display_uid` are preserved so repeated resizes
-    /// during a session always restore back to the pre-session original mode.
+    /// Existing entries for the same monitor identity are preserved so repeated resizes
+    /// during a session always restore back to the pre-session original mode, while a
+    /// distinct replacement monitor reusing a GDI name still gets its own entry.
     pub fn record_originals(&self, originals: &[DisplayRestoreEntry]) -> std::io::Result<()> {
         if originals.is_empty() {
             return Ok(());
@@ -136,7 +170,7 @@ impl DisplayRestoreJournal {
         let mut entries = self.load_checked()?;
         let mut changed = false;
         for entry in originals {
-            if !entries.iter().any(|e| e.display_uid == entry.display_uid) {
+            if !entries.iter().any(|e| e.same_monitor(entry)) {
                 entries.push(entry.clone());
                 changed = true;
             }
@@ -145,6 +179,24 @@ impl DisplayRestoreJournal {
             return Ok(());
         }
         self.write_atomic(&entries)
+    }
+
+    /// Removes restored entries matching any of `restored_entries` (by stable monitor
+    /// identity) and deletes the file once empty.
+    pub fn remove_entries(&self, restored: &[DisplayRestoreEntry]) -> std::io::Result<()> {
+        if restored.is_empty() {
+            return Ok(());
+        }
+        let entries: Vec<_> = self
+            .load_checked()?
+            .into_iter()
+            .filter(|e| !restored.iter().any(|r| e.same_monitor(r)))
+            .collect();
+        if entries.is_empty() {
+            self.clear()
+        } else {
+            self.write_atomic(&entries)
+        }
     }
 
     /// Removes restored entries (by `display_uid`) and deletes the file once empty.
@@ -184,12 +236,6 @@ impl DisplayRestoreJournal {
         })
         .map_err(std::io::Error::other)?;
         let pid = std::process::id();
-        let seq = TMP_SEQ.fetch_add(1, Relaxed);
-        let tmp_name = format!("display-restore.{pid}.{seq}.tmp");
-        let tmp = self
-            .path
-            .parent()
-            .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -197,10 +243,37 @@ impl DisplayRestoreJournal {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
+        // Only remove a temp path that this call actually created; retry collisions
+        // without touching any pre-existing file at that name.
+        let (tmp, mut file) = {
+            let mut created = None;
+            for _ in 0..32 {
+                let seq = TMP_SEQ.fetch_add(1, Relaxed);
+                let tmp_name = format!("display-restore.{pid}.{seq}.tmp");
+                let candidate = self
+                    .path
+                    .parent()
+                    .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
+                match opts.open(&candidate) {
+                    Ok(f) => {
+                        created = Some((candidate, f));
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            created.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "failed to allocate unique temp file for display-restore journal",
+                )
+            })?
+        };
         let write_res = (|| -> std::io::Result<()> {
-            let mut f = opts.open(&tmp)?;
-            f.write_all(&payload)?;
-            f.sync_all()?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            drop(file);
             Ok(())
         })();
         if let Err(e) = write_res {
@@ -640,6 +713,7 @@ mod tests {
             adapter_luid_hi: 0,
             adapter_luid_lo: 12345,
             target_id: 256,
+            has_target_id: true,
             width: 1920,
             height: 1080,
             refresh_hz: 60,
@@ -656,6 +730,24 @@ mod tests {
             ..orig.clone()
         };
         journal.record_originals(std::slice::from_ref(&second)).unwrap();
+        assert_eq!(journal.load_checked().unwrap(), vec![orig.clone()]);
+
+        // A distinct replacement monitor reusing the same GDI name / display_uid must
+        // keep its own entry instead of being conflated with an unplugged monitor.
+        let replacement = DisplayRestoreEntry {
+            monitor_path: r"\\?\DISPLAY#MTT1337#2".into(),
+            target_id: 257,
+            width: 2560,
+            height: 1440,
+            ..orig.clone()
+        };
+        journal
+            .record_originals(std::slice::from_ref(&replacement))
+            .unwrap();
+        assert_eq!(journal.load_checked().unwrap(), vec![orig.clone(), replacement.clone()]);
+
+        // Removing only the replacement keeps the original unplugged entry intact.
+        journal.remove_entries(std::slice::from_ref(&replacement)).unwrap();
         assert_eq!(journal.load_checked().unwrap(), vec![orig]);
 
         // Removing the UID deletes the file cleanly.

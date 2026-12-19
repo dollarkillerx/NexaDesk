@@ -41,6 +41,7 @@ public sealed partial class SessionViewModel : ObservableObject
     readonly Func<DateTimeOffset> _now;
     readonly HashSet<uint> _activeStreams = [];
     readonly Dictionary<uint, SecondaryStreamViewModel> _secondaryStreams = new();
+    bool _primaryClosed;
     bool _windowActive => _activeStreams.Count > 0;
     bool? _inputSent;
     double _wheelX, _wheelY;
@@ -374,6 +375,10 @@ public sealed partial class SessionViewModel : ObservableObject
             OnPropertyChanged(nameof(CanOpenNewWindow));
             if (!IsEnded) Session.CloseStream(streamId);
             sec?.MarkClosed();
+            if (_primaryClosed && _secondaryStreams.Count == 0 && !IsEnded)
+            {
+                Finish(DisconnectReason.PipelineFailed, Warning ?? "The primary display stream closed.");
+            }
         }
     }
 
@@ -409,6 +414,7 @@ public sealed partial class SessionViewModel : ObservableObject
 
     public void OnStreamWindowActivated(uint streamId)
     {
+        if (streamId == 0 && _primaryClosed) return;
         _activeStreams.Add(streamId);
         UpdateCapture();
     }
@@ -541,6 +547,9 @@ public sealed partial class SessionViewModel : ObservableObject
             case StreamClosedEvent sc:
                 if (sc.StreamId == 0)
                 {
+                    _primaryClosed = true;
+                    _activeStreams.Remove(0);
+                    UpdateCapture();
                     if (_secondaryStreams.Count == 0)
                     {
                         Finish(DisconnectReason.PipelineFailed, sc.Reason);
@@ -558,6 +567,10 @@ public sealed partial class SessionViewModel : ObservableObject
                     UpdateCapture();
                     OnPropertyChanged(nameof(CanOpenNewWindow));
                     closedSec.MarkClosed();
+                    if (_primaryClosed && _secondaryStreams.Count == 0 && !IsEnded)
+                    {
+                        Finish(DisconnectReason.PipelineFailed, Warning ?? "The primary display stream closed.");
+                    }
                 }
                 break;
             case InputCaptureEvent c:

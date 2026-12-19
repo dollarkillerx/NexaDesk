@@ -149,17 +149,17 @@ impl OpenH264Encoder {
     pub fn new(config: EncoderConfig) -> Result<Self> {
         let profile = sw_profile();
         let max_edge = profile.max_edge.min(OPENH264_HARD_MAX_EDGE);
-        let width = (config.width & !1).max(16);
-        let height = (config.height & !1).max(16);
-        if width > max_edge
-            || height > max_edge
-            || width.min(height) > OPENH264_HARD_MAX_MINOR
+        if config.width > max_edge
+            || config.height > max_edge
+            || config.width.min(config.height) > OPENH264_HARD_MAX_MINOR
         {
             return Err(MediaError::NeedsRebuild(format!(
                 "OpenH264 dimensions {}x{} exceed realizable limit (max_edge={max_edge}, max_minor={OPENH264_HARD_MAX_MINOR})",
                 config.width, config.height
             )));
         }
+        let width = (config.width & !1).max(16);
+        let height = (config.height & !1).max(16);
         let fps = config.fps.clamp(1, profile.fps_for(width, height, 0));
         Self::new_with_limits(
             EncoderConfig {

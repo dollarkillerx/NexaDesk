@@ -44,6 +44,16 @@ struct ActiveStream {
     target: StreamTarget,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum VirtualOwnership {
+    #[default]
+    Unknown,
+    Owned(String),
+    /// Previously identified owned connector disappeared; refuse to re-diff and claim
+    /// another app's virtual monitor until a fresh `RecordVirtual` establishes ownership.
+    Lost,
+}
+
 struct SessionInner {
     conn: Connection,
     rd_path: OwnedObjectPath,
@@ -53,9 +63,10 @@ struct SessionInner {
     /// Keyed by display connector (e.g. "Meta-1", "DP-1", or "__virtual__").
     streams: HashMap<String, ActiveStream>,
     /// Virtual connectors that already existed before this session called `RecordVirtual`.
-    pre_virtual_connectors: Vec<String>,
+    /// `None` if the pre-`RecordVirtual` query failed (refuses to assume an empty baseline).
+    pre_virtual_connectors: Option<Vec<String>>,
     /// Positively identified `Meta-*` connector created by this session's `RecordVirtual`.
-    owned_virtual_connector: Option<String>,
+    virtual_ownership: VirtualOwnership,
 }
 
 enum MutterCmd {
@@ -437,8 +448,8 @@ fn ensure_session(guard: &mut Option<SessionInner>) -> Result<&mut SessionInner>
             started: false,
             clipboard_enabled,
             streams: HashMap::new(),
-            pre_virtual_connectors: Vec::new(),
-            owned_virtual_connector: None,
+            pre_virtual_connectors: None,
+            virtual_ownership: VirtualOwnership::Unknown,
         });
     }
     Ok(guard.as_mut().unwrap())
@@ -513,7 +524,7 @@ fn actor_ensure_stream(
 
     if key == "__virtual__" {
         sess.pre_virtual_connectors = query_virtual_connectors(&sess.conn);
-        sess.owned_virtual_connector = None;
+        sess.virtual_ownership = VirtualOwnership::Unknown;
     }
 
     let stream_path: OwnedObjectPath = if key == "__virtual__" {
@@ -820,19 +831,16 @@ fn is_virtual_monitor_entry(connector: &str, product: &str) -> bool {
     product == "MetaVirtualMonitor" || connector.starts_with("Meta-")
 }
 
-fn query_virtual_connectors(conn: &Connection) -> Vec<String> {
-    let Ok(proxy) = Proxy::new(conn, BUS_DISPLAY, PATH_DISPLAY, BUS_DISPLAY) else {
-        return Vec::new();
-    };
-    let Ok((_serial, monitors, _logicals, _props)): std::result::Result<DisplayState, _> =
-        proxy.call("GetCurrentState", &())
-    else {
-        return Vec::new();
-    };
-    monitors
-        .into_iter()
-        .filter_map(|((c, _, p, _), _, _)| is_virtual_monitor_entry(&c, &p).then_some(c))
-        .collect()
+fn query_virtual_connectors(conn: &Connection) -> Option<Vec<String>> {
+    let proxy = Proxy::new(conn, BUS_DISPLAY, PATH_DISPLAY, BUS_DISPLAY).ok()?;
+    let (_serial, monitors, _logicals, _props): DisplayState =
+        proxy.call("GetCurrentState", &()).ok()?;
+    Some(
+        monitors
+            .into_iter()
+            .filter_map(|((c, _, p, _), _, _)| is_virtual_monitor_entry(&c, &p).then_some(c))
+            .collect(),
+    )
 }
 
 /// Identifies the virtual connector created by this session's `RecordVirtual` call by
@@ -887,15 +895,24 @@ fn apply_temporary_virtual_scale(sess: &mut SessionInner, scale_x100: u32) -> Re
         .iter()
         .map(|((c, _, p, _), _, _)| (c.clone(), p.clone()))
         .collect();
-    let target_connector = match sess.owned_virtual_connector.clone() {
-        Some(c) if cur_mode.contains_key(&c) => c,
-        _ => {
-            let Some(found) =
-                identify_owned_virtual_connector(&mon_pairs, &sess.pre_virtual_connectors)
-            else {
+    let target_connector = match sess.virtual_ownership.clone() {
+        VirtualOwnership::Lost => return Ok(1.0),
+        VirtualOwnership::Owned(c) => {
+            if cur_mode.contains_key(&c) {
+                c
+            } else {
+                sess.virtual_ownership = VirtualOwnership::Lost;
+                return Ok(1.0);
+            }
+        }
+        VirtualOwnership::Unknown => {
+            let Some(pre) = sess.pre_virtual_connectors.as_deref() else {
                 return Ok(1.0);
             };
-            sess.owned_virtual_connector = Some(found.clone());
+            let Some(found) = identify_owned_virtual_connector(&mon_pairs, pre) else {
+                return Ok(1.0);
+            };
+            sess.virtual_ownership = VirtualOwnership::Owned(found.clone());
             found
         }
     };

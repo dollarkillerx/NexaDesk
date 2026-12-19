@@ -1133,11 +1133,25 @@ impl RateController {
         frame_interval: Duration,
         now: Instant,
     ) -> u64 {
+        let covers = covers.clamp(frame_interval, frame_interval.mul_f64(PACE_COVERS_MAX));
+        self.recovery_fill_bytes_span(frame_bytes, covers, frame_interval.mul_f64(PACE_COVERS_MAX), now)
+    }
+
+    /// Connection-wide recovery fill budget for an exact inter-send `elapsed` span
+    /// (without a per-frame minimum clamp) so multiple concurrent streams sharing a
+    /// transport do not multiply recovery probe traffic.
+    pub fn recovery_fill_bytes_span(
+        &self,
+        frame_bytes: u64,
+        elapsed: Duration,
+        max_span: Duration,
+        now: Instant,
+    ) -> u64 {
         let Some(rate) = self.recovery_probe_bps(now) else {
             return 0;
         };
-        let covers = covers.clamp(frame_interval, frame_interval.mul_f64(PACE_COVERS_MAX));
-        ((rate / 8.0 * covers.as_secs_f64()) as u64).saturating_sub(frame_bytes)
+        let span = elapsed.min(max_span);
+        ((rate / 8.0 * span.as_secs_f64()) as u64).saturating_sub(frame_bytes)
     }
 
     pub fn on_packet_sent(&mut self, p: SentPacket, now: Instant) {

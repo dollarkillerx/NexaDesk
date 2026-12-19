@@ -216,9 +216,8 @@ pub fn enumerate_modes(device_name: &str) -> Vec<DisplayModeSpec> {
     out
 }
 
-/// Desired non-persistent geometry update for one Windows display, matched by stable
-/// CCD monitor identity (`monitor_path` / `(adapter_luid, target_id)`) rather than GDI
-/// display name alone.
+/// Desired non-persistent geometry update for one Windows display, matched strictly by
+/// stable CCD monitor identity (`monitor_path` or verified `(adapter_luid, target_id)`).
 #[derive(Clone, Debug)]
 pub struct DisplayUpdate {
     pub display_uid: u64,
@@ -227,16 +226,33 @@ pub struct DisplayUpdate {
     pub adapter_path: String,
     pub adapter_luid: (i32, u32),
     pub target_id: u32,
+    pub has_target_id: bool,
     pub width: u32,
     pub height: u32,
     pub refresh_hz: u32,
     pub pos_x: i32,
     pub pos_y: i32,
-    /// When true, verifies `is_known_virtual_display` on the live CCD path before mutating.
+    /// When true, verifies virtual-display allowlist or explicit `extra_resizable` opt-in
+    /// on the live CCD path before mutating.
     pub require_resizable: bool,
 }
 
-fn read_current_mode(gdi_name: &str) -> Option<(u32, u32, u32)> {
+fn matches_extra_resizable(
+    gdi_name: &str,
+    friendly_name: &str,
+    monitor_path: &str,
+    extra_resizable: &[String],
+) -> bool {
+    extra_resizable.iter().any(|entry| {
+        let e = entry.trim();
+        !e.is_empty()
+            && (gdi_name.eq_ignore_ascii_case(e)
+                || (!friendly_name.is_empty() && friendly_name.eq_ignore_ascii_case(e))
+                || (!monitor_path.is_empty() && monitor_path.eq_ignore_ascii_case(e)))
+    })
+}
+
+fn read_current_mode(gdi_name: &str) -> Option<(u32, u32, u32, i32, i32)> {
     let full = if gdi_name.starts_with(r"\\.\") {
         gdi_name.to_owned()
     } else {
@@ -249,13 +265,22 @@ fn read_current_mode(gdi_name: &str) -> Option<(u32, u32, u32)> {
     };
     // SAFETY: NUL-terminated wide device name and sized DEVMODEW.
     let ok = unsafe { EnumDisplaySettingsW(PCWSTR(wide.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) };
-    ok.as_bool()
-        .then_some((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency.max(1)))
+    if !ok.as_bool() {
+        return None;
+    }
+    // SAFETY: Anonymous2.dmPosition is populated by EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS).
+    let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+    Some((
+        dm.dmPelsWidth,
+        dm.dmPelsHeight,
+        dm.dmDisplayFrequency.max(1),
+        pos.x,
+        pos.y,
+    ))
 }
 
 fn path_matches_update(
     path: &DISPLAYCONFIG_PATH_INFO,
-    gdi_name: &str,
     adapter_path: &str,
     monitor_path: &str,
     upd: &DisplayUpdate,
@@ -269,12 +294,17 @@ fn path_matches_update(
         }
         return true;
     }
-    if upd.target_id != 0 && (upd.adapter_luid.0 != 0 || upd.adapter_luid.1 != 0) {
+    if (upd.has_target_id || upd.target_id != 0)
+        && (upd.adapter_luid.0 != 0 || upd.adapter_luid.1 != 0)
+    {
         return path.targetInfo.adapterId.HighPart == upd.adapter_luid.0
             && path.targetInfo.adapterId.LowPart == upd.adapter_luid.1
             && path.targetInfo.id == upd.target_id;
     }
-    gdi_name.eq_ignore_ascii_case(upd.device_name.trim_start_matches(r"\\.\"))
+    // Never fall back to mutable GDI `\\.\DISPLAYn` names alone: after topology changes a
+    // different monitor can reuse the same DISPLAY number. Unverifiable entries stay safely
+    // in the journal instead of mutating the wrong monitor.
+    false
 }
 
 /// Atomically applies mode and adjacency position updates across one or more Windows
@@ -283,13 +313,25 @@ fn path_matches_update(
 ///
 /// When `require_all` is true (live resize), every update must match a unique active CCD
 /// path or nothing is mutated. When `require_all` is false (crash-recovery restore), only
-/// currently connected and eligible targets are applied, and the returned `Vec<(u64, u32, u32, u32)>`
-/// contains `(display_uid, applied_w, applied_h, applied_refresh_hz)` for the entries that
-/// actually succeeded so unmatched displays remain in the journal for later retry.
+/// currently connected and eligible targets are applied, and each entry's post-apply
+/// read-back mode and desktop position are verified against the requested values before
+/// reporting it as restored (`exact_match`).
+/// Post-apply read-back outcome for one matched Windows display update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppliedDisplayUpdate {
+    pub index: usize,
+    pub display_uid: u64,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub exact_match: bool,
+}
+
 pub fn apply_display_updates_atomic(
     updates: &[DisplayUpdate],
     require_all: bool,
-) -> Result<Vec<(u64, u32, u32, u32)>, String> {
+    extra_resizable: &[String],
+) -> Result<Vec<AppliedDisplayUpdate>, String> {
     if updates.is_empty() {
         return Ok(Vec::new());
     }
@@ -311,7 +353,7 @@ pub fn apply_display_updates_atomic(
             if matched_indices[idx] {
                 continue;
             }
-            if path_matches_update(path, &gdi_name, &adapter_path, &monitor_path, upd) {
+            if path_matches_update(path, &adapter_path, &monitor_path, upd) {
                 if matching_idx.is_some() {
                     return Err(format!("ambiguous CCD target match for {gdi_name}"));
                 }
@@ -322,9 +364,10 @@ pub fn apply_display_updates_atomic(
             continue;
         };
         let upd = &updates[idx];
-        if upd.require_resizable
-            && !is_known_virtual_display(&adapter_path, &monitor_path, &friendly_name)
-        {
+        let allowed = !upd.require_resizable
+            || is_known_virtual_display(&adapter_path, &monitor_path, &friendly_name)
+            || matches_extra_resizable(&gdi_name, &friendly_name, &monitor_path, extra_resizable);
+        if !allowed {
             if require_all {
                 return Err(format!(
                     "target {gdi_name} is not an allowlisted virtual display"
@@ -386,19 +429,44 @@ pub fn apply_display_updates_atomic(
     let mut applied = Vec::with_capacity(matched_updates.len());
     for (idx, gdi_name) in matched_updates {
         let upd = &updates[idx];
-        let (aw, ah, ahz) =
-            read_current_mode(&gdi_name).unwrap_or((upd.width, upd.height, upd.refresh_hz));
-        applied.push((upd.display_uid, aw, ah, ahz));
+        match read_current_mode(&gdi_name) {
+            Some((aw, ah, ahz, ax, ay)) => {
+                let exact_match = aw == upd.width
+                    && ah == upd.height
+                    && ax == upd.pos_x
+                    && ay == upd.pos_y;
+                applied.push(AppliedDisplayUpdate {
+                    index: idx,
+                    display_uid: upd.display_uid,
+                    width: aw,
+                    height: ah,
+                    refresh_hz: ahz,
+                    exact_match,
+                });
+            }
+            None => {
+                applied.push(AppliedDisplayUpdate {
+                    index: idx,
+                    display_uid: upd.display_uid,
+                    width: 0,
+                    height: 0,
+                    refresh_hz: 0,
+                    exact_match: false,
+                });
+            }
+        }
     }
     Ok(applied)
 }
 
 /// Replays saved `DisplayRestoreEntry` snapshots atomically for currently connected and
-/// eligible monitors, returning the `display_uid`s that were actually restored.
+/// eligible monitors, returning indices into `entries` whose post-apply read-back mode
+/// and desktop position matched the saved pre-session snapshot.
 pub fn replay_restore_entries(
     entries: &[DisplayRestoreEntry],
     require_resizable: bool,
-) -> Result<Vec<u64>, String> {
+    extra_resizable: &[String],
+) -> Result<Vec<usize>, String> {
     let updates: Vec<DisplayUpdate> = entries
         .iter()
         .map(|e| DisplayUpdate {
@@ -408,6 +476,7 @@ pub fn replay_restore_entries(
             adapter_path: e.adapter_path.clone(),
             adapter_luid: (e.adapter_luid_hi, e.adapter_luid_lo),
             target_id: e.target_id,
+            has_target_id: e.has_target_id,
             width: e.width,
             height: e.height,
             refresh_hz: e.refresh_hz,
@@ -416,6 +485,9 @@ pub fn replay_restore_entries(
             require_resizable,
         })
         .collect();
-    let applied = apply_display_updates_atomic(&updates, false)?;
-    Ok(applied.into_iter().map(|(uid, _, _, _)| uid).collect())
+    let applied = apply_display_updates_atomic(&updates, false, extra_resizable)?;
+    Ok(applied
+        .into_iter()
+        .filter_map(|a| a.exact_match.then_some(a.index))
+        .collect())
 }

@@ -1143,7 +1143,8 @@ fn run_encoder_with_counter(
                 if let Some(st) = map.get_mut(&stream_id) {
                     st.throttle.reset();
                 }
-                let share = stream_video_share(&map, stream_id, alloc.video_bps, now);
+                let shares = compute_video_shares(&map, alloc.video_bps, now);
+                let share = shares.get(&stream_id).copied().unwrap_or(alloc.video_bps);
                 if let Some(st) = map.get_mut(&stream_id) {
                     st.throttle.update(share, now);
                 }
@@ -1364,63 +1365,24 @@ fn run_encoder_with_counter(
 
 /// Computes a single stream's current share of `total_video_bps` using the same
 /// pixel-area, recent-activity, and input-focus weights as [`distribute_video_bps`].
-fn stream_video_share(
+/// Computes capped per-stream video bitrate shares across all active streams on the
+/// connection, weighted by pixel area, recent frame activity, and recent input focus,
+/// while honoring every stream's `ceiling_bps` and redistributing surplus bandwidth.
+fn compute_video_shares(
     streams: &HashMap<u8, StreamTxState>,
-    stream_id: u8,
     total_video_bps: u64,
     now: Instant,
-) -> u64 {
+) -> HashMap<u8, u64> {
     let n = streams.len();
-    if n <= 1 {
-        return total_video_bps;
-    }
-    let floor = (total_video_bps / n as u64).min(300_000);
-    let pool = total_video_bps.saturating_sub(floor * n as u64);
-    let mut sum_w = 0.0f64;
-    let mut my_w = 0.0f64;
-    for (&id, st) in streams.iter() {
-        let base_w = st.pixels.load(Relaxed).max(640 * 360) as f64;
-        let active = now.saturating_duration_since(st.last_active_at) <= Duration::from_secs(2);
-        let activity_mult = if active { 1.0 } else { 0.15 };
-        let focus_mult = if st
-            .last_input_at
-            .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(5))
-        {
-            1.5
-        } else {
-            1.0
-        };
-        let w = base_w * activity_mult * focus_mult;
-        if id == stream_id {
-            my_w = w;
-        }
-        sum_w += w;
-    }
-    floor + ((pool as f64) * (my_w / sum_w.max(1.0))) as u64
-}
-
-/// Allocates the connection-wide `video_bps` budget across all active streams on the
-/// connection, weighted by pixel area, recent frame activity, and recent input focus.
-fn distribute_video_bps(
-    streams: &mut HashMap<u8, StreamTxState>,
-    total_video_bps: u64,
-    now: Instant,
-) {
-    let n = streams.len();
+    let mut allocated = HashMap::with_capacity(n);
     if n == 0 {
-        return;
+        return allocated;
     }
     if n == 1 {
-        if let Some(st) = streams.values_mut().next() {
-            let capped = total_video_bps.min(st.ceiling_bps.load(Relaxed));
-            if let Some(bps) = st.throttle.update(capped, now) {
-                st.stats.encoder_bps.store(bps, Relaxed);
-                let _ = st
-                    .cmds
-                    .send(Cmd::SetBitrate(bps.min(u64::from(u32::MAX)) as u32));
-            }
+        if let Some((&id, st)) = streams.iter().next() {
+            allocated.insert(id, total_video_bps.min(st.ceiling_bps.load(Relaxed)));
         }
-        return;
+        return allocated;
     }
 
     let floor = (total_video_bps / n as u64).min(300_000);
@@ -1437,13 +1399,15 @@ fn distribute_video_bps(
         } else {
             1.0
         };
-        let ceil = st.ceiling_bps.load(Relaxed).max(floor);
+        let ceil = st.ceiling_bps.load(Relaxed);
+        let init = floor.min(ceil);
+        allocated.insert(id, init);
         weights.push((id, base_w * activity_mult * focus_mult, ceil));
     }
-    let mut allocated: HashMap<u8, u64> = weights.iter().map(|&(id, _, _)| (id, floor)).collect();
-    let mut remaining = total_video_bps.saturating_sub(floor * n as u64);
+    let used_init: u64 = allocated.values().sum();
+    let mut remaining = total_video_bps.saturating_sub(used_init);
     // Distribute remaining bandwidth proportionally while honoring every stream's ceiling.
-    for _ in 0..3 {
+    for _ in 0..4 {
         if remaining == 0 {
             break;
         }
@@ -1471,6 +1435,17 @@ fn distribute_video_bps(
         }
         remaining = remaining.saturating_sub(used);
     }
+    allocated
+}
+
+/// Allocates the connection-wide `video_bps` budget across all active streams on the
+/// connection, weighted by pixel area, recent frame activity, and recent input focus.
+fn distribute_video_bps(
+    streams: &mut HashMap<u8, StreamTxState>,
+    total_video_bps: u64,
+    now: Instant,
+) {
+    let allocated = compute_video_shares(streams, total_video_bps, now);
     for (id, share) in allocated {
         if let Some(st) = streams.get_mut(&id)
             && let Some(bps) = st.throttle.update(share, now)
@@ -1557,14 +1532,17 @@ fn run_tx(
         });
         last_capture_us.insert(stream, f.capture_ts_us);
         // §4.9 recovery probes: account against a single connection-wide elapsed-time
-        // budget across all streams so N concurrent streams do not multiply probe traffic.
-        let conn_covers = last_conn_tx.map_or(covers, |prev| now.saturating_duration_since(prev));
+        // budget across all streams without a per-frame lower clamp so N concurrent
+        // streams do not multiply probe traffic.
+        let conn_covers = last_conn_tx.map_or(interval, |prev| now.saturating_duration_since(prev));
         last_conn_tx = Some(now);
         let wire = (f.data.len() as f64 * (1.0 + alloc.fec_ratio)) as u64;
-        let padding = rate
-            .lock()
-            .unwrap()
-            .recovery_fill_bytes(wire, conn_covers, interval, now) as usize;
+        let padding = rate.lock().unwrap().recovery_fill_bytes_span(
+            wire,
+            conn_covers,
+            interval.mul_f64(2.5),
+            now,
+        ) as usize;
         let Ok(packets) =
             packetizer.packetize_padded(&f.data, info, alloc.fec_ratio, padding, max_dg)
         else {
