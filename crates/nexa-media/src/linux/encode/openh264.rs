@@ -29,8 +29,8 @@ use openh264_sys2::{
 
 use crate::{
     CapturedFrame, CpuFrame, EncodeOpts, EncodedMeta, Encoder, EncoderCaps, EncoderConfig,
-    FrameId, MediaError, NativeImage, Recovery, Result,
-    frame::BgraFrame,
+    FrameId, MediaError, NativeImage, Rect, Recovery, Result,
+    frame::{BgraFrame, next_content_epoch},
     sw_probe::{RungTiming, SwEncodeProfile, SwProbeCoordinator, run_bottom_up_probe},
 };
 
@@ -58,6 +58,10 @@ pub struct OpenH264Encoder {
     last_ts_ms: Option<u64>,
     initialized: bool,
     pending_fps: Option<u32>,
+    /// True once `y_buf`/`u_buf`/`v_buf` holds a valid 1:1 `Bgra` conversion for this size.
+    i420_valid: bool,
+    /// Last converted 1:1 BGRA/GPU `content_epoch` (allows zero-cost repeat encoding).
+    last_bgra_epoch: Option<u64>,
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
     v_buf: Vec<u8>,
@@ -196,6 +200,8 @@ impl OpenH264Encoder {
             last_ts_ms: None,
             initialized: false,
             pending_fps: None,
+            i420_valid: false,
+            last_bgra_epoch: None,
             y_buf: vec![16; y_len],
             u_buf: vec![128; uv_len],
             v_buf: vec![128; uv_len],
@@ -317,16 +323,65 @@ impl OpenH264Encoder {
         Ok(())
     }
 
-    fn fill_i420_from_bgra(&mut self, src: &BgraFrame) -> Result<()> {
+    fn fill_i420_from_bgra(
+        &mut self,
+        src: &BgraFrame,
+        dirty: &[Rect],
+        force_full: bool,
+    ) -> Result<()> {
         let sw = src.width as usize;
         let sh = src.height as usize;
         let stride = src.stride as usize;
         if sw == 0 || sh == 0 || stride < sw * 4 || src.data.len() < sh.saturating_mul(stride) {
+            self.i420_valid = false;
+            self.last_bgra_epoch = None;
             return Err(MediaError::Other("invalid BGRA frame geometry".into()));
         }
 
-        // Convert BGRA directly into planar I420 (single-pass AVX2 on 1:1 frames,
-        // area-averaging downscale when `sw != dw || sh != dh` so 1 px text strokes stay crisp).
+        let is_one_to_one = src.width == self.width && src.height == self.height;
+
+        // 1. Exact same content_epoch on a 1:1 frame (e.g. IDLE_REFRESH repeats):
+        //    skip BGRA -> I420 conversion completely and reuse the cached planar buffers.
+        if self.i420_valid
+            && is_one_to_one
+            && src.content_epoch != 0
+            && self.last_bgra_epoch == Some(src.content_epoch)
+        {
+            return Ok(());
+        }
+
+        // 2. Contiguous 1:1 frame with bounded damage rectangles: convert only the
+        //    even-aligned dirty row bands into the existing planar I420 buffers.
+        if self.i420_valid && is_one_to_one && !force_full && !dirty.is_empty() {
+            let bands = merge_dirty_row_bands(dirty, self.height);
+            let dirty_rows: usize = bands.iter().map(|(y0, y1)| y1 - y0).sum();
+            if !bands.is_empty() && dirty_rows * 4 < (self.height as usize) * 3 {
+                let mut ok = true;
+                for (y0, y1) in bands {
+                    if !crate::convert::bgra_to_i420_rows_into(
+                        &src.data,
+                        self.width,
+                        self.height,
+                        stride,
+                        y0,
+                        y1,
+                        &mut self.y_buf,
+                        &mut self.u_buf,
+                        &mut self.v_buf,
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    self.last_bgra_epoch = (src.content_epoch != 0).then_some(src.content_epoch);
+                    return Ok(());
+                }
+            }
+        }
+
+        // 3. Full conversion (single-pass AVX2 on 1:1 frames, area-averaging downscale
+        //    when `sw != dw || sh != dh` so 1 px text strokes stay crisp).
         crate::convert::bgra_to_i420_into(
             &src.data,
             src.width,
@@ -338,6 +393,12 @@ impl OpenH264Encoder {
             &mut self.u_buf,
             &mut self.v_buf,
         );
+        self.i420_valid = is_one_to_one;
+        self.last_bgra_epoch = if is_one_to_one && src.content_epoch != 0 {
+            Some(src.content_epoch)
+        } else {
+            None
+        };
         Ok(())
     }
 
@@ -411,16 +472,30 @@ impl Encoder for OpenH264Encoder {
             self.apply_dynamic_params(pending_bps, pending_fps)?;
         }
 
+        let force_key = opts.force_key || self.force_idr;
         match &frame.image {
-            NativeImage::Bgra(bgra) => self.fill_i420_from_bgra(bgra)?,
+            NativeImage::Bgra(bgra) => self.fill_i420_from_bgra(bgra, &frame.dirty, force_key)?,
             NativeImage::Gpu(gpu) => {
-                let bgra = gpu.readback_bgra()?;
-                self.fill_i420_from_bgra(&bgra)?;
+                // Check content_epoch BEFORE paying for a GPU -> CPU readback on repeat frames.
+                let epoch = gpu.content_epoch();
+                let same_epoch = self.i420_valid
+                    && epoch != 0
+                    && self.last_bgra_epoch == Some(epoch)
+                    && gpu.width() == self.width
+                    && gpu.height() == self.height;
+                if !same_epoch {
+                    let bgra = gpu.readback_bgra()?;
+                    self.fill_i420_from_bgra(&bgra, &frame.dirty, force_key)?;
+                }
             }
-            NativeImage::Cpu(cpu) => self.fill_i420_from_cpu_nv12(cpu)?,
+            NativeImage::Cpu(cpu) => {
+                self.i420_valid = false;
+                self.last_bgra_epoch = None;
+                self.fill_i420_from_cpu_nv12(cpu)?;
+            }
         }
 
-        if opts.force_key || self.force_idr {
+        if force_key {
             self.inner.force_intra_frame();
         }
 
@@ -507,19 +582,19 @@ fn bench_rung_openh264(w: u32, h: u32, frame_a: &[u8], frame_b: &[u8]) -> Option
         bitrate_bps: 12_000_000,
     };
     let mut enc = OpenH264Encoder::new_with_limits(cfg, 35_000_000).ok()?;
-    let mk = |bytes: &[u8], generation: u64| CapturedFrame {
+    let mk = |bytes: &[u8]| CapturedFrame {
         image: NativeImage::Bgra(std::sync::Arc::new(BgraFrame::from_vec(
             w,
             h,
             w * 4,
-            generation,
+            next_content_epoch(),
             bytes.to_vec(),
         ))),
         captured_at: Instant::now(),
         dirty: Vec::new(),
     };
-    let fa = mk(frame_a, 1);
-    let fb = mk(frame_b, 2);
+    let fa = mk(frame_a);
+    let fb = mk(frame_b);
     let mut out = Vec::with_capacity(256 * 1024);
 
     // 1 warmup IDR (initializes OpenH264 thread pool and internal buffers).
@@ -541,12 +616,46 @@ fn bench_rung_openh264(w: u32, h: u32, frame_a: &[u8], frame_b: &[u8]) -> Option
     p_ms.sort_by(f64::total_cmp);
     let median_p_ms = p_ms[2];
 
-    // 1 timed IDR.
+    // 1 timed IDR using `fa` (different epoch from `i = 4`'s `fb`) so the timed IDR always
+    // measures real BGRA -> I420 conversion + IDR encode rather than hitting the epoch cache.
     let t0 = Instant::now();
-    enc.encode(&fb, 6, EncodeOpts { force_key: true }, &mut out).ok()?;
+    enc.encode(&fa, 6, EncodeOpts { force_key: true }, &mut out).ok()?;
     let idr_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     Some(RungTiming { idr_ms, median_p_ms })
+}
+
+/// Merges `dirty` rectangles into sorted, non-overlapping, even-aligned `[y0, y1)` row
+/// bands clamped to `height & !1`.
+pub(crate) fn merge_dirty_row_bands(dirty: &[Rect], height: u32) -> Vec<(usize, usize)> {
+    let h = height & !1;
+    if h < 2 || dirty.is_empty() {
+        return Vec::new();
+    }
+    let mut bands: Vec<(usize, usize)> = dirty
+        .iter()
+        .filter(|r| r.w > 0 && r.h > 0 && r.y < h)
+        .filter_map(|r| {
+            let y0 = (r.y.min(h) & !1) as usize;
+            let y1 = (r.y.saturating_add(r.h).saturating_add(1).min(h) & !1) as usize;
+            (y1 > y0).then_some((y0, y1))
+        })
+        .collect();
+    if bands.is_empty() {
+        return bands;
+    }
+    bands.sort_unstable_by_key(|b| b.0);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(bands.len());
+    for (y0, y1) in bands {
+        if let Some(last) = merged.last_mut()
+            && y0 <= last.1
+        {
+            last.1 = last.1.max(y1);
+        } else {
+            merged.push((y0, y1));
+        }
+    }
+    merged
 }
 
 /// Returns the probed Linux OpenH264 [`SwEncodeProfile`], running the bottom-up
@@ -600,7 +709,7 @@ mod tests {
                 w,
                 h,
                 w * 4,
-                1,
+                next_content_epoch(),
                 vec![fill; (w * h * 4) as usize],
             ))),
             captured_at: Instant::now(),
@@ -774,12 +883,76 @@ mod tests {
             bitrate_bps: 2_000_000,
         };
         let mut enc = OpenH264Encoder::new_with_limits(cfg, 12_000_000).expect("init");
-        let src = BgraFrame::from_vec(sw, sh, sw * 4, 1, bgra);
-        enc.fill_i420_from_bgra(&src).expect("fill");
+        let src = BgraFrame::from_vec(sw, sh, sw * 4, next_content_epoch(), bgra);
+        enc.fill_i420_from_bgra(&src, &[], true).expect("fill");
         let row_max = *enc.y_buf[..dw as usize].iter().max().unwrap();
         assert!(
             row_max > 60,
             "1 px stroke vanished during downscale (row_max={row_max})"
+        );
+    }
+
+    #[test]
+    fn merge_dirty_row_bands_aligns_clamps_and_merges() {
+        assert!(merge_dirty_row_bands(&[], 1080).is_empty());
+        let bands = merge_dirty_row_bands(
+            &[
+                Rect { x: 0, y: 11, w: 40, h: 5 },    // [10, 16)
+                Rect { x: 0, y: 16, w: 40, h: 3 },    // [16, 20) -> merges with [10, 16) -> [10, 20)
+                Rect { x: 0, y: 3, w: 10, h: 2 },     // [2, 6)
+                Rect { x: 0, y: 1075, w: 10, h: 99 }, // clamped to [1074, 1080)
+                Rect { x: 0, y: u32::MAX, w: 10, h: 10 }, // out of bounds -> ignored
+            ],
+            1080,
+        );
+        assert_eq!(bands, vec![(2, 6), (10, 20), (1074, 1080)]);
+    }
+
+    #[test]
+    fn openh264_dirty_rows_match_full_conversion_and_repeat_epoch_skips_conversion() {
+        let (w, h) = (128u32, 96u32);
+        let cfg = EncoderConfig {
+            codec: Codec::H264,
+            chroma: Chroma::Yuv420,
+            mode: nexa_wire::control::Mode::Office,
+            width: w,
+            height: h,
+            fps: 30,
+            bitrate_bps: 2_000_000,
+        };
+        let mut enc_dirty = OpenH264Encoder::new_with_limits(cfg, 12_000_000).expect("init dirty");
+        let mut enc_full = OpenH264Encoder::new_with_limits(cfg, 12_000_000).expect("init full");
+
+        let mut base = vec![0x20u8; (w * h * 4) as usize];
+        let f0 = BgraFrame::from_vec(w, h, w * 4, next_content_epoch(), base.clone());
+        enc_dirty.fill_i420_from_bgra(&f0, &[], true).unwrap();
+        enc_full.fill_i420_from_bgra(&f0, &[], true).unwrap();
+
+        // Mutate rows 21..31 only and feed via dirty rect vs full conversion.
+        for y in 21..31usize {
+            for x in 0..w as usize {
+                let o = (y * w as usize + x) * 4;
+                base[o] = 0x10;
+                base[o + 1] = 0xd0;
+                base[o + 2] = 0xe0;
+                base[o + 3] = 0xff;
+            }
+        }
+        let f1 = BgraFrame::from_vec(w, h, w * 4, next_content_epoch(), base);
+        let dirty = [Rect { x: 0, y: 21, w, h: 10 }];
+        enc_dirty.fill_i420_from_bgra(&f1, &dirty, false).unwrap();
+        enc_full.fill_i420_from_bgra(&f1, &[], true).unwrap();
+        assert_eq!(enc_dirty.y_buf, enc_full.y_buf);
+        assert_eq!(enc_dirty.u_buf, enc_full.u_buf);
+        assert_eq!(enc_dirty.v_buf, enc_full.v_buf);
+
+        // Repeat with the exact same content_epoch skips conversion completely (even if
+        // we place a sentinel in y_buf to prove the fast path did not overwrite it).
+        enc_dirty.y_buf[0] = 0xab;
+        enc_dirty.fill_i420_from_bgra(&f1, &[], true).unwrap();
+        assert_eq!(
+            enc_dirty.y_buf[0], 0xab,
+            "identical content_epoch should reuse cached I420 buffers"
         );
     }
 

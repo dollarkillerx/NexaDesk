@@ -311,6 +311,69 @@ pub fn bgra_to_i420_into(
     }
 }
 
+/// Converts even-aligned BGRA row range `[row_start..row_end)` of a 1:1 `w × h` frame
+/// directly into pre-allocated planar I420 buffers (`y_out`, `u_out`, `v_out`), leaving
+/// all rows outside `[row_start..row_end)` untouched.
+///
+/// Returns `false` if the geometry or buffer sizes do not satisfy the 1:1 fast-path
+/// preconditions (callers should fall back to [`bgra_to_i420_into`]).
+#[allow(clippy::too_many_arguments)]
+pub fn bgra_to_i420_rows_into(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    stride: usize,
+    row_start: usize,
+    row_end: usize,
+    y_out: &mut [u8],
+    u_out: &mut [u8],
+    v_out: &mut [u8],
+) -> bool {
+    let (w, h) = (w as usize, h as usize);
+    if w < 2 || h < 2 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+        return false;
+    }
+    let cw = w / 2;
+    let ch = h / 2;
+    if stride < w * 4
+        || src.len() < (h - 1) * stride + w * 4
+        || y_out.len() < w * h
+        || u_out.len() < cw * ch
+        || v_out.len() < cw * ch
+    {
+        return false;
+    }
+    let start_pair = (row_start.min(h) & !1) / 2;
+    let end_pair = (row_end.min(h).saturating_add(1).min(h) & !1) / 2;
+    if start_pair >= end_pair {
+        return true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        for p in start_pair..end_pair {
+            let row0 = p * 2;
+            let s0 = &src[row0 * stride..row0 * stride + w * 4];
+            let s1 = &src[(row0 + 1) * stride..(row0 + 1) * stride + w * 4];
+            let (y0, y1) = y_out[(p * 2) * w..(p * 2 + 2) * w].split_at_mut(w);
+            let ur = &mut u_out[p * cw..(p + 1) * cw];
+            let vr = &mut v_out[p * cw..(p + 1) * cw];
+            // SAFETY: runtime checked AVX2 above; slice lengths are w*4, w, w, w/2, w/2.
+            unsafe { convert_pair_i420_avx2(s0, s1, y0, y1, ur, vr, w) };
+        }
+        return true;
+    }
+    for p in start_pair..end_pair {
+        let row0 = p * 2;
+        let s0 = &src[row0 * stride..row0 * stride + w * 4];
+        let s1 = &src[(row0 + 1) * stride..(row0 + 1) * stride + w * 4];
+        let (y0, y1) = y_out[(p * 2) * w..(p * 2 + 2) * w].split_at_mut(w);
+        let ur = &mut u_out[p * cw..(p + 1) * cw];
+        let vr = &mut v_out[p * cw..(p + 1) * cw];
+        convert_pair_i420_scalar(s0, s1, y0, y1, ur, vr, 0, w);
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn convert_pair_i420_scalar(
     s0: &[u8],
