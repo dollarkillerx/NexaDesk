@@ -237,11 +237,11 @@ pub fn is_known_virtual_display(
 
 /// Computes the target OS display pixel dimensions from a viewer's window size and
 /// display scale factor (`scale_x100`, e.g. `200` for 2× Retina), clamped to encoder
-/// limits `(max_w, max_h)`.
+/// edge limits `(max_w, max_h)` and optional pixel-area ceiling `max_pixels` (`0` = uncapped).
 ///
 /// When `allow_dpi_sync == false` (Windows default) and `scale_x100 > 100`, targets
-/// logical 1:1 dimensions (`window / scale`) so a 2× Retina viewer displays crisp
-/// integer-scaled fonts without mutating Windows registry DPI settings.
+/// logical 1:1 dimensions (`window / scale`) before applying encoder caps so a 2× Retina
+/// viewer displays crisp integer-scaled fonts without mutating Windows registry DPI settings.
 pub fn compute_target_pixels(
     window_w: u32,
     window_h: u32,
@@ -249,6 +249,7 @@ pub fn compute_target_pixels(
     allow_dpi_sync: bool,
     max_w: u32,
     max_h: u32,
+    max_pixels: u64,
 ) -> (u32, u32) {
     let eff_scale = if !allow_dpi_sync && scale_x100 > 100 {
         scale_x100
@@ -260,7 +261,7 @@ pub fn compute_target_pixels(
     w = w.max(640);
     h = h.max(480);
 
-    // Clamp to encoder maximums while preserving aspect ratio.
+    // Clamp to encoder edge maximums while preserving aspect ratio.
     let cap_w = max_w.max(640);
     let cap_h = max_h.max(480);
     if w > cap_w || h > cap_h {
@@ -269,6 +270,14 @@ pub fn compute_target_pixels(
         let s = sx.min(sy);
         w = ((f64::from(w) * s).floor() as u32).max(640);
         h = ((f64::from(h) * s).floor() as u32).max(480);
+    }
+    // Clamp to optional pixel-area ceiling (e.g. software encoder tier cap) while
+    // preserving aspect ratio so the host never renders a larger desktop only to downscale it.
+    let area = u64::from(w) * u64::from(h);
+    if max_pixels > 0 && area > max_pixels {
+        let s = (max_pixels as f64 / area as f64).sqrt();
+        w = ((f64::from(w) * s).floor() as u32).clamp(640, cap_w);
+        h = ((f64::from(h) * s).floor() as u32).clamp(480, cap_h);
     }
     // Round down to even pixels for YUV 4:2:0 encoders.
     (w & !1, h & !1)
@@ -285,7 +294,8 @@ pub fn is_significant_resize(cur_w: u32, cur_h: u32, target_w: u32, target_h: u3
     dw >= 0.05 || dh >= 0.05
 }
 
-/// Chooses the best OS-supported mode within `(max_w, max_h)` for `(target_w, target_h)`:
+/// Chooses the best OS-supported mode within encoder edge caps `(max_w, max_h)` and
+/// optional pixel-area ceiling `max_pixels` (`0` = uncapped) for `(target_w, target_h)`:
 /// 1. Exact `(target_w, target_h)` match (preferring `>= 60 Hz`, then highest Hz).
 /// 2. Closest aspect ratio, then closest total pixel dimensions, preferring `>= 60 Hz`.
 pub fn choose_best_mode(
@@ -294,11 +304,18 @@ pub fn choose_best_mode(
     target_h: u32,
     max_w: u32,
     max_h: u32,
+    max_pixels: u64,
 ) -> Option<DisplayModeSpec> {
     let valid: Vec<DisplayModeSpec> = available
         .iter()
         .copied()
-        .filter(|m| m.width >= 640 && m.height >= 480 && m.width <= max_w && m.height <= max_h)
+        .filter(|m| {
+            m.width >= 640
+                && m.height >= 480
+                && m.width <= max_w
+                && m.height <= max_h
+                && (max_pixels == 0 || u64::from(m.width) * u64::from(m.height) <= max_pixels)
+        })
         .collect();
     if valid.is_empty() {
         return None;
@@ -439,30 +456,42 @@ mod tests {
 
     #[test]
     fn target_pixels_respect_hidpi_logical_default_and_encoder_caps() {
-        // Retina 2560x1664 @ 2x with allow_dpi_sync=false -> logical 1:1 (1280x832).
+        // Retina 2560x1664 @ 2x with allow_dpi_sync=false -> logical 1:1 (1280x832),
+        // even under a Tier C 1080p area cap (logical 1280x832 is already well within 1080p).
         assert_eq!(
-            compute_target_pixels(2560, 1664, 200, false, 2560, 1440),
+            compute_target_pixels(2560, 1664, 200, false, 2560, 2560, 1920 * 1080),
             (1280, 832)
         );
-        // DELL P2425D 2560x1440 @ 1x -> full 2560x1440.
+        // DELL P2425D 2560x1440 @ 1x -> full 2560x1440 when uncapped (0) or Tier B.
         assert_eq!(
-            compute_target_pixels(2560, 1440, 100, false, 2560, 1440),
+            compute_target_pixels(2560, 1440, 100, false, 2560, 1440, 0),
             (2560, 1440)
+        );
+        // Linux 2560x1440 on Tier C (edge 2560, area 1920x1080) -> clamped cleanly to 1920x1080.
+        assert_eq!(
+            compute_target_pixels(2560, 1440, 100, true, 2560, 2560, 1920 * 1080),
+            (1920, 1080)
         );
         // 4K window on Tier B (2560x1440 max) -> aspect-preserved clamp to 2560x1440.
         assert_eq!(
-            compute_target_pixels(3840, 2160, 100, false, 2560, 1440),
+            compute_target_pixels(3840, 2160, 100, false, 2560, 1440, 0),
             (2560, 1440)
         );
         // Retina 2560x1664 @ 2x with allow_dpi_sync=true on Tier B -> clamped to 2214x1440.
-        let (w, h) = compute_target_pixels(2560, 1664, 200, true, 2560, 1440);
+        let (w, h) = compute_target_pixels(2560, 1664, 200, true, 2560, 1440, 2560 * 1440);
         assert!(w <= 2560 && h <= 1440 && w % 2 == 0 && h % 2 == 0);
+        assert!(u64::from(w) * u64::from(h) <= 2560 * 1440);
         assert_eq!(h, 1440);
     }
 
     #[test]
     fn choose_best_mode_prefers_exact_and_60hz_within_cap() {
         let modes = [
+            DisplayModeSpec {
+                width: 1440,
+                height: 900,
+                refresh_hz: 60,
+            },
             DisplayModeSpec {
                 width: 1920,
                 height: 1080,
@@ -486,7 +515,7 @@ mod tests {
         ];
         // Exact match picks 60 Hz over 30 Hz.
         assert_eq!(
-            choose_best_mode(&modes, 2560, 1440, 2560, 1440),
+            choose_best_mode(&modes, 2560, 1440, 2560, 1440, 0),
             Some(DisplayModeSpec {
                 width: 2560,
                 height: 1440,
@@ -495,10 +524,29 @@ mod tests {
         );
         // 3840x2160 exceeds cap 2560x1440, so 2560x1440@60 is chosen.
         assert_eq!(
-            choose_best_mode(&modes, 3840, 2160, 2560, 1440),
+            choose_best_mode(&modes, 3840, 2160, 2560, 1440, 0),
             Some(DisplayModeSpec {
                 width: 2560,
                 height: 1440,
+                refresh_hz: 60,
+            })
+        );
+        // Small viewer window (1280x800) on a high-cap encoder picks the nearest 16:10
+        // discrete mode (1440x900) instead of failing with no mode within 1280x800.
+        assert_eq!(
+            choose_best_mode(&modes, 1280, 800, 3840, 3840, 3840 * 2160),
+            Some(DisplayModeSpec {
+                width: 1440,
+                height: 900,
+                refresh_hz: 60,
+            })
+        );
+        // Tier C area cap (1080p) rejects 1440p/4K modes even when edge cap is 2560.
+        assert_eq!(
+            choose_best_mode(&modes, 2560, 1440, 2560, 2560, 1920 * 1080),
+            Some(DisplayModeSpec {
+                width: 1920,
+                height: 1080,
                 refresh_hz: 60,
             })
         );

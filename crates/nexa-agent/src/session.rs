@@ -1127,30 +1127,17 @@ async fn maybe_resize_display(
             .max()
             .unwrap_or(2160)
             .max(480);
-        let mut eff_scale_x100 = scale_x100;
+        let mut max_pixels: u64 = 0;
         if !env_c.platform.hardware_encoder_active()
             && let Some(sw) = env_c.platform.sw_profile()
         {
-            // Keep virtual-display resize within the software encoder's pixel-area ceiling
-            // (preserving aspect ratio) so the host never renders a larger desktop only to
-            // downscale it in software and trigger double-scaling blur on the viewer.
-            let (fit_w, fit_h) = negotiate::fit_area(
-                req_w.max(640),
-                req_h.max(480),
-                sw.max_pixels,
-                sw.max_edge,
-                max_w,
-                max_h,
-            );
-            if fit_w < req_w && eff_scale_x100 > 100 {
-                // Scale HiDPI factor proportionally so logical desktop dimensions do not
-                // shrink excessively when physical pixels are clamped to a lower SW tier.
-                eff_scale_x100 = ((u64::from(eff_scale_x100) * u64::from(fit_w))
-                    / u64::from(req_w.max(1)))
-                .clamp(100, u64::from(eff_scale_x100)) as u32;
-            }
-            max_w = max_w.min(fit_w.max(640));
-            max_h = max_h.min(fit_h.max(480));
+            // Keep virtual-display resize within the software encoder's edge and pixel-area
+            // ceiling without clamping `max_w`/`max_h` down to a small viewer window (which
+            // would reject all larger discrete Windows VDD modes) or shrinking Windows'
+            // logical HiDPI scale prematurely.
+            max_w = max_w.min(sw.max_edge.max(640));
+            max_h = max_h.min(sw.max_edge.max(480));
+            max_pixels = u64::from(sw.max_pixels);
         }
         let can_touch = |uid: u64| -> bool {
             all.iter()
@@ -1162,9 +1149,10 @@ async fn maybe_resize_display(
             target.display_id,
             req_w,
             req_h,
-            eff_scale_x100,
+            scale_x100,
             max_w,
             max_h,
+            max_pixels,
             env_c.display_resize.config.allow_dpi_sync,
             env_c.display_resize.journal.as_ref(),
             &can_touch,
@@ -1945,11 +1933,13 @@ mod tests {
             SMALLEST_WINDOW
         );
         // Follow window (match_display=true) streams matched pixels without window-clamping.
-        let mut req = StreamRequest::default();
-        req.match_display = true;
-        req.lines = LINES_AUTO;
-        req.window_w = 1440;
-        req.window_h = 900;
+        let req = StreamRequest {
+            match_display: true,
+            lines: LINES_AUTO,
+            window_w: 1440,
+            window_h: 900,
+            ..Default::default()
+        };
         assert_eq!(View::of(&req).bound(), ANY);
         // Clear is the host's own pixels, Weak at most 720 lines, whatever the window.
         assert_eq!(view(StreamQuality::Clear, 0, window).bound(), ANY);
