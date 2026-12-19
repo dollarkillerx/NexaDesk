@@ -1000,6 +1000,94 @@ async fn a_display_change_rebuilds_and_clicks_follow_the_new_geometry() {
     conn.close(3u32.into(), b"bye");
 }
 
+/// A monitor switched off or plugged in again can come back under another id (a headless
+/// Mac gets a stand-in display). The stream is rebuilt on what is at its place in the list,
+/// as it was before streams had ids: the session does not end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_display_that_comes_back_under_another_id_keeps_the_session() {
+    let ui = FakeUi::allowing(perms(true, false, false), false);
+    let h = host_with(ui.clone()).await;
+    h.platform.state.uid.store(7001, SeqCst);
+    let me = DeviceIdentity::generate();
+    let (_ep, conn, result) = connect_with_code(&h, &me).await;
+    let mut accepted = result.unwrap();
+    let first = begin_stream(&mut accepted).await;
+    assert_eq!(first.display_uid, 7001);
+
+    h.platform.state.uid.store(7002, SeqCst);
+    *common::lock(&h.platform.state.pixels) = (1280, 720);
+    h.platform.state.fire_mode_change.store(true, SeqCst);
+    let config = loop {
+        match tokio::time::timeout(WAIT, accepted.control.recv())
+            .await
+            .expect("a new stream config")
+            .unwrap()
+        {
+            Some(ControlBody::Config(c)) => break c,
+            Some(_) => {}
+            None => panic!("the session ended when the display changed its id"),
+        }
+    };
+    assert_eq!((config.w, config.h), (1280, 720));
+    assert_eq!((config.display, config.display_uid), (0, 7002));
+    conn.close(3u32.into(), b"bye");
+}
+
+/// Released viewers and the iOS app name a display by its index. After such a switch,
+/// asking for the same display again (a quality change, say) must not rebuild the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asking_again_after_a_switch_by_index_does_not_rebuild() {
+    let ui = FakeUi::allowing(perms(true, false, false), false);
+    let h = host_with(ui.clone()).await;
+    h.platform.state.uid.store(7001, SeqCst);
+    h.platform.state.display_count.store(2, SeqCst);
+    let me = DeviceIdentity::generate();
+    let (_ep, conn, result) = connect_with_code(&h, &me).await;
+    let mut accepted = result.unwrap();
+    begin_stream(&mut accepted).await;
+
+    let second = StreamRequest {
+        mode: Mode::Balanced as i32,
+        fps: 0,
+        display: 1,
+        ..Default::default()
+    };
+    accepted
+        .control
+        .send(ControlBody::Request(second.clone()))
+        .await
+        .unwrap();
+    loop {
+        match tokio::time::timeout(WAIT, accepted.control.recv())
+            .await
+            .expect("the second display's config")
+            .unwrap()
+        {
+            Some(ControlBody::Config(c)) if c.display == 1 => {
+                assert_eq!(c.display_uid, 7002);
+                break;
+            }
+            Some(_) => {}
+            None => panic!("control ended"),
+        }
+    }
+
+    let built = h.platform.state.encoders_created.load(SeqCst);
+    accepted
+        .control
+        .send(ControlBody::Request(second))
+        .await
+        .unwrap();
+    // Well past the 500 ms a rebuild waits after the one before it.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        h.platform.state.encoders_created.load(SeqCst),
+        built,
+        "the same request again must leave the stream as it is"
+    );
+    conn.close(3u32.into(), b"bye");
+}
+
 // ---------------------------------------------------------------------------------
 // Files (§3.1 stream 4): only with the `file` permission, enforced here both ways
 // ---------------------------------------------------------------------------------

@@ -407,6 +407,15 @@ fn resolve_display(
     }
 }
 
+/// Whether a display with this id is in the list now. A list that cannot be read says
+/// nothing, so the id is taken to be there.
+fn display_listed(platform: &dyn Platform, uid: u64) -> bool {
+    platform.displays().map_or(true, |mut displays| {
+        crate::disambiguate_display_uids(&mut displays);
+        displays.iter().any(|d| d.uid == uid)
+    })
+}
+
 impl Builder {
     #[allow(clippy::too_many_arguments)]
     fn build(
@@ -634,6 +643,31 @@ impl StreamRebuilder for Rebuilder {
                 self.fps,
                 self.display,
                 active_uid,
+                view,
+                self.degrade_rung,
+                self.force_software,
+            );
+        }
+        // The display this stream shows is no longer listed under its id: a monitor
+        // plugged in again under another one, or a headless Mac whose monitor was switched
+        // off and now has a stand-in. What is at its place in the list, as before streams
+        // had ids, rather than the end of the session. A second window keeps the strict
+        // rule: it closes alone.
+        if matches!(&built, Err(e) if !matches!(e, MediaError::Unavailable(_)))
+            && self.stream_id == 0
+            && active_uid != 0
+            && !display_listed(&*self.builder.platform, active_uid)
+        {
+            eprintln!(
+                "nexa-agent: capture: display {active_uid:#x} is gone; showing display {} of the list",
+                self.display
+            );
+            built = self.builder.build(
+                self.stream_id,
+                self.mode,
+                self.fps,
+                self.display,
+                0,
                 view,
                 self.degrade_rung,
                 self.force_software,
@@ -1618,7 +1652,11 @@ async fn maybe_restore_displays(
                             *slot.pending_uid.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
                             0
                         } else {
-                            cur_uid
+                            // The same display, named by its index: what `current` already
+                            // holds for it, which is 0 after a switch by index. The id the
+                            // pipeline committed since would differ from that 0 and rebuild
+                            // the stream for a request that only changed the quality.
+                            slot.current.3
                         };
                         let next = (mode, r.fps, r.display, effective_uid);
                         let resize = asked.size_key() != slot.built_key || os_resized;
