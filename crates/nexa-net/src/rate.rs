@@ -760,14 +760,14 @@ impl Group {
             .last_sent
             .saturating_duration_since(self.first_sent)
             .as_micros() as i64;
+        if send_span >= CAPACITY_MIN_SPAN_US && recv_span * 4 < send_span * 3 {
+            return Some(TrainSample::Compressed);
+        }
         if recv_span < CAPACITY_MIN_SPAN_US {
             return Some(TrainSample::Clean {
                 rate: self.bytes_after_first as f64 * 8e6 / CAPACITY_MIN_SPAN_US as f64,
                 floor_eligible: false,
             });
-        }
-        if send_span >= CAPACITY_MIN_SPAN_US && recv_span * 4 < send_span * 3 {
-            return Some(TrainSample::Compressed);
         }
         let rate = self.bytes_after_first as f64 * 8e6 / recv_span as f64;
         let spread = (recv_span - self.max_gap).max(0);
@@ -4815,5 +4815,36 @@ mod tests {
             click_t + Duration::from_millis(5),
         );
         assert_eq!(c.pace_boost, 1.0);
+    }
+
+    #[test]
+    fn sub_millisecond_batched_arrival_of_paced_train_is_classified_compressed() {
+        let t0 = Instant::now();
+        let fg = FrameGroup {
+            stream: 0,
+            frame_id: 10,
+        };
+        let first = SentRecord {
+            sent_at: t0,
+            bytes: 1200,
+            group: Some(fg),
+            reported_lost: false,
+        };
+        let mut group = Group::start(fg, &first, 1_000, 1_000);
+        // 12 packets paced over 8 ms on the sender, delivered compressed in 0.5 ms on the receiver.
+        for i in 1..12u64 {
+            let rec = SentRecord {
+                sent_at: t0 + Duration::from_micros(i * 727),
+                bytes: 1200,
+                group: Some(fg),
+                reported_lost: false,
+            };
+            let arrival = 1_000 + (i as i64 * 45);
+            group.extend(&rec, arrival, 1_000);
+        }
+        assert!(
+            matches!(group.train_sample(), Some(TrainSample::Compressed)),
+            "sub-ms compressed delivery of an 8 ms paced train must not be classified Clean"
+        );
     }
 }

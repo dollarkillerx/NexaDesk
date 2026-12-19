@@ -60,8 +60,11 @@ pub fn click_picture(at: Instant) -> Option<Duration> {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_key_is_matched_by_the_next_picture_after_it() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let t0 = Instant::now();
         // Reset global state from any sibling test.
         *PENDING.lock().unwrap() = None;
@@ -79,6 +82,7 @@ mod tests {
 
     #[test]
     fn no_repaint_click_does_not_pollute_later_typing_or_clicks() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let t0 = Instant::now();
         *PENDING.lock().unwrap() = None;
         *PENDING_CLICK.lock().unwrap() = None;

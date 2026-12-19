@@ -662,18 +662,13 @@ fn is_adapter_hw_failed(luid: Option<u64>) -> bool {
 }
 
 /// Whether this PC currently has a usable hardware H.264 encoder, tried once with a 4K
-/// frame and taking any permanent runtime hardware failure latch into account.
+/// frame and taking any global hardware failure latch into account. Per-adapter runtime
+/// failures are tracked in `failed_adapters()` and enforced per-stream in
+/// [`WinEncoder::start`] so one failing GPU never disables other healthy GPUs.
 pub fn hardware_h264() -> bool {
     static FOUND: OnceLock<bool> = OnceLock::new();
     let probed = *FOUND.get_or_init(|| probe().is_ok());
-    if !probed || HW_FAILED_GLOBAL.load(Relaxed) {
-        return false;
-    }
-    // If every adapter failed permanently (typical single-GPU host), advertise software.
-    failed_adapters()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_empty()
+    probed && !HW_FAILED_GLOBAL.load(Relaxed)
 }
 
 fn probe() -> Result<()> {
@@ -797,12 +792,11 @@ impl WinEncoder {
                 }
             }
             NativeImage::Cpu(_) => {
-                // Capturer switched to CPU frames: request a clean rebuild so `Builder`
-                // re-negotiates size and frame rate for the software tier instead of
-                // feeding 4K@120 CPU frames into `MfEncoder`.
-                mark_hw_failed(None, false);
+                // Capturer switched to CPU frames for this stream: request a per-stream
+                // software rebuild without globally poisoning hardware encoding on other
+                // adapters or streams.
                 Err(MediaError::NeedsRebuild(
-                    "permanent: capture delivered CPU frames; rebuilding for software tier".into(),
+                    "transient: capture delivered CPU frames; rebuilding for software tier".into(),
                 ))
             }
         }

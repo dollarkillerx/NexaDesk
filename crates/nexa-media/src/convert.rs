@@ -17,6 +17,10 @@ struct FlatTaps {
     weights: Vec<u32>,
 }
 
+/// Precomputed flat area-averaging (box-filter) resampling weights along one axis.
+///
+/// Using a single contiguous `weights` buffer with `(first_src, offset, len)` spans
+/// avoids per-pixel `Vec` allocations and improves cache locality during downscaling.
 impl FlatTaps {
     fn build(src: usize, dst: usize) -> Self {
         let scale = src as f64 / dst as f64;

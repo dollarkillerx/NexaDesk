@@ -515,13 +515,16 @@ pub fn create_encoder(config: EncoderConfig) -> Result<Box<dyn Encoder>> {
         return Ok(Box::new(OpenH264Encoder::new(config)?));
     }
 
+    let mut tried_hw = false;
+
     // 1. Hardware NVENC
     if NvencEncoder::available() {
+        tried_hw = true;
         match NvencEncoder::new(config) {
             Ok(enc) => return Ok(Box::new(enc)),
             Err(nv_err) => {
                 eprintln!(
-                    "[nexa-media/linux] NVENC open failed ({nv_err}); trying VA-API / OpenH264"
+                    "[nexa-media/linux] NVENC open failed ({nv_err}); trying VA-API / software rebuild"
                 );
             }
         }
@@ -529,12 +532,13 @@ pub fn create_encoder(config: EncoderConfig) -> Result<Box<dyn Encoder>> {
 
     // 2. Hardware VA-API (Intel iHD / AMD radeonsi)
     if VaapiEncoder::available() {
+        tried_hw = true;
         match VaapiEncoder::new(config) {
             Ok(enc) => return Ok(Box::new(enc)),
             Err(va_err) => {
                 if config.codec == Codec::H264 && config.chroma == Chroma::Yuv420 {
                     eprintln!(
-                        "[nexa-media/linux] VA-API open failed ({va_err}); falling back to OpenH264"
+                        "[nexa-media/linux] VA-API open failed ({va_err}); requesting software rebuild"
                     );
                 } else {
                     return Err(va_err);
@@ -543,7 +547,16 @@ pub fn create_encoder(config: EncoderConfig) -> Result<Box<dyn Encoder>> {
         }
     }
 
-    // 3. Software fallback (H.264 4:2:0, adaptive tier via sw_probe)
+    // If hardware encoding was advertised and negotiated, never silently fall through to
+    // OpenH264 at hardware-sized dimensions/fps: signal `NeedsRebuild` so the caller
+    // latches software mode and re-negotiates within the software tier.
+    if tried_hw {
+        return Err(MediaError::NeedsRebuild(
+            "hardware H.264 init failed; renegotiate pipeline for software tier".into(),
+        ));
+    }
+
+    // 3. Software fallback (H.264 4:2:0, host already negotiated software caps via sw_probe)
     if config.codec == Codec::H264 && config.chroma == Chroma::Yuv420 {
         return Ok(Box::new(OpenH264Encoder::new(config)?));
     }
