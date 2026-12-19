@@ -251,6 +251,19 @@ pub trait WebHost: Send + Sync + 'static {
         None
     }
     fn encoder(&self, config: EncoderConfig) -> nexa_media::Result<Box<dyn Encoder>>;
+    /// Like [`WebHost::encoder`], allowing a browser stream to force software encoding
+    /// after a mid-session [`nexa_media::MediaError::NeedsRebuild`] hardware fallback.
+    fn encoder_for(
+        &self,
+        config: EncoderConfig,
+        _force_software: bool,
+    ) -> nexa_media::Result<Box<dyn Encoder>> {
+        self.encoder(config)
+    }
+    /// Probed software-encoder profile used to bound dimensions/FPS after a software fallback.
+    fn sw_profile(&self) -> Option<nexa_media::sw_probe::SwEncodeProfile> {
+        None
+    }
     /// Whether this host's hardware encoder supports HEVC (H.265) for WebRTC browsers
     /// that negotiate H.265; falls back to H.264 when false or not offered.
     fn supports_hevc(&self) -> bool {

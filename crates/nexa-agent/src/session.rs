@@ -530,6 +530,10 @@ struct Rebuilder {
     degrade_rung: u8,
     /// Durable per-stream software fallback latch set on `RebuildReason::EncoderFallback`.
     force_software: bool,
+    /// Published per-stream `(force_software, degrade_rung)` shared with `Follow window`
+    /// display resizing so a stream that fell back to software or degraded never requests
+    /// an oversized OS mode above its active encoder ceiling.
+    effective_policy: Arc<std::sync::Mutex<(bool, u8)>>,
     /// Quality and size: set by the session as the viewer asks, read at each rebuild.
     view: Arc<std::sync::Mutex<View>>,
     /// Active `(w, h, fps)` for periodic `log_stream` lines, updated on every rebuild.
@@ -606,6 +610,8 @@ impl StreamRebuilder for Rebuilder {
                 let (mode, fps, size) = (self.mode, p.config.fps, (p.config.w, p.config.h));
                 self.display = p.config.display;
                 *self.display_uid.lock().unwrap_or_else(|e| e.into_inner()) = p.config.display_uid;
+                *self.effective_policy.lock().unwrap_or_else(|e| e.into_inner()) =
+                    (self.force_software, self.degrade_rung);
                 *self.logged_mode.lock().unwrap_or_else(|e| e.into_inner()) =
                     (p.config.w, p.config.h, p.config.fps);
                 let total_wanted = {
@@ -1077,6 +1083,8 @@ async fn maybe_resize_display(
     perms_input: bool,
     req: &StreamRequest,
     current_uid: u64,
+    stream_force_software: bool,
+    stream_degrade_rung: u8,
     ctl_tx: &mpsc::UnboundedSender<ControlBody>,
 ) -> bool {
     if !req.match_display || !perms_input || req.window_w == 0 || req.window_h == 0 {
@@ -1128,16 +1136,18 @@ async fn maybe_resize_display(
             .unwrap_or(2160)
             .max(480);
         let mut max_pixels: u64 = 0;
-        if !env_c.platform.hardware_encoder_active()
+        if (stream_force_software || !env_c.platform.hardware_encoder_active())
             && let Some(sw) = env_c.platform.sw_profile()
         {
-            // Keep virtual-display resize within the software encoder's edge and pixel-area
-            // ceiling without clamping `max_w`/`max_h` down to a small viewer window (which
-            // would reject all larger discrete Windows VDD modes) or shrinking Windows'
-            // logical HiDPI scale prematurely.
+            // Keep virtual-display resize within this stream's active software edge and
+            // pixel-area ceiling (including per-stream fallback and overload degradation)
+            // without clamping `max_w`/`max_h` down to a small viewer window.
             max_w = max_w.min(sw.max_edge.max(640));
             max_h = max_h.min(sw.max_edge.max(480));
-            max_pixels = u64::from(sw.max_pixels);
+            max_pixels = u64::from(negotiate::degrade_rung_pixels(
+                sw.max_pixels,
+                stream_degrade_rung,
+            ));
         }
         let can_touch = |uid: u64| -> bool {
             all.iter()
@@ -1208,6 +1218,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
         current: (Mode, u32, u32, u64),
         view: Arc<std::sync::Mutex<View>>,
         display_uid: Arc<std::sync::Mutex<u64>>,
+        effective_policy: Arc<std::sync::Mutex<(bool, u8)>>,
         match_display: bool,
         built_key: (u32, u32),
         deferred: Option<(Mode, u32, u32, u64)>,
@@ -1217,6 +1228,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
 
     let initial_view_arc = Arc::new(std::sync::Mutex::new(initial_view));
     let initial_uid_arc = Arc::new(std::sync::Mutex::new(config.display_uid));
+    let initial_policy_arc = Arc::new(std::sync::Mutex::new((false, 0u8)));
     let initial_log_mode = Arc::new(std::sync::Mutex::new((config.w, config.h, config.fps)));
     let wanted_bps_map = Arc::new(std::sync::Mutex::new(HashMap::from([(
         initial_stream_id,
@@ -1241,6 +1253,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                 display_uid: initial_uid_arc.clone(),
                 degrade_rung: 0,
                 force_software: false,
+                effective_policy: initial_policy_arc.clone(),
                 view: initial_view_arc.clone(),
                 logged_mode: initial_log_mode.clone(),
                 wanted_bps: wanted_bps_map.clone(),
@@ -1271,6 +1284,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
             current: (initial_mode, request.fps, display, config.display_uid),
             view: initial_view_arc,
             display_uid: initial_uid_arc,
+            effective_policy: initial_policy_arc,
             match_display: request.match_display,
             built_key: initial_view.size_key(),
             deferred: None,
@@ -1392,6 +1406,10 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                             continue;
                         }
                         let cur_uid = *slot.display_uid.lock().unwrap_or_else(|e| e.into_inner());
+                        let (stream_force_sw, stream_degrade_rung) = *slot
+                            .effective_policy
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         let was_matching = slot.match_display;
                         slot.match_display = r.match_display;
                         let any_other_matching = streams
@@ -1404,6 +1422,8 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                                 perms.input,
                                 &r,
                                 cur_uid,
+                                stream_force_sw,
+                                stream_degrade_rung,
                                 &ctl_tx,
                             )
                             .await
@@ -1474,6 +1494,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                                 let _ = ctl_tx.send(ControlBody::Config(cfg.clone()));
                                 let view_arc = Arc::new(std::sync::Mutex::new(asked));
                                 let uid_arc = Arc::new(std::sync::Mutex::new(cfg.display_uid));
+                                let policy_arc = Arc::new(std::sync::Mutex::new((false, 0u8)));
                                 let log_mode =
                                     Arc::new(std::sync::Mutex::new((cfg.w, cfg.h, cfg.fps)));
                                 let slot_disp_id = Arc::new(AtomicU32::new(p.display_id));
@@ -1496,6 +1517,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                                             display_uid: uid_arc.clone(),
                                             degrade_rung: 0,
                                             force_software: false,
+                                            effective_policy: policy_arc.clone(),
                                             view: view_arc.clone(),
                                             logged_mode: log_mode.clone(),
                                             wanted_bps: wanted_bps_map.clone(),
@@ -1536,6 +1558,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                                         current: (mode, fps_req, cfg.display, cfg.display_uid),
                                         view: view_arc,
                                         display_uid: uid_arc,
+                                        effective_policy: policy_arc,
                                         match_display: r.match_display,
                                         built_key: asked.size_key(),
                                         deferred: None,
@@ -2118,6 +2141,7 @@ mod tests {
             display_uid: Arc::new(Mutex::new(1001)),
             degrade_rung: 0,
             force_software: false,
+            effective_policy: Arc::new(Mutex::new((false, 0))),
             view: Arc::new(Mutex::new(view(StreamQuality::Clear, 0, (0, 0)))),
             logged_mode: Arc::new(Mutex::new((3840, 2160, 60))),
             wanted_bps: Arc::new(Mutex::new(HashMap::new())),

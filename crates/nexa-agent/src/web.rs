@@ -111,6 +111,18 @@ impl WebHost for AgentWeb {
         self.platform.encoder(config)
     }
 
+    fn encoder_for(
+        &self,
+        config: EncoderConfig,
+        force_software: bool,
+    ) -> nexa_media::Result<Box<dyn Encoder>> {
+        self.platform.encoder_for(config, force_software)
+    }
+
+    fn sw_profile(&self) -> Option<nexa_media::sw_probe::SwEncodeProfile> {
+        self.platform.sw_profile()
+    }
+
     fn supports_hevc(&self) -> bool {
         self.shared.upgrade().is_some_and(|s| {
             s.host

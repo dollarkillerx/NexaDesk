@@ -34,36 +34,75 @@ pub struct SharedCursor {
     pub visible: bool,
 }
 
+#[derive(Clone)]
+struct CursorMirror {
+    global: Arc<Mutex<SharedCursor>>,
+    transform: Arc<Mutex<(f64, f64, f64)>>,
+}
+
 /// Thread-safe cursor state updated by PipeWire `SPA_META_Cursor` metadata.
 ///
-/// Per-display hubs mirror updates to the global host cursor hub (used by
-/// `LinuxCursorSource` for remote-cursor mode) while keeping each display's local
-/// software-blended cursor state isolated so coordinates never bleed across monitors.
+/// Per-display hubs mirror updates atomically to the global host cursor hub (used by
+/// `LinuxCursorSource` for remote-cursor mode), transforming display-local pixel
+/// coordinates into global host logical points via `(origin_points, scale)`, while keeping
+/// each display's local software-blended cursor state isolated.
 #[derive(Clone, Default)]
 pub struct CursorHub {
     inner: Arc<Mutex<SharedCursor>>,
-    mirror: Option<Arc<Mutex<SharedCursor>>>,
+    mirror: Option<CursorMirror>,
 }
 
 impl CursorHub {
     pub fn with_mirror(global: &CursorHub) -> Self {
+        Self::with_mirror_transform(global, (0.0, 0.0), 1.0)
+    }
+
+    pub fn with_mirror_transform(global: &CursorHub, origin_points: (f64, f64), scale: f64) -> Self {
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
         Self {
             inner: Arc::new(Mutex::new(SharedCursor::default())),
-            mirror: Some(Arc::clone(&global.inner)),
+            mirror: Some(CursorMirror {
+                global: Arc::clone(&global.inner),
+                transform: Arc::new(Mutex::new((origin_points.0, origin_points.1, s))),
+            }),
+        }
+    }
+
+    pub fn set_transform(&self, origin_points: (f64, f64), scale: f64) {
+        if let Some(ref m) = self.mirror {
+            let s = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
+            *m.transform.lock().unwrap_or_else(|e| e.into_inner()) =
+                (origin_points.0, origin_points.1, s);
+        }
+    }
+
+    fn publish_mirror(&self, snap: &SharedCursor) {
+        if let Some(ref m) = self.mirror {
+            let (ox, oy, scale) = *m.transform.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = m.global.lock().unwrap_or_else(|e| e.into_inner());
+            g.position = snap.position.map(|(x, y)| (ox + x / scale, oy + y / scale));
+            g.visible = snap.visible;
+            g.image = snap.image.clone();
+            g.image_id = snap.image_id;
         }
     }
 
     pub fn update_position(&self, x: f64, y: f64, visible: bool) {
-        {
+        let snap = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.position = Some((x, y));
             g.visible = visible;
-        }
-        if let Some(ref m) = self.mirror {
-            let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
-            g.position = Some((x, y));
-            g.visible = visible;
-        }
+            g.clone()
+        };
+        self.publish_mirror(&snap);
     }
 
     pub fn update_image(&self, img: CursorImage) {
@@ -75,16 +114,13 @@ impl CursorHub {
         img.rgba.hash(&mut h);
         let id = h.finish().max(1);
         let arc = Arc::new(img);
-        {
+        let snap = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.image = Some(Arc::clone(&arc));
-            g.image_id = id;
-        }
-        if let Some(ref m) = self.mirror {
-            let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
             g.image = Some(arc);
             g.image_id = id;
-        }
+            g.clone()
+        };
+        self.publish_mirror(&snap);
     }
 
     pub fn snapshot(&self) -> SharedCursor {
@@ -310,14 +346,25 @@ impl LinuxCaptureHub {
 
     pub fn open_capturer(&self, config: CaptureConfig) -> Result<Box<dyn Capturer>> {
         let target = self.broker.ensure_stream(config.display)?;
+        let (origin_points, display_scale) = self
+            .broker
+            .displays()
+            .ok()
+            .and_then(|list| list.into_iter().find(|d| d.display_id == config.display))
+            .map_or(((0.0, 0.0), 1.0), |d| (d.origin_points, d.scale));
         let display_cursor = {
             let mut map = self
                 .display_cursors
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            map.entry(config.display)
-                .or_insert_with(|| CursorHub::with_mirror(&self.cursor))
-                .clone()
+            let hub = map
+                .entry(config.display)
+                .or_insert_with(|| {
+                    CursorHub::with_mirror_transform(&self.cursor, origin_points, display_scale)
+                })
+                .clone();
+            hub.set_transform(origin_points, display_scale);
+            hub
         };
         let source_cursor = display_cursor.clone();
         let ctrl_slot = {
@@ -377,6 +424,21 @@ impl LinuxCaptureHub {
             thread::sleep(Duration::from_millis(120));
         }
         let applied_scale = self.broker.apply_virtual_scale(scale_x100).unwrap_or(1.0);
+        if let Some(hub) = self
+            .display_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&display_id)
+            .cloned()
+        {
+            let origin = self
+                .broker
+                .displays()
+                .ok()
+                .and_then(|list| list.into_iter().find(|d| d.display_id == display_id))
+                .map_or((0.0, 0.0), |d| d.origin_points);
+            hub.set_transform(origin, applied_scale);
+        }
         Ok((eff_w, eff_h, applied_scale))
     }
 
@@ -499,15 +561,15 @@ impl Capturer for LinuxCapturer {
         {
             thread::sleep(wait.min(timeout));
         }
-        let pic = match self.feed.next(timeout, self.config.show_cursor) {
+        let (pic, is_pointer_only) = match self.feed.next(timeout, self.config.show_cursor) {
             Update::Idle => return Ok(CaptureEvent::Idle),
             Update::Lost => return Ok(CaptureEvent::AccessLost),
             Update::Failed(e) => return Err(e),
             Update::Pointer => match self.feed.latest() {
-                Some(p) => p,
+                Some(p) => (p, true),
                 None => return Ok(CaptureEvent::Idle),
             },
-            Update::Picture(p) => p,
+            Update::Picture(p) => (p, false),
         };
         let sz = pic.surface.dimensions();
         if self.last_size != (0, 0) && sz != self.last_size {
@@ -581,11 +643,20 @@ impl Capturer for LinuxCapturer {
 
         // Advance the pacing grid only when a real frame is returned (never on
         // hidden-cursor or unchanged pointer updates that return `Idle`).
-        self.next_at = advance_capture_grid(self.next_at, Instant::now(), self.interval);
+        let wake = Instant::now();
+        self.next_at = advance_capture_grid(self.next_at, wake, self.interval);
+
+        // Stamp newly composed pointer-only frames at sampling time so moving the cursor
+        // after an idle stretch does not inherit seconds-old `pic.captured_at`.
+        let captured_at = if is_pointer_only {
+            wake
+        } else {
+            pic.captured_at
+        };
 
         Ok(CaptureEvent::Frame(CapturedFrame {
             image,
-            captured_at: pic.captured_at,
+            captured_at,
             dirty,
         }))
     }
@@ -1063,6 +1134,9 @@ fn run_video_loop(
                 (g.width, g.height, g.is_rgbx, g.modifier)
             };
             if fmt.0 == 0 || fmt.1 == 0 {
+                if !dirty.is_empty() || !cursor_changed {
+                    pic_seq.fetch_add(1, Relaxed);
+                }
                 return;
             }
 
@@ -1077,6 +1151,9 @@ fn run_video_loop(
                 &[]
             };
             if datas.is_empty() {
+                if !dirty.is_empty() || !cursor_changed {
+                    pic_seq.fetch_add(1, Relaxed);
+                }
                 if cursor_changed {
                     let _ = tx.try_send(PwEvent::Pointer);
                 }
@@ -1085,6 +1162,9 @@ fn run_video_loop(
 
             let d0 = &datas[0];
             if d0.chunk.is_null() {
+                if !dirty.is_empty() || !cursor_changed {
+                    pic_seq.fetch_add(1, Relaxed);
+                }
                 if cursor_changed {
                     let _ = tx.try_send(PwEvent::Pointer);
                 }
@@ -1761,17 +1841,18 @@ mod tests {
     #[test]
     fn per_display_cursor_hub_isolates_displays_and_mirrors_global() {
         let global = CursorHub::default();
-        let disp_a = CursorHub::with_mirror(&global);
-        let disp_b = CursorHub::with_mirror(&global);
+        let disp_a = CursorHub::with_mirror_transform(&global, (0.0, 0.0), 1.0);
+        let disp_b = CursorHub::with_mirror_transform(&global, (1920.0, 0.0), 2.0);
 
         disp_a.update_position(120.0, 240.0, true);
         assert_eq!(disp_a.snapshot().position, Some((120.0, 240.0)));
         assert_eq!(disp_b.snapshot().position, None);
         assert_eq!(global.snapshot().position, Some((120.0, 240.0)));
 
-        disp_b.update_position(50.0, 60.0, true);
+        disp_b.update_position(200.0, 100.0, true);
         assert_eq!(disp_a.snapshot().position, Some((120.0, 240.0)));
-        assert_eq!(disp_b.snapshot().position, Some((50.0, 60.0)));
-        assert_eq!(global.snapshot().position, Some((50.0, 60.0)));
+        assert_eq!(disp_b.snapshot().position, Some((200.0, 100.0)));
+        // Global mirror transforms display-local pixels via origin + px/scale.
+        assert_eq!(global.snapshot().position, Some((2020.0, 50.0)));
     }
 }

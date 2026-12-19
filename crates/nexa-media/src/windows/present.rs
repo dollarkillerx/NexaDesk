@@ -9,7 +9,10 @@
 //! device is free-threaded and its immediate context is touched by one thread at a time
 //! (every method takes `&mut self`).
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use windows::{
     Win32::{
@@ -55,6 +58,11 @@ use crate::{
 /// Views of the decoder's textures, kept while they take turns.
 const VIEWS_KEPT: usize = 8;
 
+/// Serializes bind/upload/draw/unbind and `ResizeBuffers` sequences across concurrent
+/// presenters that share [`viewer_device`]'s single D3D11 immediate context (multi-stream
+/// viewer). Never held across `wait_ready` or `swap.Present`.
+static SHARED_CONTEXT_LOCK: Mutex<()> = Mutex::new(());
+
 /// The luma (R8) and chroma (R8G8) views a picture is drawn from.
 type PlaneViews = [Option<ID3D11ShaderResourceView>; 2];
 
@@ -96,6 +104,7 @@ struct Planes {
 pub struct D3dPresenter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    using_shared_device: bool,
     swap: IDXGISwapChain1,
     /// Swap-chain creation flags (must be preserved across `ResizeBuffers`).
     swap_flags: DXGI_SWAP_CHAIN_FLAG,
@@ -207,9 +216,10 @@ impl D3dPresenter {
             // SAFETY: the immediate context of a valid device.
             unsafe { d.GetImmediateContext() }.ok().map(|c| (d, c))
         });
+        let using_shared_device = shared.is_some();
         diag!(
             "presenter: attached {width}x{height}, {}",
-            if shared.is_some() {
+            if using_shared_device {
                 "shared device"
             } else {
                 "own device"
@@ -258,15 +268,6 @@ impl D3dPresenter {
                     (s, DXGI_SWAP_CHAIN_FLAG(0))
                 }
             };
-            let waitable = if swap_flags == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT {
-                swap.cast::<IDXGISwapChain2>().ok().and_then(|s2| {
-                    let _ = s2.SetMaximumFrameLatency(1);
-                    let h = s2.GetFrameLatencyWaitableObject();
-                    (!h.is_invalid()).then_some(h)
-                })
-            } else {
-                None
-            };
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let vs_code = compile(s!("vs"), s!("vs_4_0"))?;
             let ps_code = compile(s!("ps"), s!("ps_4_0"))?;
@@ -293,16 +294,31 @@ impl D3dPresenter {
                 )
                 .map_err(os("CreateSamplerState"))?;
             let missing = || MediaError::Other("Direct3D returned nothing".into());
+            let vs = vs.ok_or_else(missing)?;
+            let ps = ps.ok_or_else(missing)?;
+            let sampler = sampler.ok_or_else(missing)?;
+            // Acquire the waitable handle only after all fallible initialization succeeds
+            // so an early error can never leak the OS handle.
+            let waitable = if swap_flags == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT {
+                swap.cast::<IDXGISwapChain2>().ok().and_then(|s2| {
+                    let _ = s2.SetMaximumFrameLatency(1);
+                    let h = s2.GetFrameLatencyWaitableObject();
+                    (!h.is_invalid()).then_some(h)
+                })
+            } else {
+                None
+            };
             Ok(Self {
                 device,
                 context,
+                using_shared_device,
                 swap,
                 swap_flags,
                 waitable,
                 slot_ready: false,
-                vs: vs.ok_or_else(missing)?,
-                ps: ps.ok_or_else(missing)?,
-                sampler: sampler.ok_or_else(missing)?,
+                vs,
+                ps,
+                sampler,
                 planes: None,
                 views: Vec::new(),
                 size,
@@ -401,6 +417,9 @@ impl Presenter for D3dPresenter {
         if size == self.size {
             return Ok(());
         }
+        let _ctx_guard = self
+            .using_shared_device
+            .then(|| SHARED_CONTEXT_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
         // SAFETY: nothing holds the back buffers between presents (the render target
         // view is made per frame), so they can be resized.
         unsafe {
@@ -534,52 +553,62 @@ impl D3dPresenter {
     }
 
     fn draw(&mut self, frame: &DecodedFrame) -> Result<PresentStat> {
-        let ((w, h), views) = self.source(frame)?;
         let started = Instant::now();
-        // SAFETY: the back buffer and a view of it for this frame only; the shaders,
-        // sampler and plane views made by this presenter.
+        {
+            let _ctx_guard = self
+                .using_shared_device
+                .then(|| SHARED_CONTEXT_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+            let ((w, h), views) = self.source(frame)?;
+            // SAFETY: the back buffer and a view of it for this frame only; the shaders,
+            // sampler and plane views made by this presenter. The shared immediate context
+            // is serialized across concurrent presenters for the full bind/draw/unbind span
+            // and released before `Present`.
+            unsafe {
+                let back: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(os("GetBuffer"))?;
+                let mut target: Option<ID3D11RenderTargetView> = None;
+                self.device
+                    .CreateRenderTargetView(&back, None, Some(&mut target))
+                    .map_err(os("CreateRenderTargetView"))?;
+                let target = target.ok_or(MediaError::Other("no render target".into()))?;
+                self.context
+                    .ClearRenderTargetView(&target, &[0.0, 0.0, 0.0, 1.0]);
+                let (x, y, vw, vh) = fit_viewport(self.size, (w, h));
+                self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    TopLeftX: x as f32,
+                    TopLeftY: y as f32,
+                    Width: vw as f32,
+                    Height: vh as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }]));
+                self.context
+                    .OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+                self.context
+                    .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                self.context.IASetInputLayout(None);
+                self.context.VSSetShader(&self.vs, None);
+                self.context.PSSetShader(&self.ps, None);
+                self.context.PSSetShaderResources(0, Some(&views));
+                self.context
+                    .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                self.context.Draw(3, 0);
+                self.context.OMSetRenderTargets(None, None);
+            }
+        }
+        let sync = if self.mode == PresentMode::Immediate {
+            0
+        } else {
+            1
+        };
+        // SAFETY: swap chain is owned by this presenter; context lock already released.
         unsafe {
-            let back: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(os("GetBuffer"))?;
-            let mut target: Option<ID3D11RenderTargetView> = None;
-            self.device
-                .CreateRenderTargetView(&back, None, Some(&mut target))
-                .map_err(os("CreateRenderTargetView"))?;
-            let target = target.ok_or(MediaError::Other("no render target".into()))?;
-            self.context
-                .ClearRenderTargetView(&target, &[0.0, 0.0, 0.0, 1.0]);
-            let (x, y, vw, vh) = fit_viewport(self.size, (w, h));
-            self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                TopLeftX: x as f32,
-                TopLeftY: y as f32,
-                Width: vw as f32,
-                Height: vh as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            }]));
-            self.context
-                .OMSetRenderTargets(Some(&[Some(target.clone())]), None);
-            self.context
-                .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.IASetInputLayout(None);
-            self.context.VSSetShader(&self.vs, None);
-            self.context.PSSetShader(&self.ps, None);
-            self.context.PSSetShaderResources(0, Some(&views));
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            self.context.Draw(3, 0);
-            self.context.OMSetRenderTargets(None, None);
-            let sync = if self.mode == PresentMode::Immediate {
-                0
-            } else {
-                1
-            };
             self.swap
                 .Present(sync, DXGI_PRESENT(0))
                 .ok()
                 .map_err(os("Present"))?;
-            if self.waitable.is_some() {
-                self.slot_ready = false;
-            }
+        }
+        if self.waitable.is_some() {
+            self.slot_ready = false;
         }
         Ok(PresentStat {
             present_call_us: started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32,

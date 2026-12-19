@@ -69,6 +69,9 @@ struct State<P> {
     pointer: u64,
     /// Number of feeds currently waiting inside `Feed::next()`.
     waiters: usize,
+    /// One-shot demand signal set by nonblocking `Feed::next(Duration::ZERO, ...)` so
+    /// polling consumers still drive `DEMAND_DRIVEN` sources.
+    pending_poll: bool,
     /// Set once the source has gone by itself: `Lost` or `Failed`.
     ended: Option<Update<P>>,
 }
@@ -129,7 +132,11 @@ fn pump<S: Source>(source: S, shared: Arc<Shared<S::Picture>>) {
     while !shared.stop.load(Relaxed) {
         if S::DEMAND_DRIVEN {
             let mut state = lock(&shared.state);
-            while !shared.stop.load(Relaxed) && state.waiters == 0 && state.picture.is_some() {
+            while !shared.stop.load(Relaxed)
+                && state.waiters == 0
+                && !state.pending_poll
+                && state.picture.is_some()
+            {
                 state = shared
                     .changed
                     .wait_timeout(state, PUMP_WAIT)
@@ -139,6 +146,7 @@ fn pump<S: Source>(source: S, shared: Arc<Shared<S::Picture>>) {
             if shared.stop.load(Relaxed) {
                 return;
             }
+            state.pending_poll = false;
         }
         match source.acquire(PUMP_WAIT) {
             Update::Idle => {}
@@ -207,6 +215,7 @@ impl<S: Source> Fanout<S> {
                         pictures: 0,
                         pointer: 0,
                         waiters: 0,
+                        pending_poll: false,
                         ended: None,
                     }),
                     changed: Condvar::new(),
@@ -297,6 +306,10 @@ impl<S: Source> Feed<S> {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                if S::DEMAND_DRIVEN && !state.pending_poll {
+                    state.pending_poll = true;
+                    shared.changed.notify_all();
+                }
                 break Update::Idle;
             }
             if !waiting {
@@ -580,11 +593,31 @@ mod tests {
             "demand-driven pump spun while idle: parked={parked}, while_idle={while_idle}"
         );
 
-        // Drain any picture already queued before the pump parked, then wait for a fresh one.
+        // Waiting in `next()` immediately wakes the pump and delivers the next picture.
         let _ = feed.next(Duration::ZERO, false);
         let next = picture(feed.next(WAIT, false)).expect("fresh picture on demand");
         assert!(next > p1);
         assert!(acquires.load(SeqCst) > parked);
+
+        // Nonblocking polling (`Duration::ZERO`) also wakes a parked pump on demand.
+        thread::sleep(Duration::from_millis(10));
+        while matches!(feed.next(Duration::ZERO, false), Update::Picture(_)) {}
+        thread::sleep(Duration::from_millis(10));
+        while matches!(feed.next(Duration::ZERO, false), Update::Picture(_)) {}
+        let before_poll = acquires.load(SeqCst);
+        let mut got_poll_pic = None;
+        for _ in 0..30 {
+            if let Update::Picture(n) = feed.next(Duration::ZERO, false) {
+                got_poll_pic = Some(n);
+                break;
+            }
+            thread::sleep(Duration::from_millis(3));
+        }
+        assert!(
+            got_poll_pic.is_some(),
+            "Duration::ZERO polling must drive demand-driven pump"
+        );
+        assert!(acquires.load(SeqCst) > before_poll);
         drop(feed);
     }
 }
