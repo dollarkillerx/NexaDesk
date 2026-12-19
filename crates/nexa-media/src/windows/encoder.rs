@@ -386,16 +386,21 @@ fn make_sample(len: u32) -> Result<(IMFSample, IMFMediaBuffer)> {
     }
 }
 
+/// Returns the current COM reference count of `obj` without changing it.
+pub(super) fn com_refcount<T: Interface>(obj: &T) -> u32 {
+    // SAFETY: Every COM interface begins with an `IUnknown_Vtbl`; AddRef followed
+    // immediately by Release leaves the refcount unchanged and returns the prior count.
+    unsafe {
+        let raw = obj.as_raw();
+        let vtbl = *(raw as *const *const windows::core::IUnknown_Vtbl);
+        ((*vtbl).AddRef)(raw);
+        ((*vtbl).Release)(raw)
+    }
+}
+
 /// True when `in_pool` holds the sole COM reference to `sample` (the MFT is done with it).
 fn is_sole_owner(sample: &IMFSample) -> bool {
-    // SAFETY: `sample` is a valid COM interface; AddRef followed immediately by Release
-    // leaves the refcount unchanged and returns 1 when no external holder exists.
-    unsafe {
-        let vtbl = &Interface::vtable(sample).base__.base__;
-        let raw = Interface::as_raw(sample);
-        (vtbl.AddRef)(raw);
-        (vtbl.Release)(raw) == 1
-    }
+    com_refcount(sample) == 1
 }
 
 /// Whether an Annex-B stream carries a sequence parameter set (NAL type 7).

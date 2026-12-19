@@ -32,6 +32,11 @@ pub trait Source: Send + 'static {
     type Picture: Clone + Send + 'static;
     /// What the streams share besides pictures (on Windows, the D3D11 device).
     type Info: Send + Sync + 'static;
+    /// When `true`, `Fanout`'s pump only calls [`Source::acquire`] while at least one
+    /// [`Feed`] is actively waiting in [`Feed::next`] (or before the first picture is
+    /// captured). Pull-based APIs like DXGI Desktop Duplication accumulate updates inside
+    /// the OS while idle, avoiding wasted full-screen copies on high-refresh displays.
+    const DEMAND_DRIVEN: bool = false;
 
     fn info(&self) -> Self::Info;
     /// What changed on the display within `timeout`. Returning sooner, with `Idle`, is
@@ -62,6 +67,8 @@ struct State<P> {
     /// Counts new pictures, and pointer-only changes.
     pictures: u64,
     pointer: u64,
+    /// Number of feeds currently waiting inside `Feed::next()`.
+    waiters: usize,
     /// Set once the source has gone by itself: `Lost` or `Failed`.
     ended: Option<Update<P>>,
 }
@@ -89,6 +96,7 @@ impl<S: Source> Hub<S> {
 impl<S: Source> Drop for Hub<S> {
     fn drop(&mut self) {
         self.shared.stop.store(true, Relaxed);
+        self.shared.changed.notify_all();
         // The source is dropped on the pump's thread; it is gone once this returns.
         if let Some(pump) = self.pump.take() {
             let _ = pump.join();
@@ -119,6 +127,19 @@ fn pump<S: Source>(source: S, shared: Arc<Shared<S::Picture>>) {
     };
     let mut source = source;
     while !shared.stop.load(Relaxed) {
+        if S::DEMAND_DRIVEN {
+            let mut state = lock(&shared.state);
+            while !shared.stop.load(Relaxed) && state.waiters == 0 && state.picture.is_some() {
+                state = shared
+                    .changed
+                    .wait_timeout(state, PUMP_WAIT)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            if shared.stop.load(Relaxed) {
+                return;
+            }
+        }
         match source.acquire(PUMP_WAIT) {
             Update::Idle => {}
             Update::Picture(p) => {
@@ -185,6 +206,7 @@ impl<S: Source> Fanout<S> {
                         picture: None,
                         pictures: 0,
                         pointer: 0,
+                        waiters: 0,
                         ended: None,
                     }),
                     changed: Condvar::new(),
@@ -257,31 +279,43 @@ impl<S: Source> Feed<S> {
             .shared;
         let deadline = Instant::now() + timeout.min(Duration::from_secs(3600));
         let mut state = lock(&shared.state);
-        loop {
+        let mut waiting = false;
+        let result = loop {
             if let Some(end) = &state.ended {
-                return end.clone();
+                break end.clone();
             }
             if state.pictures != *pictures
                 && let Some(picture) = &state.picture
             {
                 *pictures = state.pictures;
                 *moves = state.pointer;
-                return Update::Picture(picture.clone());
+                break Update::Picture(picture.clone());
             }
             if pointer && state.pointer != *moves {
                 *moves = state.pointer;
-                return Update::Pointer;
+                break Update::Pointer;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Update::Idle;
+                break Update::Idle;
+            }
+            if !waiting {
+                state.waiters += 1;
+                waiting = true;
+                if S::DEMAND_DRIVEN && state.waiters == 1 {
+                    shared.changed.notify_all();
+                }
             }
             state = shared
                 .changed
                 .wait_timeout(state, left)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
+        };
+        if waiting {
+            state.waiters = state.waiters.saturating_sub(1);
         }
+        result
     }
 }
 
@@ -494,5 +528,63 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(d.open.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn demand_driven_source_acquires_only_while_a_feed_waits() {
+        struct CountingSource {
+            acquires: Arc<AtomicU32>,
+            next_pic: u32,
+        }
+        impl Source for CountingSource {
+            type Picture = u32;
+            type Info = ();
+            const DEMAND_DRIVEN: bool = true;
+
+            fn info(&self) {}
+
+            fn acquire(&mut self, timeout: Duration) -> Update<u32> {
+                self.acquires.fetch_add(1, SeqCst);
+                if self.next_pic == 0 {
+                    self.next_pic = 1;
+                    return Update::Picture(1);
+                }
+                thread::sleep(timeout.min(Duration::from_millis(2)));
+                self.next_pic += 1;
+                Update::Picture(self.next_pic)
+            }
+        }
+
+        let fanout: &'static Fanout<CountingSource> = Box::leak(Box::new(Fanout::new()));
+        let acquires = Arc::new(AtomicU32::new(0));
+        let a_clone = acquires.clone();
+        let mut feed = fanout
+            .subscribe(1, move || {
+                Ok(CountingSource {
+                    acquires: a_clone,
+                    next_pic: 0,
+                })
+            })
+            .unwrap();
+
+        // First picture is acquired immediately on open.
+        let p1 = picture(feed.next(WAIT, false)).expect("first picture");
+        assert!(p1 >= 1);
+        // Let any in-flight acquire finish and park while no feed is waiting.
+        thread::sleep(Duration::from_millis(10));
+        let parked = acquires.load(SeqCst);
+        thread::sleep(Duration::from_millis(40));
+        let while_idle = acquires.load(SeqCst);
+        assert_eq!(
+            while_idle, parked,
+            "demand-driven pump spun while idle: parked={parked}, while_idle={while_idle}"
+        );
+
+        // Drain any picture already queued before the pump parked, then wait for a fresh one.
+        let _ = feed.next(Duration::ZERO, false);
+        let next = picture(feed.next(WAIT, false)).expect("fresh picture on demand");
+        assert!(next > p1);
+        assert!(acquires.load(SeqCst) > parked);
+        drop(feed);
     }
 }

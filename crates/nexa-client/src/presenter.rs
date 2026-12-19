@@ -63,6 +63,18 @@ impl Presenter for Proxy {
         Ok(())
     }
 
+    fn wait_ready(&mut self, timeout: std::time::Duration) {
+        let attached = lock(&self.0.attached).clone();
+        let Some(attached) = attached else {
+            return;
+        };
+        let mut presenter = lock(&attached);
+        if let Some(mode) = *lock(&self.0.mode) {
+            let _ = presenter.set_mode(mode);
+        }
+        presenter.wait_ready(timeout);
+    }
+
     fn present(&mut self, frame: &DecodedFrame) -> nexa_media::Result<PresentStat> {
         let attached = lock(&self.0.attached).clone();
         let Some(attached) = attached else {
