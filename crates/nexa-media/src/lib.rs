@@ -115,6 +115,9 @@ pub struct DisplayMode {
 pub struct CapturedFrame {
     pub image: NativeImage,
     pub captured_at: Instant,
+    /// Damage rectangles relative to the previous frame actually passed to this encoder.
+    /// Empty means the entire frame is dirty. Callers that drop or fail to encode a
+    /// captured frame must clear `dirty` on the next frame delivered to the encoder.
     pub dirty: Vec<Rect>,
 }
 
@@ -142,6 +145,22 @@ pub trait Capturer: Send {
     fn next(&mut self, timeout: Duration) -> Result<CaptureEvent>;
     /// Updates the capturer's target frame-rate cap in place without rebuilding the pipeline.
     fn set_fps(&mut self, _fps: u32) {}
+}
+
+/// Advances a capturer's fixed pacing grid after returning a real frame.
+///
+/// Grants one frame of burst credit after an idle gap (`> 2 * interval`) so an
+/// interaction's small initial repaint (e.g. focus/hover) and its immediate content
+/// frame both pass without sleeping while keeping sustained throughput capped at
+/// `1 / interval`.
+pub fn advance_capture_grid(next_at: Instant, wake: Instant, interval: Duration) -> Instant {
+    if wake > next_at + interval * 2 {
+        wake
+    } else if wake > next_at + interval {
+        wake + interval
+    } else {
+        next_at + interval
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -252,6 +271,11 @@ pub struct PresentStat {
 pub trait Presenter: Send {
     fn resize(&mut self, width_px: u32, height_px: u32, scale: f32) -> Result<()>;
     fn set_mode(&mut self, mode: PresentMode) -> Result<()>;
+    /// Waits up to `timeout` until the swap chain can accept the next frame without
+    /// queueing extra refreshes (e.g. DXGI frame-latency waitable object on Windows).
+    /// Called by the render loop *before* popping the latest frame from the mailbox so
+    /// newer decoded frames replace stale ones while waiting.
+    fn wait_ready(&mut self, _timeout: Duration) {}
     fn present(&mut self, frame: &DecodedFrame) -> Result<PresentStat>;
 }
 

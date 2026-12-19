@@ -433,6 +433,12 @@ impl HwEncoder {
                         if let Ok(t) = self.transform.GetOutputAvailableType(0, 0) {
                             let _ = self.transform.SetOutputType(0, &t, 0);
                         }
+                        if let Ok(info) = self.transform.GetOutputStreamInfo(0) {
+                            self.provides_samples = info.dwFlags
+                                & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+                                != 0;
+                            self.out_size = info.cbSize.max(self.out_size);
+                        }
                         self.read_header();
                         if self.events.is_some() {
                             // The frame itself comes with the next HaveOutput.

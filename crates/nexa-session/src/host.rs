@@ -979,6 +979,7 @@ fn run_encoder(
     let mut last: Option<(NativeImage, Instant)> = None;
     let mut recovery_pending = false;
     let mut force_key = false;
+    let mut damage_gap = false;
     let mut refresh_step = IDLE_REFRESH_AFTER.len();
     let mut last_content = Instant::now();
     let mut buf = Vec::with_capacity(1 << 20);
@@ -1105,13 +1106,14 @@ fn run_encoder(
             last = None;
             recovery_pending = false;
             force_key = true;
+            damage_gap = false;
             refresh_step = IDLE_REFRESH_AFTER.len();
             continue;
         }
 
         // An idle refresh, not a new picture (`flags::REPEAT`).
         let mut repeat = false;
-        let frame = match capturer.next(interval * 2) {
+        let mut frame = match capturer.next(interval * 2) {
             Ok(CaptureEvent::Frame(f)) => {
                 if let Some(d) = crate::typing::picture(f.captured_at) {
                     let us = d.as_micros() as u64;
@@ -1184,8 +1186,14 @@ fn run_encoder(
         };
 
         if !sink.has_room() {
+            // `capturer.next()` already advanced its sequence state, so the next frame's
+            // incremental `dirty` rects would omit this skipped frame's damage.
+            damage_gap = true;
             stats.skipped_no_room.fetch_add(1, Relaxed);
             continue;
+        }
+        if damage_gap {
+            frame.dirty.clear();
         }
         buf.clear();
         let started = Instant::now();
@@ -1196,6 +1204,7 @@ fn run_encoder(
             .fetch_add(encode_elapsed.as_micros() as u64, Relaxed);
         match encoded {
             Ok(meta) => {
+                damage_gap = false;
                 let mut f = 0;
                 if meta.key {
                     f |= flags::IDR;
@@ -1257,9 +1266,13 @@ fn run_encoder(
                     }
                 }
             }
-            // Nothing was produced and the reference chain is intact.
-            Err(MediaError::FrameDropped) => {}
+            // Nothing was produced and the reference chain is intact, though the encoder
+            // may not have ingested this frame's incremental damage.
+            Err(MediaError::FrameDropped) => {
+                damage_gap = true;
+            }
             Err(MediaError::NeedsRebuild(msg)) => {
+                damage_gap = true;
                 let transient = msg.starts_with("transient:");
                 eprintln!("nexa-session: encoder requested rebuild ({msg})");
                 pending_rebuild = Some(RebuildReason::EncoderFallback { transient });
@@ -1270,6 +1283,7 @@ fn run_encoder(
                 continue;
             }
             Err(_) => {
+                damage_gap = true;
                 stats.encoder_errors.fetch_add(1, Relaxed);
                 force_key = true;
             }
@@ -2208,6 +2222,136 @@ mod tests {
         assert!(
             !calls.contains(&1_500_000),
             "stale pre-rebuild SetBitrate(1.5M) must be discarded: calls={calls:?}"
+        );
+    }
+
+    #[test]
+    fn skipped_frame_clears_incremental_dirty_rects_on_next_encoded_frame() {
+        struct DirtyCapturer {
+            sent: usize,
+        }
+        impl Capturer for DirtyCapturer {
+            fn next(&mut self, _: Duration) -> nexa_media::Result<CaptureEvent> {
+                if self.sent >= 3 {
+                    thread::sleep(Duration::from_millis(5));
+                    return Ok(CaptureEvent::Idle);
+                }
+                self.sent += 1;
+                let rect = nexa_media::Rect {
+                    x: 0,
+                    y: (self.sent as u32) * 10,
+                    w: 16,
+                    h: 10,
+                };
+                Ok(CaptureEvent::Frame(CapturedFrame {
+                    image: NativeImage::Cpu(Arc::new(nexa_media::CpuFrame {
+                        width: 16,
+                        height: 16,
+                        y: vec![0; 256],
+                        uv: vec![128; 128],
+                    })),
+                    captured_at: Instant::now(),
+                    dirty: vec![rect],
+                }))
+            }
+        }
+
+        struct RecordDirty(Arc<Mutex<Vec<Vec<nexa_media::Rect>>>>);
+        impl Encoder for RecordDirty {
+            fn caps(&self) -> nexa_media::EncoderCaps {
+                nexa_media::EncoderCaps::default()
+            }
+            fn encode(
+                &mut self,
+                frame: &CapturedFrame,
+                frame_id: nexa_media::FrameId,
+                _: EncodeOpts,
+                out: &mut Vec<u8>,
+            ) -> nexa_media::Result<nexa_media::EncodedMeta> {
+                self.0.lock().unwrap().push(frame.dirty.clone());
+                out.extend_from_slice(&[0, 0, 0, 1, 0x65]);
+                Ok(nexa_media::EncodedMeta {
+                    frame_id,
+                    key: frame_id == 0,
+                    recovery_point: false,
+                })
+            }
+            fn set_bitrate(&mut self, _: u32) -> nexa_media::Result<()> {
+                Ok(())
+            }
+            fn invalidate_from(&mut self, _: nexa_media::FrameId) -> nexa_media::Result<nexa_media::Recovery> {
+                Ok(nexa_media::Recovery::Idr)
+            }
+            fn on_frame_acked(&mut self, _: nexa_media::FrameId) {}
+            fn force_idr(&mut self) {}
+        }
+
+        /// Rejects the 2nd frame via `has_room() == false`, then accepts the 3rd.
+        struct SkipSecondSink {
+            checks: AtomicUsize,
+            pushed: Arc<Mutex<Vec<EncodedFrame>>>,
+        }
+        impl FrameSink for SkipSecondSink {
+            fn has_room(&self) -> bool {
+                self.checks.fetch_add(1, Relaxed) != 1
+            }
+            fn push(&mut self, frame: EncodedFrame) {
+                self.pushed.lock().unwrap().push(frame);
+            }
+        }
+
+        let seen_dirty = Arc::new(Mutex::new(Vec::new()));
+        let pushed = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(HostStats::default());
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let pipeline = Pipeline {
+            stream: 0,
+            capturer: Box::new(DirtyCapturer { sent: 0 }),
+            encoder: Box::new(RecordDirty(seen_dirty.clone())),
+            rebuilder: None,
+            rate: Arc::new(Mutex::new(RateController::new(
+                RateConfig {
+                    initial_bps: 12_000_000,
+                    min_bps: 300_000,
+                    max_bps: 100_000_000,
+                },
+                Mode::Office,
+                Instant::now(),
+            ))),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            fps: Arc::new(AtomicU32::new(30)),
+            pixels: Arc::new(AtomicU64::new(16 * 16)),
+            budget: None,
+        };
+        let sink = Box::new(SkipSecondSink {
+            checks: AtomicUsize::new(0),
+            pushed: pushed.clone(),
+        });
+        let (s, st) = (stop.clone(), stats.clone());
+        let thread = thread::spawn(move || {
+            run_encoder(
+                pipeline,
+                sink,
+                cmd_rx,
+                Instant::now(),
+                s,
+                Arc::new(AtomicBool::new(false)),
+                st,
+            )
+        });
+        assert!(wait_for(|| pushed.lock().unwrap().len() >= 2));
+        stop.store(true, Relaxed);
+        thread.join().unwrap();
+
+        assert_eq!(stats.skipped_no_room.load(Relaxed), 1);
+        let recorded = seen_dirty.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].len(), 1, "first frame keeps its dirty rect");
+        assert!(
+            recorded[1].is_empty(),
+            "frame after skipped_no_room must clear dirty rects to force full upload: {:?}",
+            recorded[1]
         );
     }
 }

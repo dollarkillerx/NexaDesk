@@ -25,7 +25,7 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_session_v1,
 };
 
-use crate::frame::{BgraFrame, FramePool};
+use crate::frame::{BgraFrame, FramePool, next_content_epoch};
 use crate::{MediaError, Rect, Result};
 
 use super::broker::connect_wayland;
@@ -502,7 +502,7 @@ pub(crate) fn run_ext_capture_loop(
     output_name: String,
     tx: SyncSender<PwEvent>,
     stop: Arc<AtomicBool>,
-    cursor_hub: CursorHub,
+    _cursor_hub: CursorHub,
     ready_tx: mpsc::Sender<Result<()>>,
 ) {
     let conn = match connect_wayland(wayland_display.as_deref()) {
@@ -661,7 +661,7 @@ pub(crate) fn run_ext_capture_loop(
                     width: buf.width,
                     height: buf.height,
                     stride: buf.stride,
-                    content_epoch: seq,
+                    content_epoch: next_content_epoch(),
                     data: pooled,
                 });
                 let dirty = if seq == 1 {
@@ -674,7 +674,6 @@ pub(crate) fn run_ext_capture_loop(
                     surface: PictureSurface::Bgra(bgra),
                     captured_at: Instant::now(),
                     dirty,
-                    cursor: cursor_hub.snapshot(),
                 };
                 if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(PwEvent::Picture(pic))
                 {
