@@ -711,8 +711,8 @@ mod tests {
         let b = make_procedural_bgra(160, 120, 24);
         assert_eq!(a.len(), 160 * 120 * 4);
         assert_ne!(a, b, "shifted frame must differ for realistic P-frame motion");
-        let min_luma = a.chunks_exact(4).map(|p| p[1]).min().unwrap();
-        let max_luma = a.chunks_exact(4).map(|p| p[1]).max().unwrap();
+        let min_luma = a.as_chunks::<4>().0.iter().map(|p| p[1]).min().unwrap();
+        let max_luma = a.as_chunks::<4>().0.iter().map(|p| p[1]).max().unwrap();
         assert!(max_luma - min_luma > 100, "expected high-contrast desktop detail");
     }
 

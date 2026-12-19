@@ -334,7 +334,7 @@ impl Platform for RealPlatform {
             .collect();
         let mut screen_list: Vec<ScreenInfo> = infos.iter().map(|(_, s)| s.clone()).collect();
         nexa_agent::disambiguate_display_uids(&mut screen_list);
-        for ((_, s), disambig) in infos.iter_mut().zip(screen_list.into_iter()) {
+        for ((_, s), disambig) in infos.iter_mut().zip(screen_list) {
             s.uid = disambig.uid;
         }
 
