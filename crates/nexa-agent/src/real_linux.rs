@@ -442,7 +442,7 @@ impl Platform for RealPlatform {
         max_w: u32,
         max_h: u32,
         max_pixels: u64,
-        _allow_dpi_sync: bool,
+        allow_dpi_sync: bool,
         _journal: Option<&nexa_agent::DisplayRestoreJournal>,
         _can_touch: &dyn Fn(u64) -> bool,
     ) -> Result<Vec<u64>, String> {
@@ -460,14 +460,17 @@ impl Platform for RealPlatform {
             req_w,
             req_h,
             scale_x100,
-            true,
+            allow_dpi_sync,
             eff_max_w,
             eff_max_h,
             max_pixels,
         );
-        // Scale HiDPI factor proportionally only on this OS-scale path when physical
-        // pixels were clamped down to fit the encoder's edge or area cap.
-        let eff_scale_x100 = if target_w < req_w && scale_x100 > 100 {
+        // Only apply temporary Mutter HiDPI scaling when `--allow-dpi-sync` is enabled;
+        // otherwise keep 1x logical scale so a HiDPI viewer never alters host scaling
+        // unexpectedly.
+        let eff_scale_x100 = if !allow_dpi_sync {
+            100
+        } else if target_w < req_w && scale_x100 > 100 {
             ((u64::from(scale_x100) * u64::from(target_w)) / u64::from(req_w.max(1)))
                 .clamp(100, u64::from(scale_x100)) as u32
         } else {
@@ -505,6 +508,8 @@ impl Platform for RealPlatform {
         &self,
         _journal: Option<&nexa_agent::DisplayRestoreJournal>,
         _require_resizable: bool,
+        _extra_resizable: &[String],
+        _can_touch: &dyn Fn(u64) -> bool,
     ) -> Result<(), String> {
         self.capture.restore_displays().map_err(|e| e.to_string())?;
         if self.broker.kind() == nexa_media::linux::BrokerKind::MutterDirect {

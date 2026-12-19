@@ -181,8 +181,16 @@ pub(crate) struct CapturedPicture {
 
 enum PwControl {
     Quit,
-    Resize(u32, u32, mpsc::SyncSender<Result<(u32, u32)>>),
+    Resize {
+        width: u32,
+        height: u32,
+        req_gen: u64,
+        ack: mpsc::SyncSender<Result<(u32, u32)>>,
+    },
+    CancelResize(u64),
 }
+
+static PW_RESIZE_GEN: AtomicU64 = AtomicU64::new(1);
 
 struct PwSource {
     rx: Receiver<PwEvent>,
@@ -416,15 +424,23 @@ impl LinuxCaptureHub {
             ))
         })?;
         let (ack_tx, ack_rx) = mpsc::sync_channel::<Result<(u32, u32)>>(1);
-        tx.send(PwControl::Resize(eff_w, eff_h, ack_tx))
-            .map_err(|_| MediaError::Other("PipeWire control channel closed".into()))?;
-        let (obs_w, obs_h) = ack_rx
-            .recv_timeout(Duration::from_millis(1500))
-            .map_err(|_| {
-                MediaError::Other(format!(
+        let req_gen = PW_RESIZE_GEN.fetch_add(1, Relaxed);
+        tx.send(PwControl::Resize {
+            width: eff_w,
+            height: eff_h,
+            req_gen,
+            ack: ack_tx,
+        })
+        .map_err(|_| MediaError::Other("PipeWire control channel closed".into()))?;
+        let (obs_w, obs_h) = match ack_rx.recv_timeout(Duration::from_millis(1500)) {
+            Ok(res) => res?,
+            Err(_) => {
+                let _ = tx.send(PwControl::CancelResize(req_gen));
+                return Err(MediaError::Other(format!(
                     "timed out waiting for PipeWire format renegotiation to {eff_w}x{eff_h}"
-                ))
-            })??;
+                )));
+            }
+        };
         let applied_scale = self
             .broker
             .commit_virtual_geometry(obs_w, obs_h, scale_x100)
@@ -460,11 +476,42 @@ impl LinuxCaptureHub {
                 })
                 .collect()
         };
-        for (_, tx) in senders {
+        let mut failures: Vec<String> = Vec::new();
+        for (id, tx) in senders {
             let (ack_tx, ack_rx) = mpsc::sync_channel::<Result<(u32, u32)>>(1);
-            if tx.send(PwControl::Resize(1920, 1080, ack_tx)).is_ok() {
-                let _ = ack_rx.recv_timeout(Duration::from_millis(1500));
+            let req_gen = PW_RESIZE_GEN.fetch_add(1, Relaxed);
+            if tx
+                .send(PwControl::Resize {
+                    width: 1920,
+                    height: 1080,
+                    req_gen,
+                    ack: ack_tx,
+                })
+                .is_err()
+            {
+                failures.push(format!("display #{id}: PipeWire control channel closed"));
+                continue;
             }
+            match ack_rx.recv_timeout(Duration::from_millis(1500)) {
+                Ok(Ok((1920, 1080))) => {}
+                Ok(Ok((w, h))) => {
+                    failures.push(format!(
+                        "display #{id}: PipeWire negotiated {w}x{h} instead of 1920x1080"
+                    ));
+                }
+                Ok(Err(e)) => {
+                    failures.push(format!("display #{id}: PipeWire restore failed: {e}"));
+                }
+                Err(_) => {
+                    let _ = tx.send(PwControl::CancelResize(req_gen));
+                    failures.push(format!(
+                        "display #{id}: timed out waiting for PipeWire restore to 1920x1080"
+                    ));
+                }
+            }
+        }
+        if !failures.is_empty() {
+            return Err(MediaError::Other(failures.join("; ")));
         }
         self.broker.restore_displays()?;
         let hubs: Vec<(u32, CursorHub)> = self
@@ -905,7 +952,7 @@ fn run_video_loop(
     let fmt_state = Arc::new(Mutex::new(NegotiatedFormat::default()));
     let fmt_param = Arc::clone(&fmt_state);
     let fmt_ctrl = Arc::clone(&fmt_state);
-    type PendingResize = Mutex<Option<(u32, u32, mpsc::SyncSender<Result<(u32, u32)>>)>>;
+    type PendingResize = Mutex<Option<(u32, u32, u64, mpsc::SyncSender<Result<(u32, u32)>>)>>;
     let pending_resize: Arc<PendingResize> = Arc::new(Mutex::new(None));
     let pending_resize_param = Arc::clone(&pending_resize);
     let pending_resize_ctrl = Arc::clone(&pending_resize);
@@ -1054,7 +1101,11 @@ fn run_video_loop(
                     let mut pending = pending_resize_param
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if let Some((_, _, ack)) = pending.take() {
+                    if let Some((want_w, want_h, _, _)) = pending.as_ref()
+                        && size.width == *want_w
+                        && size.height == *want_h
+                        && let Some((_, _, _, ack)) = pending.take()
+                    {
                         let _ = ack.try_send(Ok((size.width, size.height)));
                     }
                 }
@@ -1451,7 +1502,20 @@ fn run_video_loop(
                 ml.quit();
             }
         }
-        PwControl::Resize(w, h, ack) => {
+        PwControl::CancelResize(req_gen) => {
+            let mut pending = pending_resize_ctrl
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pending.as_ref().is_some_and(|(_, _, g, _)| *g == req_gen) {
+                *pending = None;
+            }
+        }
+        PwControl::Resize {
+            width: w,
+            height: h,
+            req_gen,
+            ack,
+        } => {
             let cur = {
                 let g = fmt_ctrl.lock().unwrap_or_else(|e| e.into_inner());
                 (g.width, g.height)
@@ -1485,17 +1549,23 @@ fn run_video_loop(
                 let mut pending = pending_resize_ctrl
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                *pending = Some((w, h, ack));
+                if let Some((_, _, _, old_ack)) = pending.replace((w, h, req_gen, ack)) {
+                    let _ = old_ack.try_send(Err(MediaError::Other(
+                        "superseded by newer PipeWire resize request".into(),
+                    )));
+                }
             }
-            if let Err(e) = stream_ctrl.update_params(&mut pods)
-                && let Some((_, _, ack)) = pending_resize_ctrl
+            if let Err(e) = stream_ctrl.update_params(&mut pods) {
+                let mut pending = pending_resize_ctrl
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-            {
-                let _ = ack.try_send(Err(MediaError::Other(format!(
-                    "PipeWire update_params({w}x{h}) failed: {e}"
-                ))));
+                    .unwrap_or_else(|e| e.into_inner());
+                if pending.as_ref().is_some_and(|(_, _, g, _)| *g == req_gen)
+                    && let Some((_, _, _, ack)) = pending.take()
+                {
+                    let _ = ack.try_send(Err(MediaError::Other(format!(
+                        "PipeWire update_params({w}x{h}) failed: {e}"
+                    ))));
+                }
             }
         }
     });

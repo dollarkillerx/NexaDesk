@@ -565,5 +565,8 @@ pub(crate) async fn run(mut ws: Pipe, peer: SocketAddr, path: rtc::Path, shared:
     drop(media);
     let _ = send(&mut ws, json!({"type": "ended", "reason": reason})).await;
     ws.close().await;
+    // Decrement active browser count before notifying the host so idle display
+    // restoration sees zero remaining browser viewers when the last browser leaves.
+    drop(_active);
     host.event(WebEvent::SessionEnded { id, reason });
 }

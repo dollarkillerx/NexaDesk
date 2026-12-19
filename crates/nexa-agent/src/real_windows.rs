@@ -178,10 +178,23 @@ impl ClipPlatform for Clipboard {
 
 fn describe(d: &Display, index: usize) -> ScreenInfo {
     let (x, y, w, h) = d.rect;
-    let uid = nexa_agent::stable_display_uid(&format!(
-        "win:{}:{}:{}",
-        d.adapter_luid.0, d.adapter_luid.1, d.name
-    ));
+    let uid = if !d.monitor_path.is_empty() {
+        nexa_agent::stable_display_uid(&format!(
+            "win:ccd:{}:{}",
+            d.adapter_path.to_ascii_lowercase(),
+            d.monitor_path.to_ascii_lowercase()
+        ))
+    } else if d.has_ccd_target && d.adapter_luid != (0, 0) {
+        nexa_agent::stable_display_uid(&format!(
+            "win:luid:{}:{}:{}",
+            d.adapter_luid.0, d.adapter_luid.1, d.target_id
+        ))
+    } else {
+        nexa_agent::stable_display_uid(&format!(
+            "win:gdi:{}:{}:{}",
+            d.adapter_luid.0, d.adapter_luid.1, d.name
+        ))
+    };
     ScreenInfo {
         display_id: d.id,
         uid,
@@ -382,6 +395,7 @@ impl Platform for RealPlatform {
                     adapter_luid_hi: d.adapter_luid.0,
                     adapter_luid_lo: d.adapter_luid.1,
                     target_id: d.target_id,
+                    has_target_id: d.has_ccd_target,
                     width: d.rect.2,
                     height: d.rect.3,
                     refresh_hz: d.refresh_hz,
@@ -406,6 +420,7 @@ impl Platform for RealPlatform {
                     adapter_path: d.adapter_path.clone(),
                     adapter_luid: d.adapter_luid,
                     target_id: d.target_id,
+                    has_target_id: d.has_ccd_target,
                     width: r.width,
                     height: r.height,
                     refresh_hz: if uid == target_s.uid {
@@ -419,11 +434,13 @@ impl Platform for RealPlatform {
                 })
             })
             .collect();
-        let applied = apply_display_updates_atomic(&updates, true)?;
+        let applied = apply_display_updates_atomic(&updates, true, &[])?;
         let (aw, ah, ahz) = applied
             .iter()
-            .find(|&&(uid, _, _, _)| uid == target_s.uid)
-            .map_or((chosen.width, chosen.height, chosen.refresh_hz), |&(_, w, h, hz)| (w, h, hz));
+            .find(|a| a.display_uid == target_s.uid)
+            .map_or((chosen.width, chosen.height, chosen.refresh_hz), |a| {
+                (a.width, a.height, a.refresh_hz)
+            });
         eprintln!(
             "nexa-agent: resized Windows virtual display {} to {}x{}@{}Hz (non-persistent)",
             target_d.name, aw, ah, ahz
@@ -435,6 +452,8 @@ impl Platform for RealPlatform {
         &self,
         journal: Option<&nexa_agent::DisplayRestoreJournal>,
         require_resizable: bool,
+        extra_resizable: &[String],
+        can_touch: &dyn Fn(u64) -> bool,
     ) -> Result<(), String> {
         let Some(j) = journal else {
             return Ok(());
@@ -445,21 +464,70 @@ impl Platform for RealPlatform {
             return Ok(());
         }
         follow_input_desktop(true);
-        let restored =
-            nexa_media::windows::display_mode::replay_restore_entries(&entries, require_resizable)?;
-        nexa_user::as_user(|| j.remove_uids(&restored))
+        // Resolve every journal entry against live displays and enforce watcher ownership
+        // (`can_touch`) before touching any monitor so an earlier unmatched entry that
+        // reconnected under another active viewer is never mutated underneath them.
+        let live: Vec<(Display, ScreenInfo)> = displays()?
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let s = describe(&d, i);
+                (d, s)
+            })
+            .collect();
+        let mut eligible: Vec<nexa_media::display_mode::DisplayRestoreEntry> = Vec::new();
+        for entry in &entries {
+            let matched = live.iter().find(|(d, _)| {
+                if !entry.monitor_path.is_empty() {
+                    d.monitor_path.eq_ignore_ascii_case(&entry.monitor_path)
+                        && (entry.adapter_path.is_empty()
+                            || d.adapter_path.eq_ignore_ascii_case(&entry.adapter_path))
+                } else if (entry.has_target_id || entry.target_id != 0)
+                    && (entry.adapter_luid_hi != 0 || entry.adapter_luid_lo != 0)
+                {
+                    d.has_ccd_target
+                        && d.adapter_luid == (entry.adapter_luid_hi, entry.adapter_luid_lo)
+                        && d.target_id == entry.target_id
+                } else {
+                    false
+                }
+            });
+            let Some((_, s)) = matched else {
+                continue;
+            };
+            if !can_touch(s.uid) {
+                continue;
+            }
+            eligible.push(entry.clone());
+        }
+        if eligible.is_empty() {
+            return Err(format!(
+                "0 of {} display-restore entry/entries currently eligible for restore; retained in journal",
+                entries.len()
+            ));
+        }
+        let restored_indices = nexa_media::windows::display_mode::replay_restore_entries(
+            &eligible,
+            require_resizable,
+            extra_resizable,
+        )?;
+        let restored_entries: Vec<_> = restored_indices
+            .into_iter()
+            .filter_map(|idx| eligible.get(idx).cloned())
+            .collect();
+        nexa_user::as_user(|| j.remove_entries(&restored_entries))
             .map_err(|e| format!("update display-restore journal: {e}"))?;
-        let remaining = entries.len().saturating_sub(restored.len());
+        let remaining = entries.len().saturating_sub(restored_entries.len());
         if remaining > 0 {
             return Err(format!(
-                "restored {} of {} display(s); {remaining} unmatched entry/entries retained in journal",
-                restored.len(),
+                "restored {} of {} display(s); {remaining} unmatched, watched, or unverified entry/entries retained in journal",
+                restored_entries.len(),
                 entries.len()
             ));
         }
         eprintln!(
             "nexa-agent: restored {} Windows virtual display(s) to pre-session mode",
-            restored.len()
+            restored_entries.len()
         );
         Ok(())
     }

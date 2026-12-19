@@ -85,6 +85,9 @@ pub(crate) struct DisplayResizeGuard {
 struct DisplayResizeState {
     /// Active native stream watchers per `display_uid`: `(session_id, stream_id)`.
     watchers: std::collections::HashMap<u64, std::collections::HashSet<(u64, u8)>>,
+    /// Sessions that have started teardown; late in-flight rebuilds are rejected from
+    /// re-registering stale watchers.
+    closed_sessions: std::collections::HashSet<u64>,
     /// Per-display last successful OS resize timestamp (2s cooldown).
     last_resize: std::collections::HashMap<u64, Instant>,
     /// Display UIDs currently mutated from their pre-session OS geometry.
@@ -144,11 +147,21 @@ impl DisplayResizeGuard {
         }
     }
 
+    pub(crate) fn extra_resizable(&self) -> &[String] {
+        &self.config.extra_resizable
+    }
+
     pub(crate) fn register_watcher(&self, session_id: u64, stream_id: u8, display_uid: u64) {
         if display_uid == 0 {
             return;
         }
+        // Serialize watcher registration with host-wide resize/restore transactions so a
+        // new viewer cannot attach to a display between an ownership check and OS mutation.
+        let _tx = self.lock_tx();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed_sessions.contains(&session_id) {
+            return;
+        }
         for set in st.watchers.values_mut() {
             set.remove(&(session_id, stream_id));
         }
@@ -158,9 +171,22 @@ impl DisplayResizeGuard {
             .insert((session_id, stream_id));
     }
 
+    /// Marks `session_id` as closed and removes all of its watchers under the host-wide
+    /// transaction lock so in-flight rebuilds cannot re-register a permanent stale watcher.
+    pub(crate) fn close_session(&self, session_id: u64) {
+        let _tx = self.lock_tx();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed_sessions.insert(session_id);
+        for set in st.watchers.values_mut() {
+            set.retain(|&(sid, _)| sid != session_id);
+        }
+        st.watchers.retain(|_, set| !set.is_empty());
+    }
+
     /// Unregisters `(session_id, stream_id)` and returns `true` if mutated displays now
     /// have zero active native or browser watchers and should be restored.
     pub(crate) fn unregister_watcher(&self, session_id: u64, stream_id: u8) -> bool {
+        let _tx = self.lock_tx();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for set in st.watchers.values_mut() {
             set.remove(&(session_id, stream_id));
@@ -173,7 +199,9 @@ impl DisplayResizeGuard {
 
     /// Unregisters every stream belonging to `session_id`; returns `true` if mutated
     /// displays now have zero active native or browser watchers and should be restored.
+    #[cfg(test)]
     pub(crate) fn unregister_session(&self, session_id: u64) -> bool {
+        let _tx = self.lock_tx();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for set in st.watchers.values_mut() {
             set.retain(|&(sid, _)| sid != session_id);
@@ -192,6 +220,32 @@ impl DisplayResizeGuard {
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         !st.mutated.is_empty() && st.mutated.iter().all(|uid| !st.watchers.contains_key(uid))
+    }
+
+    /// Per-UID ownership check for idle restoration (caller holds `lock_tx()`).
+    pub(crate) fn can_touch_uid_idle(&self, display_uid: u64) -> bool {
+        if self.browser_count() > 0 {
+            return false;
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !st.watchers.contains_key(&display_uid)
+    }
+
+    /// Per-UID ownership check for mid-session restoration (caller holds `lock_tx()`).
+    pub(crate) fn can_touch_uid_for_session(
+        &self,
+        session_id: u64,
+        perms_input: bool,
+        display_uid: u64,
+    ) -> bool {
+        if !perms_input || self.browser_count() > 0 {
+            return false;
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.watchers.get(&display_uid) {
+            Some(set) => set.iter().all(|&(sid, _)| sid == session_id),
+            None => true,
+        }
     }
 
     /// Checks whether `session_id` (with `perms_input`) is exclusively allowed to touch
@@ -247,7 +301,13 @@ impl DisplayResizeGuard {
         if !self.can_restore_idle() {
             return false;
         }
-        match platform.restore_displays(self.journal.as_ref(), self.require_resizable_on_restore()) {
+        let can_touch = |uid: u64| self.can_touch_uid_idle(uid);
+        match platform.restore_displays(
+            self.journal.as_ref(),
+            self.require_resizable_on_restore(),
+            self.extra_resizable(),
+            &can_touch,
+        ) {
             Ok(()) => {
                 self.clear_mutated();
                 true
@@ -784,6 +844,7 @@ impl Agent {
         if self.shared.env.display_resize.has_mutated() {
             let _tx = self.shared.env.display_resize.lock_tx();
             let require_resizable = self.shared.env.display_resize.require_resizable_on_restore();
+            let can_touch = |_uid: u64| true;
             if self
                 .shared
                 .env
@@ -791,6 +852,8 @@ impl Agent {
                 .restore_displays(
                     self.shared.env.display_resize.journal.as_ref(),
                     require_resizable,
+                    self.shared.env.display_resize.extra_resizable(),
+                    &can_touch,
                 )
                 .is_ok()
             {
@@ -868,9 +931,12 @@ pub async fn start(
         let _tx = display_resize.lock_tx();
         match nexa_user::as_user(|| journal.load_checked()) {
             Ok(entries) if !entries.is_empty() => {
+                let can_touch = |_uid: u64| true;
                 if let Err(e) = platform.restore_displays(
                     Some(journal),
                     display_resize.require_resizable_on_restore(),
+                    display_resize.extra_resizable(),
+                    &can_touch,
                 ) {
                     eprintln!("nexa-agent: display-restore replay deferred: {e}");
                 } else {

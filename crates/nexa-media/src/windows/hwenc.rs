@@ -820,6 +820,14 @@ impl Encoder for WinEncoder {
         opts: EncodeOpts,
         out: &mut Vec<u8>,
     ) -> Result<EncodedMeta> {
+        // Handle CPU frames before the state check so even an already-active hardware
+        // encoder transitions via a transient per-stream rebuild instead of hitting the
+        // generic mismatch branch and setting a global HW failure latch.
+        if matches!(frame.image, NativeImage::Cpu(_)) {
+            return Err(MediaError::NeedsRebuild(
+                "transient: capture delivered CPU frames; rebuilding for software tier".into(),
+            ));
+        }
         self.start(frame)?;
         let opts = EncodeOpts {
             force_key: opts.force_key || std::mem::take(&mut self.force_key),

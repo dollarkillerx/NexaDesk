@@ -436,7 +436,11 @@ impl Core {
 }
 
 pub enum SessionCtl {
-    Stream(StreamRequest),
+    Stream {
+        request: StreamRequest,
+        /// Generation token of the secondary stream slot (`0` for primary stream 0).
+        generation: u64,
+    },
     Control(ControlBody),
     /// A terminal the app opened: its stream, on this connection.
     Terminal(crate::terminal::TermLink),
@@ -596,14 +600,16 @@ impl Session {
         let Some(ctl) = lock(&self.command).clone() else {
             return;
         };
-        let _ = expected_gen;
         let mut timers = lock(&self.match_debounce);
         if let Some(prev) = timers.remove(&stream_id) {
             prev.abort();
         }
         let task = self.core.handle.spawn(async move {
             tokio::time::sleep(MATCH_DISPLAY_DEBOUNCE).await;
-            let _ = ctl.send(SessionCtl::Stream(request));
+            let _ = ctl.send(SessionCtl::Stream {
+                request,
+                generation: expected_gen,
+            });
         });
         timers.insert(stream_id, task.abort_handle());
     }
@@ -620,12 +626,12 @@ impl Session {
         // Any superseding display, mode, quality, or resolution change cancels a stale
         // debounced resize so an older snapshot can never revert the change or reopen a slot.
         self.cancel_match_debounce(stream_id);
-        let request = if stream_id == 0 {
+        let (request, generation) = if stream_id == 0 {
             let mut r = lock(&self.stream);
             f(&mut r);
             r.stream_id = 0;
             r.close_stream = false;
-            r.clone()
+            (r.clone(), 0u64)
         } else {
             let mut extras = lock(&self.extra_streams);
             let Some(slot) = extras.get_mut(&stream_id).filter(|s| !s.closing) else {
@@ -634,10 +640,13 @@ impl Session {
             f(&mut slot.request);
             slot.request.stream_id = u32::from(stream_id);
             slot.request.close_stream = false;
-            slot.request.clone()
+            (slot.request.clone(), slot.generation)
         };
         if let Some(ctl) = lock(&self.command).as_ref() {
-            let _ = ctl.send(SessionCtl::Stream(request));
+            let _ = ctl.send(SessionCtl::Stream {
+                request,
+                generation,
+            });
         }
     }
 
@@ -726,7 +735,20 @@ impl Session {
         lock(&self.stream_views).insert(stream_id, view);
         lock(&self.stream_cursors).insert(stream_id, cursor_arc);
         drop(extras);
-        let _ = ctl.send(SessionCtl::Stream(req));
+        if ctl
+            .send(SessionCtl::Stream {
+                request: req,
+                generation,
+            })
+            .is_err()
+        {
+            // Connection command channel already closed: roll back slot allocation so no
+            // ghost secondary stream remains registered while disconnected.
+            lock(&self.extra_streams).remove(&stream_id);
+            lock(&self.stream_views).remove(&stream_id);
+            lock(&self.stream_cursors).remove(&stream_id);
+            return Err("session is disconnected".into());
+        }
         Ok(stream_id)
     }
 
@@ -738,9 +760,9 @@ impl Session {
         self.cancel_match_debounce(stream_id);
         lock(&self.stream_views).remove(&stream_id);
         lock(&self.stream_cursors).remove(&stream_id);
-        let (sent_close, has_active_extras) = {
+        let (close_gen, has_active_extras) = {
             let mut extras = lock(&self.extra_streams);
-            let mut sent = false;
+            let mut gen_opt = None;
             if let Some(slot) = extras.get_mut(&stream_id) {
                 if slot.closing {
                     return;
@@ -751,24 +773,32 @@ impl Session {
                     disp.reset();
                 }
                 slot.handle = None;
-                sent = true;
+                gen_opt = Some(slot.generation);
             }
-            (sent, extras.values().any(|s| !s.closing))
+            (gen_opt, extras.values().any(|s| !s.closing))
         };
-        if !sent_close {
+        let Some(close_gen) = close_gen else {
             return;
-        }
+        };
         if self.focused_stream.load(Relaxed) == stream_id {
             self.set_focused_stream(0);
         } else if !has_active_extras {
             lock(&self.cursor).set_unfocused(false);
         }
         if let Some(ctl) = lock(&self.command).as_ref() {
-            let _ = ctl.send(SessionCtl::Stream(StreamRequest {
-                stream_id: u32::from(stream_id),
-                close_stream: true,
-                ..Default::default()
-            }));
+            if ctl
+                .send(SessionCtl::Stream {
+                    request: StreamRequest {
+                        stream_id: u32::from(stream_id),
+                        close_stream: true,
+                        ..Default::default()
+                    },
+                    generation: close_gen,
+                })
+                .is_err()
+            {
+                lock(&self.extra_streams).remove(&stream_id);
+            }
         } else {
             // Not connected: no host ACK will arrive, so release the closing slot now.
             lock(&self.extra_streams).remove(&stream_id);
@@ -1010,6 +1040,14 @@ impl Session {
         };
         lock(&cursor_arc).set_view(updated);
         self.repaint_stream(stream_id);
+        if w > 0 && h > 0 {
+            let scale_x100 = scale_to_x100(scale);
+            self.send_stream_request_for(stream_id, |r| {
+                r.window_w = w;
+                r.window_h = h;
+                r.scale_x100 = scale_x100;
+            });
+        }
         Ok(())
     }
 
@@ -2309,6 +2347,16 @@ async fn stream_session(
 
     let (cmd_tx, mut cmd_rx) = async_mpsc::unbounded_channel();
     *lock(&session.command) = Some(cmd_tx);
+    // Guarantee `session.command` is cleared on every exit path (including early errors
+    // such as `open_uni` failure) so `open_stream` never sees a dead sender while
+    // disconnected.
+    struct CommandClearGuard<'a>(&'a Mutex<Option<async_mpsc::UnboundedSender<SessionCtl>>>);
+    impl Drop for CommandClearGuard<'_> {
+        fn drop(&mut self) {
+            *lock(self.0) = None;
+        }
+    }
+    let _command_guard = CommandClearGuard(&session.command);
 
     // Set before the Connected event, so the UI can never activate capture it lacks.
     let _ = session.input_granted.set(perms.input);
@@ -2594,13 +2642,16 @@ async fn stream_session(
                 Err(e) => break (DisconnectReason::Network, e.to_string()),
             },
             Some(cmd) = cmd_rx.recv() => match cmd {
-                SessionCtl::Stream(request) => {
-                    if request.stream_id > 0 && !request.close_stream {
+                SessionCtl::Stream {
+                    request,
+                    generation,
+                } => {
+                    if request.stream_id > 0 {
                         let sid = request.stream_id.min(255) as u8;
-                        let live = lock(&session.extra_streams)
-                            .get(&sid)
-                            .is_some_and(|s| !s.closing);
-                        if !live {
+                        let valid = lock(&session.extra_streams).get(&sid).is_some_and(|s| {
+                            s.generation == generation && (request.close_stream || !s.closing)
+                        });
+                        if !valid {
                             continue;
                         }
                     }

@@ -173,11 +173,15 @@ pub trait Platform: Send + Sync + 'static {
     }
     /// Restores any displays mutated via [`Platform::resize_display`] back to their
     /// original pre-session geometry (replaying `journal` if present). When
-    /// `require_resizable` is true, only allowlisted virtual displays are mutated.
+    /// `require_resizable` is true, only allowlisted virtual displays or names opted in
+    /// via `extra_resizable` are mutated; `can_touch` gates every live target by current
+    /// watcher ownership under the host-wide resize transaction lock.
     fn restore_displays(
         &self,
         _journal: Option<&DisplayRestoreJournal>,
         _require_resizable: bool,
+        _extra_resizable: &[String],
+        _can_touch: &dyn Fn(u64) -> bool,
     ) -> Result<(), String> {
         Ok(())
     }

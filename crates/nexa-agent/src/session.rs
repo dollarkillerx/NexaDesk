@@ -484,7 +484,7 @@ impl Builder {
         if let Some(ref p) = sw_profile {
             bitrate = bitrate.min(p.max_bitrate_bps);
         }
-        let encoder = self.platform.encoder_for(
+        let encoder = match self.platform.encoder_for(
             EncoderConfig {
                 codec,
                 chroma,
@@ -495,7 +495,25 @@ impl Builder {
                 bitrate_bps: bitrate,
             },
             force_software,
-        )?;
+        ) {
+            Ok(enc) => enc,
+            Err(MediaError::NeedsRebuild(_)) if !force_software => {
+                // Advertised hardware encoder failed to initialize: release the attempted
+                // capturer and retry once on the software tier with clamped geometry/FPS.
+                drop(capturer);
+                return self.build(
+                    stream_id,
+                    mode,
+                    fps,
+                    display,
+                    display_uid,
+                    view,
+                    degrade_rung,
+                    true,
+                );
+            }
+            Err(e) => return Err(e),
+        };
         let config = StreamConfig {
             display: resolved_index,
             codec: codec as i32,
@@ -563,18 +581,17 @@ impl StreamRebuilder for Rebuilder {
         let previous = (self.mode, self.fps, self.display);
         let prev_uid = *self.display_uid.lock().unwrap_or_else(|e| e.into_inner());
         let mut active_uid = prev_uid;
+        let mut consumed_pending_uid = None;
         match reason {
             RebuildReason::Requested { mode, fps, display } => {
                 self.mode = mode;
                 self.fps = fps;
                 self.display = display;
-                if let Some(req_uid) = self
-                    .pending_uid
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                {
+                // Peek without consuming yet so a transient `MediaError::Unavailable`
+                // retry keeps the requested UID instead of reverting to `prev_uid`.
+                if let Some(req_uid) = *self.pending_uid.lock().unwrap_or_else(|e| e.into_inner()) {
                     active_uid = req_uid;
+                    consumed_pending_uid = Some(req_uid);
                 }
             }
             RebuildReason::EncoderFallback { .. } => {
@@ -603,6 +620,12 @@ impl StreamRebuilder for Rebuilder {
             // The viewer asked for something this host cannot do (a display that
             // went away, say): stay on what worked rather than end the stream,
             // preserving the previously committed display UID.
+            if let Some(req_uid) = consumed_pending_uid {
+                let mut guard = self.pending_uid.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard == Some(req_uid) {
+                    *guard = None;
+                }
+            }
             (self.mode, self.fps, self.display) = previous;
             active_uid = prev_uid;
             built = self.builder.build(
@@ -618,6 +641,12 @@ impl StreamRebuilder for Rebuilder {
         }
         match built {
             Ok(p) => {
+                if let Some(req_uid) = consumed_pending_uid {
+                    let mut guard = self.pending_uid.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard == Some(req_uid) {
+                        *guard = None;
+                    }
+                }
                 if let Some(since) = self.unavailable_since.take() {
                     eprintln!(
                         "nexa-agent: capture: the screen can be captured again after {:.1} s",
@@ -1111,6 +1140,7 @@ enum ResizeOutcome {
 /// Enforces `perms.input`, host `DisplayResizePolicy`, per-display `resizable`, exclusive
 /// viewer ownership across every touched display (including browser sessions), a host-wide
 /// display transaction lock, and a 2 s per-display cooldown.
+#[allow(clippy::too_many_arguments)]
 async fn maybe_resize_display(
     env: &Arc<SessionEnv>,
     session_id: u64,
@@ -1250,9 +1280,17 @@ async fn maybe_restore_displays(
         if !allowed {
             return false;
         }
+        let can_touch = |uid: u64| match mid_session {
+            Some((sid, perms_input)) => env_c
+                .display_resize
+                .can_touch_uid_for_session(sid, perms_input, uid),
+            None => env_c.display_resize.can_touch_uid_idle(uid),
+        };
         if let Err(e) = env_c.platform.restore_displays(
             env_c.display_resize.journal.as_ref(),
             env_c.display_resize.require_resizable_on_restore(),
+            env_c.display_resize.extra_resizable(),
+            &can_touch,
         ) {
             eprintln!("nexa-agent: display restore failed: {e}");
             false
@@ -1507,6 +1545,15 @@ async fn maybe_restore_displays(
                             continue;
                         }
                         let cur_uid = *slot.display_uid.lock().unwrap_or_else(|e| e.into_inner());
+                        // For a legacy index-addressed display switch (`display_uid == 0`
+                        // and `r.display != slot.current.2`), pass `0` to `maybe_resize_display`
+                        // so it resolves the newly requested display index instead of
+                        // resizing the previous display.
+                        let resize_target_uid = if r.display_uid == 0 && r.display != slot.current.2 {
+                            0
+                        } else {
+                            cur_uid
+                        };
                         let (stream_force_sw, stream_degrade_rung) = *slot
                             .effective_policy
                             .lock()
@@ -1522,7 +1569,7 @@ async fn maybe_restore_displays(
                                 session_id,
                                 perms.input,
                                 &r,
-                                cur_uid,
+                                resize_target_uid,
                                 stream_force_sw,
                                 stream_degrade_rung,
                                 &ctl_tx,
@@ -1918,9 +1965,10 @@ async fn maybe_restore_displays(
         }
     };
 
-    // Restore any virtual displays mutated by this session once no watchers remain.
-    let should_restore = env.display_resize.unregister_session(session_id);
-    maybe_restore_displays(&env, should_restore, None).await;
+    // Invalidate this session's watcher registrations BEFORE teardown so any in-flight
+    // rebuild cannot register a permanent stale watcher; defer the final idle display
+    // restore until after `transport.shutdown()` joins all capture threads below.
+    env.display_resize.close_session(session_id);
 
     // No transfer outlives its session; partial files are deleted by their tasks.
     *files.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1963,6 +2011,11 @@ async fn maybe_restore_displays(
         }
     })
     .await;
+
+    // Now that all capture/rebuild threads have stopped, run the final idle display
+    // restore check if no other native or browser watcher remains.
+    let should_restore = env.display_resize.can_restore_idle();
+    maybe_restore_displays(&env, should_restore, None).await;
     message
 }
 
