@@ -18,7 +18,7 @@ use openh264::{
     OpenH264API, Timestamp,
     encoder::{
         BitRate, Complexity, Encoder as O264Encoder, EncoderConfig as O264Config, FrameRate,
-        FrameType, Profile, RateControlMode, SpsPpsStrategy, UsageType, VuiConfig,
+        FrameType, Profile, QpRange, RateControlMode, SpsPpsStrategy, UsageType, VuiConfig,
     },
     formats::YUVSlices,
 };
@@ -71,6 +71,28 @@ fn thread_count_for(width: u32, height: u32) -> u16 {
         .unwrap_or(2)
 }
 
+/// Chooses an explicit non-zero OpenH264 QP range based on bitrate density.
+///
+/// Crucial: `openh264`'s `EncoderConfig::new()` defaults to `QpRange::new(0, 51)`.
+/// Inside OpenH264 C++ (`encoder_ext.cpp`), `iMinQp <= 0` with `SCREEN_CONTENT_REAL_TIME`
+/// silently overrides the range to `[MIN_SCREEN_QP=26, MAX_SCREEN_QP=35]`, and the first
+/// IDR starts at QP 28 — leaving static desktop text severely blurred even on 20 Mbit/s links.
+/// Passing an explicit `min_qp >= 12` (`GOM_MIN_QP_MODE`) bypasses that clamp and caps the
+/// first IDR QP at `max_qp` so text and thin UI strokes stay razor-sharp.
+pub(crate) fn qp_bounds_for(bitrate_bps: u32, width: u32, height: u32) -> (u8, u8) {
+    let mp = (f64::from(width.max(16)) * f64::from(height.max(16))) / 1_000_000.0;
+    let mbps_per_mp = (f64::from(bitrate_bps) / 1_000_000.0) / mp;
+    if mbps_per_mp >= 3.0 {
+        (12, 20)
+    } else if mbps_per_mp >= 1.8 {
+        (12, 24)
+    } else if mbps_per_mp >= 1.0 {
+        (14, 29)
+    } else {
+        (16, 36)
+    }
+}
+
 fn build_inner(
     width: u32,
     height: u32,
@@ -80,13 +102,17 @@ fn build_inner(
 ) -> Result<O264Encoder> {
     let threads = thread_count_for(width, height);
     let max_bps = max_bitrate_bps.max(200_000);
+    let target_bps = bitrate_bps.clamp(200_000, max_bps);
+    let (min_qp, max_qp) = qp_bounds_for(target_bps, width, height);
+    let qp = QpRange::new(min_qp, max_qp);
     let cfg = O264Config::new()
         .usage_type(UsageType::ScreenContentRealTime)
-        .rate_control_mode(RateControlMode::Bitrate)
-        .bitrate(BitRate::from_bps(bitrate_bps.clamp(200_000, max_bps)))
+        .rate_control_mode(RateControlMode::Quality)
+        .bitrate(BitRate::from_bps(target_bps))
         .max_frame_rate(FrameRate::from_hz(fps.clamp(1, 120) as f32))
+        .qp(qp)
         .skip_frames(false)
-        .adaptive_quantization(false)
+        .adaptive_quantization(true)
         .background_detection(false)
         .long_term_reference(true)
         .sps_pps_strategy(SpsPpsStrategy::ConstantId)
@@ -560,6 +586,14 @@ mod tests {
         assert_eq!(caps.encode[0].max_h, profile.max_edge.min(OPENH264_HARD_MAX_EDGE));
         assert!(caps.ltr);
         assert_eq!(caps.max_fps, profile.max_fps);
+    }
+
+    #[test]
+    fn openh264_qp_range_avoids_min_screen_qp_blur_clamp() {
+        // High-bitrate desktop links must stay well below OpenH264's MIN_SCREEN_QP (26).
+        assert_eq!(qp_bounds_for(8_000_000, 1462, 974), (12, 20));
+        assert_eq!(qp_bounds_for(4_500_000, 1920, 1080), (12, 24));
+        assert_eq!(qp_bounds_for(1_000_000, 1920, 1080), (16, 36));
     }
 
     #[test]
