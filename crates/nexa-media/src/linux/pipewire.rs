@@ -288,9 +288,17 @@ impl LinuxCaptureHub {
                     .or_insert_with(|| Arc::new(Mutex::new(None))),
             )
         };
+        let is_virtual = target.connector == "__virtual__";
         let feed = PW_FANOUT.subscribe(config.display, || {
             PwSource::open(target.clone(), cursor, ctrl_slot)
         })?;
+        if is_virtual {
+            // Once PipeWire negotiates the RecordVirtual format, give Mutter a brief moment
+            // to register the new Meta-N virtual monitor and promote it to sole primary on
+            // headless GNOME sessions (no-op if any physical monitor is attached).
+            thread::sleep(Duration::from_millis(120));
+            let _ = self.broker.apply_virtual_scale(0);
+        }
         let init_size = (feed.info().width, feed.info().height);
         Ok(Box::new(LinuxCapturer {
             feed,

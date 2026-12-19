@@ -797,9 +797,36 @@ pub(crate) fn pick_supported_scale(supported: &[f64], scale_x100: u32) -> f64 {
         .unwrap_or(1.0)
 }
 
+fn is_virtual_monitor_entry(connector: &str, product: &str) -> bool {
+    product == "MetaVirtualMonitor" || connector.starts_with("Meta-")
+}
+
+/// Selects the newest Mutter virtual monitor connector (`RecordVirtual` creates the
+/// highest `Meta-<N>` index; falls back to the last virtual monitor entry).
+pub(crate) fn pick_virtual_connector(monitors: &[(String, String)]) -> Option<String> {
+    monitors
+        .iter()
+        .enumerate()
+        .filter(|(_, (c, p))| is_virtual_monitor_entry(c, p))
+        .max_by_key(|(idx, (c, _))| {
+            let num = c
+                .strip_prefix("Meta-")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            (num, *idx)
+        })
+        .map(|(_, (c, _))| c.clone())
+}
+
 /// Applies a **temporary** (`method = 1`, non-persistent) Mutter DisplayConfig scale
 /// update on the newest `MetaVirtualMonitor` logical monitor so HiDPI Retina viewers
 /// get crisp native scaling without writing `monitors.xml`.
+///
+/// On pure headless GNOME sessions where every monitor is a `MetaVirtualMonitor` and
+/// `RecordVirtual` added a second virtual display (`Meta-1`) alongside a static boot
+/// monitor (`Meta-0`), this also temporarily promotes `Meta-1` to sole primary at
+/// `(0, 0)` so GNOME migrates existing windows onto the dynamically resizable display.
+/// Physical monitors are never disabled.
 fn apply_temporary_virtual_scale(conn: &Connection, scale_x100: u32) -> Result<f64> {
     let proxy = Proxy::new(conn, BUS_DISPLAY, PATH_DISPLAY, BUS_DISPLAY)
         .map_err(|e| MediaError::Other(format!("DisplayConfig proxy: {e}")))?;
@@ -809,7 +836,7 @@ fn apply_temporary_virtual_scale(conn: &Connection, scale_x100: u32) -> Result<f
 
     let mut cur_mode: HashMap<String, (String, Vec<f64>, bool)> = HashMap::new();
     for ((connector, _vendor, product, _ser), modes, _mprops) in &monitors {
-        let is_virtual = product == "MetaVirtualMonitor" || connector.starts_with("Meta-");
+        let is_virtual = is_virtual_monitor_entry(connector, product);
         let chosen = modes
             .iter()
             .find(|m| {
@@ -823,35 +850,66 @@ fn apply_temporary_virtual_scale(conn: &Connection, scale_x100: u32) -> Result<f
         }
     }
 
-    // Target the last virtual monitor connector (RecordVirtual creates the highest Meta-N).
-    let target_connector = monitors
+    let mon_pairs: Vec<(String, String)> = monitors
         .iter()
-        .rev()
-        .find(|((c, _, p, _), _, _)| p == "MetaVirtualMonitor" || c.starts_with("Meta-"))
-        .map(|((c, _, _, _), _, _)| c.clone());
-    let Some(target_connector) = target_connector else {
+        .map(|((c, _, p, _), _, _)| (c.clone(), p.clone()))
+        .collect();
+    let all_virtual =
+        !mon_pairs.is_empty() && mon_pairs.iter().all(|(c, p)| is_virtual_monitor_entry(c, p));
+    let Some(target_connector) = pick_virtual_connector(&mon_pairs) else {
         return Ok(1.0);
     };
 
-    let mut applied_scale = 1.0;
+    let current_target_scale = logicals
+        .iter()
+        .find(|(_, _, _, _, _, members, _)| {
+            members.iter().any(|(c, _, _, _)| c == &target_connector)
+        })
+        .map(|(_, _, s, _, _, _, _)| *s)
+        .unwrap_or(1.0);
+
+    let mut applied_scale = current_target_scale;
     type ApplyMonitor<'a> = (&'a str, &'a str, HashMap<&'a str, Value<'a>>);
     type ApplyLogical<'a> = (i32, i32, f64, u32, bool, Vec<ApplyMonitor<'a>>);
     let mut cfg_logicals: Vec<ApplyLogical<'_>> = Vec::with_capacity(logicals.len());
 
-    for (x, y, scale, transform, primary, members, _lprops) in &logicals {
-        let mut new_scale = *scale;
-        let mut cfg_members: Vec<ApplyMonitor<'_>> = Vec::with_capacity(members.len());
-        for (connector, _, _, _) in members {
-            if let Some((mode_id, supported, _)) = cur_mode.get(connector) {
-                if connector == &target_connector {
-                    new_scale = pick_supported_scale(supported, scale_x100);
-                    applied_scale = new_scale;
+    if all_virtual && monitors.len() >= 2 {
+        // Pure headless GNOME with a boot static Meta-0 + our RecordVirtual Meta-1:
+        // promote Meta-1 to sole primary at (0, 0) non-persistently so existing windows
+        // move onto the resizable monitor and pointer coordinates stay (0, 0)-aligned.
+        let Some((mode_id, supported, _)) = cur_mode.get(&target_connector) else {
+            return Ok(1.0);
+        };
+        let new_scale = if scale_x100 >= 100 {
+            pick_supported_scale(supported, scale_x100)
+        } else {
+            pick_supported_scale(supported, (current_target_scale * 100.0).round() as u32)
+        };
+        applied_scale = new_scale;
+        cfg_logicals.push((
+            0,
+            0,
+            new_scale,
+            0,
+            true,
+            vec![(target_connector.as_str(), mode_id.as_str(), HashMap::new())],
+        ));
+    } else {
+        for (x, y, scale, transform, primary, members, _lprops) in &logicals {
+            let mut new_scale = *scale;
+            let mut cfg_members: Vec<ApplyMonitor<'_>> = Vec::with_capacity(members.len());
+            for (connector, _, _, _) in members {
+                if let Some((mode_id, supported, _)) = cur_mode.get(connector) {
+                    if connector == &target_connector && scale_x100 >= 100 {
+                        new_scale = pick_supported_scale(supported, scale_x100);
+                        applied_scale = new_scale;
+                    }
+                    cfg_members.push((connector.as_str(), mode_id.as_str(), HashMap::new()));
                 }
-                cfg_members.push((connector.as_str(), mode_id.as_str(), HashMap::new()));
             }
-        }
-        if !cfg_members.is_empty() {
-            cfg_logicals.push((*x, *y, new_scale, *transform, *primary, cfg_members));
+            if !cfg_members.is_empty() {
+                cfg_logicals.push((*x, *y, new_scale, *transform, *primary, cfg_members));
+            }
         }
     }
     if cfg_logicals.is_empty() {
@@ -872,6 +930,22 @@ fn apply_temporary_virtual_scale(conn: &Connection, scale_x100: u32) -> Result<f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_virtual_connector_prefers_highest_meta_index() {
+        let mons = vec![
+            ("Meta-1".to_owned(), "MetaVirtualMonitor".to_owned()),
+            ("Meta-0".to_owned(), "MetaVirtualMonitor".to_owned()),
+        ];
+        assert_eq!(pick_virtual_connector(&mons).as_deref(), Some("Meta-1"));
+        let mixed = vec![
+            ("DP-1".to_owned(), "DELL P2425D".to_owned()),
+            ("Meta-0".to_owned(), "MetaVirtualMonitor".to_owned()),
+        ];
+        assert_eq!(pick_virtual_connector(&mixed).as_deref(), Some("Meta-0"));
+        let physical = vec![("HDMI-1".to_owned(), "LG".to_owned())];
+        assert_eq!(pick_virtual_connector(&physical), None);
+    }
 
     #[test]
     fn pick_supported_scale_selects_nearest_mutter_scale() {
