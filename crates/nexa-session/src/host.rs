@@ -2,7 +2,7 @@
 //! thread packetizes and paces; a third handles everything arriving from the viewer.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
@@ -85,6 +85,10 @@ pub struct HostStats {
     pub typed: AtomicU64,
     pub typed_us: AtomicU64,
     pub typed_max_us: AtomicU64,
+    /// Mouse clicks shown (`crate::typing::button_down` -> next picture within 300 ms).
+    pub clicked: AtomicU64,
+    pub clicked_us: AtomicU64,
+    pub clicked_max_us: AtomicU64,
 }
 
 enum Cmd {
@@ -978,9 +982,10 @@ fn run_encoder(
     let mut refresh_step = IDLE_REFRESH_AFTER.len();
     let mut last_content = Instant::now();
     let mut buf = Vec::with_capacity(1 << 20);
+    let mut deferred_cmds: VecDeque<Cmd> = VecDeque::new();
 
     while !conn_stop.load(Relaxed) && !stream_stop.load(Relaxed) {
-        while let Ok(cmd) = cmds.try_recv() {
+        while let Some(cmd) = deferred_cmds.pop_front().or_else(|| cmds.try_recv().ok()) {
             match cmd {
                 Cmd::SetBitrate(bps) => {
                     if encoder.set_bitrate(bps).is_err() {
@@ -1069,8 +1074,10 @@ fn run_encoder(
                 r.set_mode(new.mode);
                 r.allocation(now)
             };
-            // Reset this stream's encoder throttle and apply its current share right away
-            // so the rebuilt encoder and logged `encoder_bps` never diverge from the rate controller.
+            // Reset this stream's encoder throttle, discard any stale pre-rebuild
+            // `Cmd::SetBitrate` commands queued while `rebuilder.rebuild()` ran (preserving
+            // all other commands in order), and apply the current share right away so the
+            // rebuilt encoder and logged `encoder_bps` never diverge.
             let initial_bps = {
                 let mut map = streams.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(st) = map.get_mut(&stream_id) {
@@ -1079,6 +1086,11 @@ fn run_encoder(
                 let share = stream_video_share(&map, stream_id, alloc.video_bps, now);
                 if let Some(st) = map.get_mut(&stream_id) {
                     st.throttle.update(share, now);
+                }
+                while let Ok(cmd) = cmds.try_recv() {
+                    if !matches!(cmd, Cmd::SetBitrate(_)) {
+                        deferred_cmds.push_back(cmd);
+                    }
                 }
                 share
             };
@@ -1106,6 +1118,12 @@ fn run_encoder(
                     stats.typed.fetch_add(1, Relaxed);
                     stats.typed_us.fetch_add(us, Relaxed);
                     stats.typed_max_us.fetch_max(us, Relaxed);
+                }
+                if let Some(d) = crate::typing::click_picture(f.captured_at) {
+                    let us = d.as_micros() as u64;
+                    stats.clicked.fetch_add(1, Relaxed);
+                    stats.clicked_us.fetch_add(us, Relaxed);
+                    stats.clicked_max_us.fetch_max(us, Relaxed);
                 }
                 last = Some((f.image.clone(), f.captured_at));
                 last_content = Instant::now();
@@ -2065,6 +2083,131 @@ mod tests {
             b0 + b1 <= 20_000_000 + 2 && b0 + b1 >= 19_900_000,
             "combined allocation must match connection budget: sum={}",
             b0 + b1
+        );
+    }
+
+    #[test]
+    fn pre_rebuild_set_bitrate_does_not_overwrite_rebuilt_encoder() {
+        struct RecordingEncoder(Arc<Mutex<Vec<u32>>>);
+        impl Encoder for RecordingEncoder {
+            fn caps(&self) -> nexa_media::EncoderCaps {
+                nexa_media::EncoderCaps::default()
+            }
+            fn encode(
+                &mut self,
+                _: &CapturedFrame,
+                frame_id: FrameId,
+                _: EncodeOpts,
+                out: &mut Vec<u8>,
+            ) -> nexa_media::Result<EncodedMeta> {
+                out.push(1);
+                Ok(EncodedMeta {
+                    frame_id,
+                    key: true,
+                    recovery_point: true,
+                })
+            }
+            fn set_bitrate(&mut self, bps: u32) -> nexa_media::Result<()> {
+                self.0.lock().unwrap().push(bps);
+                Ok(())
+            }
+            fn invalidate_from(&mut self, _: FrameId) -> nexa_media::Result<Recovery> {
+                Ok(Recovery::Idr)
+            }
+            fn on_frame_acked(&mut self, _: FrameId) {}
+            fn force_idr(&mut self) {}
+        }
+
+        struct EnqueueStaleOnRebuild {
+            cmd_tx: Sender<Cmd>,
+            recorded: Arc<Mutex<Vec<u32>>>,
+        }
+        impl StreamRebuilder for EnqueueStaleOnRebuild {
+            fn rebuild(&mut self, _: RebuildReason) -> nexa_media::Result<Rebuilt> {
+                // Simulate `run_tx` queuing a stale old-share SetBitrate while rebuild runs.
+                let _ = self.cmd_tx.send(Cmd::SetBitrate(1_500_000));
+                Ok(Rebuilt {
+                    capturer: Box::new(Screen { lost: false }),
+                    encoder: Box::new(RecordingEncoder(self.recorded.clone())),
+                    mode: Mode::Office,
+                    fps: 30,
+                    size: (2560, 1440),
+                    degrade_rung: 0,
+                })
+            }
+        }
+
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(HostStats::default());
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let streams = Arc::new(Mutex::new(HashMap::new()));
+        let pixels = Arc::new(AtomicU64::new(1920 * 1080));
+        streams.lock().unwrap().insert(
+            0,
+            StreamTxState {
+                cmds: cmd_tx.clone(),
+                throttle: EncoderThrottle::new(),
+                stats: stats.clone(),
+                pixels: pixels.clone(),
+                last_active_at: Instant::now(),
+                last_input_at: None,
+                budget_slot: None,
+            },
+        );
+        let pipeline = Pipeline {
+            stream: 0,
+            capturer: Box::new(Screen { lost: true }),
+            encoder: Box::new(Plain),
+            rebuilder: Some(Box::new(EnqueueStaleOnRebuild {
+                cmd_tx: cmd_tx.clone(),
+                recorded: recorded.clone(),
+            })),
+            rate: Arc::new(Mutex::new(RateController::new(
+                RateConfig {
+                    initial_bps: 12_000_000,
+                    min_bps: 300_000,
+                    max_bps: 100_000_000,
+                },
+                Mode::Office,
+                Instant::now(),
+            ))),
+            streams,
+            fps: Arc::new(AtomicU32::new(30)),
+            pixels,
+            budget: None,
+        };
+        let (sink, s, st) = (
+            Box::new(Collect(frames.clone())),
+            stop.clone(),
+            stats.clone(),
+        );
+        let thread = thread::spawn(move || {
+            run_encoder(
+                pipeline,
+                sink,
+                cmd_rx,
+                Instant::now(),
+                s,
+                Arc::new(AtomicBool::new(false)),
+                st,
+            )
+        });
+        assert!(wait_for(|| frames.lock().unwrap().len() >= 2));
+        stop.store(true, Relaxed);
+        thread.join().unwrap();
+        let calls = recorded.lock().unwrap().clone();
+        let logged = stats.encoder_bps.load(Relaxed) as u32;
+        assert!(!calls.is_empty(), "rebuilt encoder must receive initial bitrate");
+        assert_eq!(
+            *calls.last().unwrap(),
+            logged,
+            "stale pre-rebuild SetBitrate overwrote rebuilt encoder: calls={calls:?}, logged={logged}"
+        );
+        assert!(
+            !calls.contains(&1_500_000),
+            "stale pre-rebuild SetBitrate(1.5M) must be discarded: calls={calls:?}"
         );
     }
 }

@@ -214,7 +214,7 @@ fn dispatch(
             let down = b.down;
             state.button(&b, map, sink, now);
             if down {
-                crate::typing::key_down(Instant::now());
+                crate::typing::button_down(Instant::now());
             }
         }
         InjectEvent::Input(InputBody::Text(TextInput { utf8 })) => sink.text(&utf8),
