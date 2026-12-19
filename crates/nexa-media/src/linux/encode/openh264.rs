@@ -52,9 +52,6 @@ pub struct OpenH264Encoder {
     last_acked: Option<FrameId>,
     started_at: Instant,
     last_ts_ms: Option<u64>,
-    /// Reusable NV12 scratch buffer fed by `convert::bgra_to_nv12_into` (AVX2 1:1 fast path
-    /// + multi-threaded area-averaging downscaler so 1 px text strokes stay crisp when scaling).
-    nv12_scratch: CpuFrame,
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
     v_buf: Vec<u8>,
@@ -93,6 +90,15 @@ pub(crate) fn qp_bounds_for(bitrate_bps: u32, width: u32, height: u32) -> (u8, u
     }
 }
 
+/// Maximum slice byte size used to unlock OpenH264's multi-threaded partition mode.
+///
+/// The `openh264` crate hardcodes `SM_SINGLE_SLICE` when `max_slice_len` is unset, which
+/// causes OpenH264 C++ to run single-threaded even when `num_threads(N)` is configured.
+/// Setting a generous slice size limit (`256 KiB`) switches OpenH264 into
+/// `SM_SIZELIMITED_SLICE` + `THREAD_FULLY_FIRE_MODE`, partitioning the frame horizontally
+/// across all `threads` workers with minimal NAL overhead.
+const MULTI_THREAD_SLICE_BYTES: u32 = 256 * 1024;
+
 fn build_inner(
     width: u32,
     height: u32,
@@ -105,14 +111,14 @@ fn build_inner(
     let target_bps = bitrate_bps.clamp(200_000, max_bps);
     let (min_qp, max_qp) = qp_bounds_for(target_bps, width, height);
     let qp = QpRange::new(min_qp, max_qp);
-    let cfg = O264Config::new()
+    let mut cfg = O264Config::new()
         .usage_type(UsageType::ScreenContentRealTime)
         .rate_control_mode(RateControlMode::Quality)
         .bitrate(BitRate::from_bps(target_bps))
         .max_frame_rate(FrameRate::from_hz(fps.clamp(1, 120) as f32))
         .qp(qp)
         .skip_frames(false)
-        .adaptive_quantization(true)
+        .adaptive_quantization(false)
         .background_detection(false)
         .long_term_reference(true)
         .sps_pps_strategy(SpsPpsStrategy::ConstantId)
@@ -121,6 +127,9 @@ fn build_inner(
         .vui(VuiConfig::bt709())
         .num_threads(threads)
         .debug(false);
+    if threads > 1 && width >= 640 && height >= 360 {
+        cfg = cfg.max_slice_len(MULTI_THREAD_SLICE_BYTES);
+    }
 
     O264Encoder::with_api_config(OpenH264API::from_source(), cfg)
         .map_err(|e| MediaError::Other(format!("OpenH264 init: {e}")))
@@ -184,12 +193,6 @@ impl OpenH264Encoder {
             last_acked: None,
             started_at: Instant::now(),
             last_ts_ms: None,
-            nv12_scratch: CpuFrame {
-                width: 0,
-                height: 0,
-                y: Vec::new(),
-                uv: Vec::new(),
-            },
             y_buf: vec![16; y_len],
             u_buf: vec![128; uv_len],
             v_buf: vec![128; uv_len],
@@ -204,23 +207,19 @@ impl OpenH264Encoder {
             return Err(MediaError::Other("invalid BGRA frame geometry".into()));
         }
 
-        // Reuse the shared BT.709 converter: AVX2 fast path on 1:1 frames, and
-        // multi-threaded area-averaging downscale when `sw != dw || sh != dh` so thin
-        // UI/text strokes never drop out as they did under nearest-neighbor point sampling.
-        crate::convert::bgra_to_nv12_into(
+        // Convert BGRA directly into planar I420 (single-pass AVX2 on 1:1 frames,
+        // area-averaging downscale when `sw != dw || sh != dh` so 1 px text strokes stay crisp).
+        crate::convert::bgra_to_i420_into(
             &src.data,
             src.width,
             src.height,
             stride,
             self.width,
             self.height,
-            &mut self.nv12_scratch,
+            &mut self.y_buf,
+            &mut self.u_buf,
+            &mut self.v_buf,
         );
-        self.y_buf.copy_from_slice(&self.nv12_scratch.y);
-        for (i, pair) in self.nv12_scratch.uv.chunks_exact(2).enumerate() {
-            self.u_buf[i] = pair[0];
-            self.v_buf[i] = pair[1];
-        }
         Ok(())
     }
 
@@ -623,5 +622,31 @@ mod tests {
             row_max > 60,
             "1 px stroke vanished during downscale (row_max={row_max})"
         );
+    }
+
+    #[test]
+    fn openh264_multithreaded_720p_encodes_annex_b_idr_and_p() {
+        let cfg = EncoderConfig {
+            codec: Codec::H264,
+            chroma: Chroma::Yuv420,
+            mode: nexa_wire::control::Mode::Office,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_bps: 8_000_000,
+        };
+        let mut enc = OpenH264Encoder::new_with_limits(cfg, 20_000_000).expect("init 720p");
+        let mut out = Vec::new();
+        let m0 = enc
+            .encode(&test_frame(1280, 720, 0x30), 1, EncodeOpts { force_key: true }, &mut out)
+            .expect("encode 720p idr");
+        assert!(m0.key);
+        assert!(out.starts_with(&[0, 0, 0, 1]) || out.starts_with(&[0, 0, 1]));
+
+        let m1 = enc
+            .encode(&test_frame(1280, 720, 0x60), 2, EncodeOpts { force_key: false }, &mut out)
+            .expect("encode 720p p");
+        assert_eq!(m1.frame_id, 2);
+        assert!(!out.is_empty());
     }
 }
