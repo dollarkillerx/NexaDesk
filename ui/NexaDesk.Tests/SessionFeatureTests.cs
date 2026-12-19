@@ -4,6 +4,7 @@ using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Styling;
 using NexaDesk.Proto;
+using NexaDesk.Services;
 using NexaDesk.ViewModels;
 using NexaDesk.Views;
 using Xunit;
@@ -280,30 +281,99 @@ public class SessionFeatureTests
     }
 
     [Fact]
-    public void Match_display_only_enabled_on_resizable_displays_with_input_permission()
+    public void Follow_window_resolution_option_is_gated_persisted_and_restored_cleanly()
     {
         IReadOnlyList<DisplayInfo> mixed =
         [
             new DisplayInfo(0, "Virtual Display", 1920, 1080, Uid: 0xAA, Resizable: true, ScaleX100: 100),
             new DisplayInfo(1, "DELL P2425D", 2560, 1440, Uid: 0xBB, Resizable: false, ScaleX100: 100),
         ];
-        // View-only session must never offer MatchDisplay.
+        // View-only session must never offer "follow" in Resolutions.
         var viewOnly = new SessionViewModel(
             new FakeSession(5),
             new ConnectedEvent(5, Samples.HostKey, "host", new Permissions(true, false, false), 1, false, mixed, 4),
             "127.0.0.1:47800",
             () => Samples.T0);
         Assert.False(viewOnly.CanMatchDisplay);
+        Assert.DoesNotContain(viewOnly.Resolutions, r => r.Key == "follow");
 
-        var (vm, session) = Make(displays: mixed, maxStreams: 4);
+        var prefs = new MemoryViewerPrefs();
+        var session = new FakeSession(6);
+        var vm = new SessionViewModel(
+            session,
+            new ConnectedEvent(6, Samples.HostKey, "host", new Permissions(true, true, true), 1, false, mixed, 4),
+            "127.0.0.1:47800",
+            () => Samples.T0,
+            prefs);
         Assert.True(vm.CanMatchDisplay);
-        vm.MatchDisplay = true;
-        Assert.Contains(new SessionCommand.SetMatchDisplay(true, 0), session.Commands);
+        Assert.Equal("follow", vm.Resolutions[0].Key);
+        Assert.Equal("auto", vm.SelectedResolution.Key);
 
-        // Switching to the physical monitor disables CanMatchDisplay and resets MatchDisplay.
+        // Selecting "Follow window" sends Native + SetMatchDisplay(true) and persists "follow".
+        vm.SelectedResolution = vm.Resolutions.Single(r => r.Key == "follow");
+        Assert.True(vm.MatchDisplay);
+        Assert.Contains(new SessionCommand.SetResolution(SessionCommand.SetResolution.Native), session.Commands);
+        Assert.Contains(new SessionCommand.SetMatchDisplay(true, 0), session.Commands);
+        Assert.Equal("follow", prefs.Current.Resolution);
+
+        // Post-resize DisplaysChanged (and transient empty list) must keep "follow" selected.
+        vm.OnEvent(new DisplaysChangedEvent(6, [
+            new DisplayInfo(0, "Virtual Display", 2560, 1440, Uid: 0xAA, Resizable: true, ScaleX100: 100),
+            mixed[1],
+        ]));
+        vm.OnEvent(new DisplaysChangedEvent(6, []));
+        Assert.Equal("follow", vm.SelectedResolution.Key);
+        Assert.True(vm.MatchDisplay);
+
+        // Switching to the physical monitor hides "follow", sends SetMatchDisplay(false),
+        // falls back to "auto", and preserves saved "follow" preference.
+        session.Commands.Clear();
         vm.SelectedDisplay = vm.Displays[1];
         Assert.False(vm.CanMatchDisplay);
+        Assert.DoesNotContain(vm.Resolutions, r => r.Key == "follow");
+        Assert.Equal("auto", vm.SelectedResolution.Key);
         Assert.False(vm.MatchDisplay);
+        Assert.Contains(new SessionCommand.SetMatchDisplay(false, 0), session.Commands);
+        Assert.Equal("follow", prefs.Current.Resolution);
+
+        // Switching back to the virtual monitor re-enables "follow".
+        session.Commands.Clear();
+        vm.SelectedDisplay = vm.Displays[0];
+        Assert.True(vm.CanMatchDisplay);
+        Assert.Equal("follow", vm.SelectedResolution.Key);
+        Assert.Contains(new SessionCommand.SetMatchDisplay(true, 0), session.Commands);
+
+        // Explicitly choosing "Auto" on the virtual display turns off match_display and saves "auto".
+        session.Commands.Clear();
+        vm.SelectedResolution = vm.Resolutions.Single(r => r.Key == "auto");
+        Assert.False(vm.MatchDisplay);
+        Assert.Contains(new SessionCommand.SetMatchDisplay(false, 0), session.Commands);
+        Assert.Contains(new SessionCommand.SetResolution(SessionCommand.SetResolution.FitView), session.Commands);
+        Assert.Equal("auto", prefs.Current.Resolution);
+
+        // A new session with saved "follow" restores it on resizable displays and falls back on non-resizable ones.
+        var savedFollow = new MemoryViewerPrefs(new ViewerPrefs("auto", "follow"));
+        var sFixed = new FakeSession(7);
+        var vmFixed = new SessionViewModel(
+            sFixed,
+            new ConnectedEvent(7, Samples.HostKey, "linux", new Permissions(true, true, true), 3, false, [mixed[1]], 1),
+            "127.0.0.1:47800",
+            () => Samples.T0,
+            savedFollow);
+        Assert.Equal("auto", vmFixed.SelectedResolution.Key);
+        Assert.Empty(sFixed.Commands);
+        Assert.Equal("follow", savedFollow.Current.Resolution);
+
+        var sVirt = new FakeSession(8);
+        var vmVirt = new SessionViewModel(
+            sVirt,
+            new ConnectedEvent(8, Samples.HostKey, "win", new Permissions(true, true, true), 1, false, [mixed[0]], 1),
+            "127.0.0.1:47800",
+            () => Samples.T0,
+            savedFollow);
+        Assert.Equal("follow", vmVirt.SelectedResolution.Key);
+        Assert.Contains(new SessionCommand.SetResolution(SessionCommand.SetResolution.Native), sVirt.Commands);
+        Assert.Contains(new SessionCommand.SetMatchDisplay(true, 0), sVirt.Commands);
     }
 
     [AvaloniaFact]

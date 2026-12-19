@@ -922,13 +922,21 @@ impl Session {
                 view.view_h = h;
                 view.scale = scale;
             });
-            {
+            let should_send_match = {
                 let mut r = lock(&self.stream);
                 r.scale_x100 = scale_to_x100(scale);
                 if w > 0 && h > 0 {
                     r.window_w = w;
                     r.window_h = h;
                 }
+                r.match_display && w > 0 && h > 0
+            };
+            if should_send_match {
+                self.send_stream_request(|r| {
+                    r.window_w = w;
+                    r.window_h = h;
+                    r.scale_x100 = scale_to_x100(scale);
+                });
             }
             if self.input_granted.get().copied().unwrap_or(true) {
                 let mut slot = lock(&self.fallback);

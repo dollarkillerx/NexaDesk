@@ -216,6 +216,34 @@ impl DisplayResizeGuard {
             .mutated
             .is_empty()
     }
+
+    /// Returns `true` if `session_id` (with `perms_input`) may restore mutated virtual
+    /// displays mid-session (e.g. when turning off `Follow window`): requires at least one
+    /// mutated display, zero active browser sessions, and no other session watching any
+    /// mutated display.
+    pub(crate) fn can_restore_for_session(&self, session_id: u64, perms_input: bool) -> bool {
+        if !perms_input {
+            return false;
+        }
+        let browsers = self
+            .browser_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |f| f());
+        if browsers > 0 {
+            return false;
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.mutated.is_empty() {
+            return false;
+        }
+        st.mutated.iter().all(|uid| {
+            st.watchers
+                .get(uid)
+                .is_none_or(|set| set.iter().all(|&(sid, _)| sid == session_id))
+        })
+    }
 }
 
 pub struct AgentConfig {
