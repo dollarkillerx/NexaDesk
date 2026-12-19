@@ -9,11 +9,9 @@
 //! with a real 4K test frame, whether this PC advertises the hardware limits.
 
 use std::{
-    collections::HashSet,
     mem::ManuallyDrop,
     sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, OnceLock,
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread::{self, JoinHandle},
@@ -31,7 +29,7 @@ use windows::{
                 D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11Multithread,
                 ID3D11Texture2D,
             },
-            Dxgi::{Common::DXGI_FORMAT_NV12, IDXGIDevice},
+            Dxgi::Common::DXGI_FORMAT_NV12,
         },
         Media::MediaFoundation::{
             CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
@@ -589,29 +587,13 @@ impl Drop for HwEncoder {
     }
 }
 
-/// Permanently failed DXGI adapter LUIDs whose hardware MFT failed with a non-transient error.
-static HW_FAILED_ADAPTERS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
-/// Global latch set when a non-transient hardware failure occurs without an identifiable LUID.
-static HW_FAILED_GLOBAL: AtomicBool = AtomicBool::new(false);
-
-fn failed_adapters() -> &'static Mutex<HashSet<u64>> {
-    HW_FAILED_ADAPTERS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn adapter_luid(device: &ID3D11Device) -> Option<u64> {
-    // SAFETY: standard DXGI query on a valid D3D11 device.
-    unsafe {
-        let dxgi: IDXGIDevice = device.cast().ok()?;
-        let adapter = dxgi.GetAdapter().ok()?;
-        let desc = adapter.GetDesc().ok()?;
-        Some(((desc.AdapterLuid.HighPart as u32 as u64) << 32) | (desc.AdapterLuid.LowPart as u64))
-    }
-}
-
 /// True when `err` looks like a transient resource/session-limit failure (e.g., consumer
 /// NVENC concurrent-session cap, temporary OOM, or device reset) rather than a permanently
-/// broken hardware encoder. Transient failures fall back to software for this stream only
-/// without disabling hardware encoding globally.
+/// broken hardware encoder. It only labels the rebuild request: either kind moves this
+/// stream alone to software, and the next stream tries the hardware encoder again, as
+/// every release so far has. A process-wide record of failures turned one stalled frame
+/// (`INPUT_WAIT`) or one size a driver refuses into software encoding until NexaDesk was
+/// restarted.
 pub(crate) fn is_transient_hw_error(err: &MediaError) -> bool {
     const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
     const ERROR_NOT_ENOUGH_MEMORY: i32 = 0x8007_0008_u32 as i32;
@@ -634,41 +616,12 @@ pub(crate) fn is_transient_hw_error(err: &MediaError) -> bool {
     }
 }
 
-fn mark_hw_failed(luid: Option<u64>, transient: bool) {
-    if transient {
-        return;
-    }
-    match luid {
-        Some(id) => {
-            failed_adapters()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id);
-        }
-        None => HW_FAILED_GLOBAL.store(true, Relaxed),
-    }
-}
-
-fn is_adapter_hw_failed(luid: Option<u64>) -> bool {
-    if HW_FAILED_GLOBAL.load(Relaxed) {
-        return true;
-    }
-    luid.is_some_and(|id| {
-        failed_adapters()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&id)
-    })
-}
-
-/// Whether this PC currently has a usable hardware H.264 encoder, tried once with a 4K
-/// frame and taking any global hardware failure latch into account. Per-adapter runtime
-/// failures are tracked in `failed_adapters()` and enforced per-stream in
-/// [`WinEncoder::start`] so one failing GPU never disables other healthy GPUs.
+/// Whether this PC has a hardware H.264 encoder, tried once with a 4K frame. A stream
+/// whose encoder fails later asks for a rebuild in software ([`WinEncoder::encode`]);
+/// that does not change the answer here.
 pub fn hardware_h264() -> bool {
     static FOUND: OnceLock<bool> = OnceLock::new();
-    let probed = *FOUND.get_or_init(|| probe().is_ok());
-    probed && !HW_FAILED_GLOBAL.load(Relaxed)
+    *FOUND.get_or_init(|| probe().is_ok())
 }
 
 fn probe() -> Result<()> {
@@ -769,28 +722,22 @@ impl WinEncoder {
             return Ok(());
         }
         match &frame.image {
-            NativeImage::Texture(f) => {
-                let luid = adapter_luid(f.device());
-                if is_adapter_hw_failed(luid) {
-                    return Err(MediaError::NeedsRebuild(
-                        "permanent: hardware encoder previously failed on this adapter".into(),
-                    ));
+            NativeImage::Texture(f) => match HwEncoder::new(f.device(), self.config) {
+                Ok(h) => {
+                    self.state = State::Hardware(h);
+                    Ok(())
                 }
-                match HwEncoder::new(f.device(), self.config) {
-                    Ok(h) => {
-                        self.state = State::Hardware(h);
-                        Ok(())
-                    }
-                    Err(e) => {
-                        let transient = is_transient_hw_error(&e);
-                        mark_hw_failed(luid, transient);
-                        let kind = if transient { "transient" } else { "permanent" };
-                        Err(MediaError::NeedsRebuild(format!(
-                            "{kind}: hardware H.264 init failed ({e}); rebuilding for software tier"
-                        )))
-                    }
+                Err(e) => {
+                    let kind = if is_transient_hw_error(&e) {
+                        "transient"
+                    } else {
+                        "permanent"
+                    };
+                    Err(MediaError::NeedsRebuild(format!(
+                        "{kind}: hardware H.264 init failed ({e}); rebuilding for software tier"
+                    )))
                 }
-            }
+            },
             NativeImage::Cpu(_) => {
                 // Capturer switched to CPU frames for this stream: request a per-stream
                 // software rebuild without globally poisoning hardware encoding on other
@@ -822,7 +769,7 @@ impl Encoder for WinEncoder {
     ) -> Result<EncodedMeta> {
         // Handle CPU frames before the state check so even an already-active hardware
         // encoder transitions via a transient per-stream rebuild instead of hitting the
-        // generic mismatch branch and setting a global HW failure latch.
+        // generic mismatch branch.
         if matches!(frame.image, NativeImage::Cpu(_)) {
             return Err(MediaError::NeedsRebuild(
                 "transient: capture delivered CPU frames; rebuilding for software tier".into(),
@@ -844,13 +791,11 @@ impl Encoder for WinEncoder {
             // Mid-session hardware encoder failure: never silently drop into `MfEncoder`
             // with hardware-negotiated 4K@120 config. Trigger a pipeline rebuild so
             // `Builder` applies the lazily probed software tier.
-            let luid = match &frame.image {
-                NativeImage::Texture(f) => adapter_luid(f.device()),
-                NativeImage::Cpu(_) => None,
+            let kind = if is_transient_hw_error(e) {
+                "transient"
+            } else {
+                "permanent"
             };
-            let transient = is_transient_hw_error(e);
-            mark_hw_failed(luid, transient);
-            let kind = if transient { "transient" } else { "permanent" };
             return Err(MediaError::NeedsRebuild(format!(
                 "{kind}: hardware H.264 encode failed ({e}); rebuilding for software tier"
             )));
