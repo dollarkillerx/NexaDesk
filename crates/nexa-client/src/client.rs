@@ -747,7 +747,7 @@ impl Session {
             lock(&self.extra_streams).remove(&stream_id);
             lock(&self.stream_views).remove(&stream_id);
             lock(&self.stream_cursors).remove(&stream_id);
-            return Err("session is disconnected".into());
+            return Err("session is disconnected");
         }
         Ok(stream_id)
     }
