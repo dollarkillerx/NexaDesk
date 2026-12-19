@@ -476,6 +476,7 @@ fn run(
     let start = Instant::now();
     let mut frame_id: u32 = 0;
     let mut first = true;
+    let mut damage_gap = false;
     let mut buf = Vec::new();
     // The last picture, repeated on the app's schedule once the screen goes quiet
     // (`IDLE_REFRESH_AFTER`). The Windows hardware encoder can hold a frame back until the
@@ -524,6 +525,7 @@ fn run(
                 }
             }
             first = true;
+            damage_gap = false;
         }
         // Another display: a new capture and encoder, at the same stream setting.
         let wanted = ctl.display.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -543,6 +545,7 @@ fn run(
                     last = None;
                     drop((capturer, encoder));
                     first = true;
+                    damage_gap = false;
                     match stages(&*host, next_capture, next_encode) {
                         Ok(s) => {
                             (capturer, encoder) = s;
@@ -598,7 +601,7 @@ fn run(
             note = Some(n);
         }
         let mut repeat = false;
-        let frame = match capturer.next(frame_wait(capture.fps)) {
+        let mut frame = match capturer.next(frame_wait(capture.fps)) {
             Ok(CaptureEvent::Frame(f)) => {
                 last = Some(f.image.clone());
                 last_content = Instant::now();
@@ -682,6 +685,7 @@ fn run(
                     }
                 }
                 first = true;
+                damage_gap = false;
                 continue;
             }
             Err(e) => return Err(e.to_string()),
@@ -690,8 +694,14 @@ fn run(
             // The network loop is behind: skip this frame. Not a key frame next: the
             // encoder never saw this one, so the next refers only to frames the browser
             // has. A forced key frame, many times larger, only added to the backlog.
+            // Mark `damage_gap` so the next frame clears `dirty` for the encoder (after
+            // `refiner.on_new_frame` has already observed the raw capture damage).
+            damage_gap = true;
             stats.skipped += 1;
             continue;
+        }
+        if damage_gap {
+            frame.dirty.clear();
         }
         let bps = ctl.bitrate.swap(0, Relaxed);
         if bps != 0 {
@@ -707,6 +717,7 @@ fn run(
         stats.encode_time += encoding.elapsed();
         match encoded {
             Ok(_) => {
+                damage_gap = false;
                 first = false;
                 failures = 0;
                 stats.frames += 1;
@@ -748,13 +759,16 @@ fn run(
             }
             // The encoder skipped this frame on purpose (it was behind, as on a large
             // screen at 60 fps): nothing was produced and the next frame goes on as
-            // usual.
-            Err(MediaError::FrameDropped) => {}
+            // usual, but any skipped incremental damage requires a full upload next.
+            Err(MediaError::FrameDropped) => {
+                damage_gap = true;
+            }
             // A frame that failed, as the app's sessions treat it: the next one is a key
             // frame, and the Windows encoder goes on in software. The session ends only
             // if failures keep coming ("the hardware encoder stopped asking for
             // frames" ended browser sessions at once).
             Err(e) => {
+                damage_gap = true;
                 failures += 1;
                 stats.failures += 1;
                 if failures >= MAX_ENCODE_FAILURES {

@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use crate::{
     CaptureConfig, CaptureEvent, CapturedFrame, Capturer, CursorImage, CursorSample, CursorSource,
-    DisplayMode, MediaError, NativeImage, Rect, Result,
+    DisplayMode, MediaError, NativeImage, Rect, Result, advance_capture_grid,
     fanout::{Fanout, Feed, Source, Update},
-    frame::{BgraFrame, FrameBuf, FramePool, GpuSurfaceOps},
+    frame::{BgraFrame, FrameBuf, FramePool, GpuSurfaceOps, next_content_epoch},
 };
 
 use super::broker::{SessionBroker, StreamBackend, StreamTarget};
@@ -35,16 +35,35 @@ pub struct SharedCursor {
 }
 
 /// Thread-safe cursor state updated by PipeWire `SPA_META_Cursor` metadata.
+///
+/// Per-display hubs mirror updates to the global host cursor hub (used by
+/// `LinuxCursorSource` for remote-cursor mode) while keeping each display's local
+/// software-blended cursor state isolated so coordinates never bleed across monitors.
 #[derive(Clone, Default)]
 pub struct CursorHub {
     inner: Arc<Mutex<SharedCursor>>,
+    mirror: Option<Arc<Mutex<SharedCursor>>>,
 }
 
 impl CursorHub {
+    pub fn with_mirror(global: &CursorHub) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SharedCursor::default())),
+            mirror: Some(Arc::clone(&global.inner)),
+        }
+    }
+
     pub fn update_position(&self, x: f64, y: f64, visible: bool) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.position = Some((x, y));
-        g.visible = visible;
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.position = Some((x, y));
+            g.visible = visible;
+        }
+        if let Some(ref m) = self.mirror {
+            let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+            g.position = Some((x, y));
+            g.visible = visible;
+        }
     }
 
     pub fn update_image(&self, img: CursorImage) {
@@ -55,9 +74,17 @@ impl CursorHub {
         img.hot_y.to_bits().hash(&mut h);
         img.rgba.hash(&mut h);
         let id = h.finish().max(1);
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.image = Some(Arc::new(img));
-        g.image_id = id;
+        let arc = Arc::new(img);
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.image = Some(Arc::clone(&arc));
+            g.image_id = id;
+        }
+        if let Some(ref m) = self.mirror {
+            let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+            g.image = Some(arc);
+            g.image_id = id;
+        }
     }
 
     pub fn snapshot(&self) -> SharedCursor {
@@ -114,7 +141,6 @@ pub(crate) struct CapturedPicture {
     pub(crate) surface: PictureSurface,
     pub(crate) captured_at: Instant,
     pub(crate) dirty: Vec<Rect>,
-    pub(crate) cursor: SharedCursor,
 }
 
 enum PwControl {
@@ -261,6 +287,9 @@ type PwCtrlSlot = Arc<Mutex<Option<pipewire::channel::Sender<PwControl>>>>;
 pub struct LinuxCaptureHub {
     broker: Arc<dyn SessionBroker>,
     cursor: CursorHub,
+    /// Per-display cursor hubs so software cursor blending uses each display's live
+    /// coordinates without cross-monitor contamination.
+    display_cursors: Mutex<std::collections::HashMap<u32, CursorHub>>,
     /// Latest PipeWire control sender per `display_id` for live virtual-monitor resize.
     controls: Mutex<std::collections::HashMap<u32, PwCtrlSlot>>,
 }
@@ -270,6 +299,7 @@ impl LinuxCaptureHub {
         Arc::new(Self {
             broker,
             cursor: CursorHub::default(),
+            display_cursors: Mutex::new(std::collections::HashMap::new()),
             controls: Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -280,7 +310,16 @@ impl LinuxCaptureHub {
 
     pub fn open_capturer(&self, config: CaptureConfig) -> Result<Box<dyn Capturer>> {
         let target = self.broker.ensure_stream(config.display)?;
-        let cursor = self.cursor.clone();
+        let display_cursor = {
+            let mut map = self
+                .display_cursors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.entry(config.display)
+                .or_insert_with(|| CursorHub::with_mirror(&self.cursor))
+                .clone()
+        };
+        let source_cursor = display_cursor.clone();
         let ctrl_slot = {
             let mut map = self.controls.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(
@@ -290,7 +329,7 @@ impl LinuxCaptureHub {
         };
         let is_virtual = target.connector == "__virtual__";
         let feed = PW_FANOUT.subscribe(config.display, || {
-            PwSource::open(target.clone(), cursor, ctrl_slot)
+            PwSource::open(target.clone(), source_cursor, ctrl_slot)
         })?;
         if is_virtual {
             // Once PipeWire negotiates the RecordVirtual format, give Mutter a brief moment
@@ -304,11 +343,13 @@ impl LinuxCaptureHub {
         Ok(Box::new(LinuxCapturer {
             feed,
             config,
+            cursor_hub: display_cursor,
             interval,
             next_at: Instant::now(),
             last_size: init_size,
             last_seq: 0,
             last_cursor_rect: None,
+            last_cursor_state: None,
         }))
     }
 
@@ -358,6 +399,10 @@ impl LinuxCaptureHub {
 pub struct LinuxCapturer {
     feed: Feed<PwSource>,
     config: CaptureConfig,
+    /// Per-display live cursor state (used when `config.show_cursor` is true so
+    /// pointer-only updates always blend the latest cursor rather than the stale
+    /// snapshot from the last desktop picture).
+    cursor_hub: CursorHub,
     /// Target frame interval enforced on a fixed grid (updated in place by `set_fps`).
     interval: Duration,
     next_at: Instant,
@@ -366,6 +411,9 @@ pub struct LinuxCapturer {
     last_seq: u64,
     /// Per-Feed last software-blended cursor rectangle (for erasing old cursor on move).
     last_cursor_rect: Option<Rect>,
+    /// Last blended cursor identity `(rect, image_id, visible)` for deduping unchanged
+    /// pointer-only notifications.
+    last_cursor_state: Option<(Option<Rect>, u64, bool)>,
 }
 
 /// Computes the clamped cursor rectangle on a `frame_w × frame_h` surface.
@@ -437,20 +485,6 @@ fn compute_dirty_rects(
     Some(rects)
 }
 
-/// Advances the fixed capture pacing grid after returning a real frame, allowing one
-/// frame of burst credit after an idle gap (`> 2 * interval`) so a click's initial
-/// small repaint and its immediate content frame both pass without sleeping while
-/// keeping sustained frame rate capped at `1 / interval`.
-fn advance_capture_grid(next_at: Instant, wake: Instant, interval: Duration) -> Instant {
-    if wake > next_at + interval * 2 {
-        wake
-    } else if wake > next_at + interval {
-        wake + interval
-    } else {
-        next_at + interval
-    }
-}
-
 impl Capturer for LinuxCapturer {
     fn next(&mut self, timeout: Duration) -> Result<CaptureEvent> {
         // Respect target FPS cap (e.g. 30 fps on 1440p or in-place EncodeBudget throttles)
@@ -480,6 +514,7 @@ impl Capturer for LinuxCapturer {
             self.last_size = sz;
             self.last_seq = 0;
             self.last_cursor_rect = None;
+            self.last_cursor_state = None;
             return Ok(CaptureEvent::ModeChanged(DisplayMode {
                 width: sz.0,
                 height: sz.1,
@@ -488,14 +523,24 @@ impl Capturer for LinuxCapturer {
         }
         self.last_size = sz;
 
-        let cur_cursor_rect = if self.config.show_cursor
-            && pic.cursor.visible
-            && let (Some((cx, cy)), Some(img)) = (pic.cursor.position, &pic.cursor.image)
+        let cursor = self.config.show_cursor.then(|| self.cursor_hub.snapshot());
+        let cur_cursor_rect = if let Some(ref c) = cursor
+            && c.visible
+            && let (Some((cx, cy)), Some(img)) = (c.position, &c.image)
         {
             cursor_rect(cx, cy, img, sz.0, sz.1)
         } else {
             None
         };
+        let cur_cursor_state = cursor
+            .as_ref()
+            .map(|c| (cur_cursor_rect, c.image_id, c.visible));
+
+        // On pointer-only updates (`pic.seq == self.last_seq`), skip blending and encoding
+        // when the clipped cursor rect, visibility, and shape did not actually change.
+        if pic.seq == self.last_seq && cur_cursor_state == self.last_cursor_state {
+            return Ok(CaptureEvent::Idle);
+        }
 
         let Some(dirty) = compute_dirty_rects(
             self.last_seq,
@@ -509,17 +554,23 @@ impl Capturer for LinuxCapturer {
         };
         self.last_seq = pic.seq;
         self.last_cursor_rect = cur_cursor_rect;
+        self.last_cursor_state = cur_cursor_state;
 
-        let image = if self.config.show_cursor
-            && pic.cursor.visible
-            && let (Some((cx, cy)), Some(img)) = (pic.cursor.position, &pic.cursor.image)
+        let image = if let Some(ref c) = cursor
+            && c.visible
+            && let (Some((cx, cy)), Some(img)) = (c.position, &c.image)
         {
-            let base = match &pic.surface {
-                PictureSurface::Bgra(b) => Arc::clone(b),
-                PictureSurface::Gpu(g) => g.readback_bgra()?,
+            let mut blended = match &pic.surface {
+                PictureSurface::Bgra(b) => (**b).clone(),
+                PictureSurface::Gpu(g) => {
+                    let read = g.readback_bgra()?;
+                    Arc::try_unwrap(read).unwrap_or_else(|arc| (*arc).clone())
+                }
             };
-            let mut blended = (*base).clone();
             blend_cursor_bgra(&mut blended, cx, cy, img);
+            // Every cursor-blended frame carries its own unique process-wide epoch so
+            // encoders never mistake a moved cursor for the previous base picture.
+            blended.content_epoch = next_content_epoch();
             NativeImage::Bgra(Arc::new(blended))
         } else {
             match &pic.surface {
@@ -529,7 +580,7 @@ impl Capturer for LinuxCapturer {
         };
 
         // Advance the pacing grid only when a real frame is returned (never on
-        // hidden-cursor pointer updates that return `Idle`).
+        // hidden-cursor or unchanged pointer updates that return `Idle`).
         self.next_at = advance_capture_grid(self.next_at, Instant::now(), self.interval);
 
         Ok(CaptureEvent::Frame(CapturedFrame {
@@ -749,7 +800,6 @@ fn run_video_loop(
         return;
     };
 
-    let epoch = Arc::new(AtomicU64::new(1));
     let pic_seq = Arc::new(AtomicU64::new(1));
     let frame_pool = FramePool::default();
     let fmt_state = Arc::new(Mutex::new(NegotiatedFormat::default()));
@@ -1094,6 +1144,7 @@ fn run_video_loop(
                         eprintln!(
                             "[nexa-media/pipewire] NVIDIA DMA-BUF missing SPA_META_SyncTimeline; locking and renegotiating stream to FramePool MemFd"
                         );
+                        pic_seq.fetch_add(1, Relaxed);
                         dmabuf_locked_proc.store(true, Relaxed);
                         renegotiate_stream_to_memfd(stream);
                         return;
@@ -1107,7 +1158,7 @@ fn run_video_loop(
                         }
                         // DRM_FORMAT_XRGB8888 ('XR24') / DRM_FORMAT_XBGR8888 ('XB24')
                         let fourcc: u32 = if fmt.2 { 0x3432_4258 } else { 0x3432_5258 };
-                        let content_epoch = epoch.fetch_add(1, Relaxed);
+                        let content_epoch = next_content_epoch();
                         match importer.import_in_callback(
                             d0.fd as i32,
                             fourcc,
@@ -1126,7 +1177,6 @@ fn run_video_loop(
                                     surface: PictureSurface::Gpu(gpu_surf),
                                     captured_at,
                                     dirty: Vec::new(), // Drop dirty-row partial upload on GPU zero-copy path
-                                    cursor: cursor_hub.snapshot(),
                                 };
                                 let _ = tx.try_send(PwEvent::Picture(pic));
                                 return;
@@ -1135,6 +1185,7 @@ fn run_video_loop(
                                 eprintln!(
                                     "[nexa-media/pipewire] EGL-CUDA DMA-BUF import failed ({e}); locking and renegotiating stream to FramePool MemFd"
                                 );
+                                pic_seq.fetch_add(1, Relaxed);
                                 dmabuf_locked_proc.store(true, Relaxed);
                                 renegotiate_stream_to_memfd(stream);
                                 return;
@@ -1144,6 +1195,8 @@ fn run_video_loop(
                 }
                 // In-flight DMA-BUF arrived while locked off / renegotiating back to MemFd:
                 // signal release timeline if present and drop cleanly (never mmap/read DmaBuf).
+                // Bump `pic_seq` so the next delivered frame cannot inherit stale partial damage.
+                pic_seq.fetch_add(1, Relaxed);
                 if let (Some((tl, tl_ptr)), Some(importer)) = (timeline, egl_cuda.as_ref()) {
                     unsafe {
                         (*tl_ptr).flags &= !libspa::sys::SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE;
@@ -1209,7 +1262,7 @@ fn run_video_loop(
                 && stride >= fmt.0.saturating_mul(4)
                 && data.len() >= needed
             {
-                let content_epoch = epoch.fetch_add(1, Relaxed);
+                let content_epoch = next_content_epoch();
                 // Increment `seq` before `try_send` so a dropped frame leaves a gap
                 // (`pic.seq > last_seq + 1`), forcing full-frame upload on the next frame.
                 let seq = pic_seq.fetch_add(1, Relaxed);
@@ -1224,9 +1277,12 @@ fn run_video_loop(
                     })),
                     captured_at,
                     dirty,
-                    cursor: cursor_hub.snapshot(),
                 };
                 let _ = tx.try_send(PwEvent::Picture(pic));
+            } else {
+                // Non-empty PipeWire buffer could not be mapped/copied: bump `pic_seq` so
+                // the next delivered picture falls back to full-frame damage.
+                pic_seq.fetch_add(1, Relaxed);
             }
         })
         .register()
@@ -1700,5 +1756,22 @@ mod tests {
             (29.0..=31.0).contains(&fps),
             "sustained 60 Hz source capped at 30 fps delivered {fps:.2} fps"
         );
+    }
+
+    #[test]
+    fn per_display_cursor_hub_isolates_displays_and_mirrors_global() {
+        let global = CursorHub::default();
+        let disp_a = CursorHub::with_mirror(&global);
+        let disp_b = CursorHub::with_mirror(&global);
+
+        disp_a.update_position(120.0, 240.0, true);
+        assert_eq!(disp_a.snapshot().position, Some((120.0, 240.0)));
+        assert_eq!(disp_b.snapshot().position, None);
+        assert_eq!(global.snapshot().position, Some((120.0, 240.0)));
+
+        disp_b.update_position(50.0, 60.0, true);
+        assert_eq!(disp_a.snapshot().position, Some((120.0, 240.0)));
+        assert_eq!(disp_b.snapshot().position, Some((50.0, 60.0)));
+        assert_eq!(global.snapshot().position, Some((50.0, 60.0)));
     }
 }
