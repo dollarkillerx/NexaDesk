@@ -112,6 +112,7 @@ const INJECT_TICK: Duration = Duration::from_millis(100);
 struct PointerState {
     last_seq: Option<u16>,
     was_relative: bool,
+    last_display: u8,
     x: i32,
     y: i32,
     wheel_h: i32,
@@ -142,12 +143,17 @@ impl PointerState {
             if dx != 0 || dy != 0 {
                 sink.move_relative(dx, dy);
             }
-        } else if (!self.have_position || self.was_relative || p.x != self.x || p.y != self.y)
+        } else if (!self.have_position
+            || self.was_relative
+            || p.display != self.last_display
+            || p.x != self.x
+            || p.y != self.y)
             && let Some((x, y)) = map.to_points(u32::from(p.display), p.x, p.y)
         {
             sink.move_absolute(x, y);
         }
         self.was_relative = p.relative;
+        self.last_display = p.display;
         self.have_position = true;
         self.x = p.x;
         self.y = p.y;
@@ -210,7 +216,13 @@ fn dispatch(
                 crate::typing::key_down(Instant::now());
             }
         }
-        InjectEvent::Input(InputBody::Button(b)) => state.button(&b, map, sink, now),
+        InjectEvent::Input(InputBody::Button(b)) => {
+            let down = b.down;
+            state.button(&b, map, sink, now);
+            if down {
+                crate::typing::button_down(Instant::now());
+            }
+        }
         InjectEvent::Input(InputBody::Text(TextInput { utf8 })) => sink.text(&utf8),
         InjectEvent::Input(InputBody::InputSource(s)) => sink.input_source(&s),
         InjectEvent::Input(InputBody::System(r)) => {

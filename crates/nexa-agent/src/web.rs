@@ -111,6 +111,26 @@ impl WebHost for AgentWeb {
         self.platform.encoder(config)
     }
 
+    fn encoder_for(
+        &self,
+        config: EncoderConfig,
+        force_software: bool,
+    ) -> nexa_media::Result<Box<dyn Encoder>> {
+        self.platform.encoder_for(config, force_software)
+    }
+
+    fn sw_profile(&self) -> Option<nexa_media::sw_probe::SwEncodeProfile> {
+        self.platform.sw_profile()
+    }
+
+    fn hardware_encoder_active(&self) -> bool {
+        self.platform.hardware_encoder_active()
+    }
+
+    fn encode_budget(&self) -> Option<Arc<nexa_session::budget::EncodeBudget>> {
+        self.shared.upgrade().map(|s| s.env.budget.clone())
+    }
+
     fn supports_hevc(&self) -> bool {
         self.shared.upgrade().is_some_and(|s| {
             s.host
@@ -230,6 +250,7 @@ impl WebHost for AgentWeb {
     }
 
     fn event(&self, event: WebEvent) {
+        let is_session_ended = matches!(event, WebEvent::SessionEnded { .. });
         let event = match event {
             WebEvent::SessionStarted {
                 id,
@@ -274,6 +295,12 @@ impl WebHost for AgentWeb {
         self.ui.event(event);
         if let Some(s) = self.shared.upgrade() {
             s.report_code();
+            if is_session_ended && s.env.display_resize.can_restore_idle() {
+                let env = s.env.clone();
+                std::thread::spawn(move || {
+                    let _ = env.display_resize.restore_if_idle(&env.platform);
+                });
+            }
         }
     }
 }
@@ -356,11 +383,14 @@ mod tests {
     fn a_display_reaches_the_browser_with_its_place_on_the_desktop() {
         let s = ScreenInfo {
             display_id: 5,
+            uid: 5,
             origin_points: (1512.0, -200.0),
             size_points: (1920.0, 1080.0),
             size_pixels: (3840, 2160),
             refresh_hz: 60,
             name: "DELL U2720Q".into(),
+            resizable: false,
+            scale_x100: 200,
         };
         assert_eq!(
             web_screen(&s),

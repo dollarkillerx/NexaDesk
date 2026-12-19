@@ -148,6 +148,7 @@ async fn host(p: Permissions) -> Host {
                 downloads: dir.path().join("Downloads/NexaDesk"),
                 limits: Default::default(),
             },
+            display_resize: Default::default(),
         },
         identity,
         store,

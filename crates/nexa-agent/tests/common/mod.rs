@@ -64,6 +64,7 @@ pub fn caps() -> Caps {
         rfi: false,
         ltr: true,
         max_fps: 120,
+        max_streams: nexa_wire::control::DEFAULT_MAX_STREAMS,
     }
 }
 
@@ -511,11 +512,14 @@ impl Platform for FakePlatform {
     fn screen(&self) -> Result<ScreenInfo, String> {
         Ok(ScreenInfo {
             display_id: 1,
+            uid: 0,
             origin_points: (0.0, 0.0),
             size_points: (960.0, 540.0),
             size_pixels: *lock(&self.state.pixels),
             refresh_hz: 60,
             name: "fake".into(),
+            resizable: false,
+            scale_x100: 200,
         })
     }
     fn capturer(&self, _: CaptureConfig) -> nexa_media::Result<Box<dyn Capturer>> {
@@ -733,6 +737,7 @@ async fn host_built(
                 downloads: dir.path().join("Downloads/NexaDesk"),
                 limits: Default::default(),
             },
+            display_resize: Default::default(),
         },
         identity,
         store,

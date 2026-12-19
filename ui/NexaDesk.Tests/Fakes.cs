@@ -62,6 +62,9 @@ public sealed class FakeSession(ulong tag) : ISession
         return (t, 0);
     }
     public List<(nint, uint, uint, float)> Attached { get; } = new();
+    public List<(uint Display, ulong DisplayUid, uint W, uint H, uint StreamId)> OpenedStreams { get; } = new();
+    public List<uint> ClosedStreams { get; } = new();
+    uint _nextStreamId = 1;
     public int SetInputResult { get; set; }
     public int CloseCount { get; private set; }
 
@@ -73,6 +76,19 @@ public sealed class FakeSession(ulong tag) : ISession
 
     public int ResizeView(uint widthPx, uint heightPx, float scale) => 0;
     public int DetachView() => 0;
+
+    public (uint StreamId, int Status) OpenStream(uint display, ulong displayUid, uint widthPx, uint heightPx)
+    {
+        var sid = _nextStreamId++;
+        OpenedStreams.Add((display, displayUid, widthPx, heightPx, sid));
+        return (sid, 0);
+    }
+
+    public int CloseStream(uint streamId)
+    {
+        ClosedStreams.Add(streamId);
+        return 0;
+    }
 
     public int SetInputActive(bool active)
     {

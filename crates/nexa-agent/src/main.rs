@@ -313,6 +313,8 @@ const USAGE: &str = "usage: nexa-agent --listen <ip:port> [--name <device name>]
                  [--signal <wss://server[:port]>] [--signal-ca <pem>] [--paired-only] [--relay-only]\n\
                  [--downloads <dir>] [--no-lan-discovery] [--web <ip:port>] [--web-udp-range <start>-<end>]\n\
                  [--allow-agents] [--virtual-monitor] [--allow-public-bind]\n\
+                 [--sw-max-resolution <WxH[@FPS]|720p|1080p|1440p|4k>]\n\
+                 [--allow-display-resize virtual|all|never] [--resizable-display <name>] [--allow-dpi-sync]\n\
   --listen    UDP address to listen on; use a LAN or Tailscale address, or 127.0.0.1\n\
   --name      name shown to viewers (default: this host's name)\n\
   --data-dir  where pairings.json, host-password and agent.sock live\n\
@@ -337,6 +339,13 @@ const USAGE: &str = "usage: nexa-agent --listen <ip:port> [--name <device name>]
               and shown as an AI. Off by default; the app sets it from its own setting.\n\
   --virtual-monitor  (Linux) create a Mutter RecordVirtual monitor instead of capturing an existing monitor\n\
   --allow-public-bind  permit --consent unattended to bind a wildcard (0.0.0.0/[::]) or public IP\n\
+  --sw-max-resolution  override the probed software-encoder ceiling (e.g. 1440p, 2560x1440@30, 4k;\n\
+                       also configurable via NEXA_SW_MAX_RES)\n\
+  --allow-display-resize  policy for Follow window OS resolution matching: virtual (default),\n\
+                          all, or never\n\
+  --resizable-display  extra display name explicitly allowed for Follow window (repeatable)\n\
+  --allow-dpi-sync     target physical viewer pixels on HiDPI displays instead of logical 1:1\n\
+                       (on Linux Mutter applies temporary OS scale; Windows keeps current OS DPI)\n\
 \n\
        nexa-agent set-password [--data-dir <dir>]    read a fixed password from stdin and keep it\n\
        nexa-agent clear-password [--data-dir <dir>]  forget the fixed password\n\
@@ -369,6 +378,10 @@ struct Args {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     virtual_monitor: bool,
     allow_public_bind: bool,
+    sw_max_resolution: Option<String>,
+    display_resize_policy: nexa_agent::DisplayResizePolicy,
+    resizable_displays: Vec<String>,
+    allow_dpi_sync: bool,
 }
 
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
@@ -387,6 +400,10 @@ fn parse_args() -> Result<Args, String> {
     let mut allow_agents = false;
     let mut virtual_monitor = false;
     let mut allow_public_bind = false;
+    let mut sw_max_resolution = None;
+    let mut display_resize_policy = nexa_agent::DisplayResizePolicy::Virtual;
+    let mut resizable_displays = Vec::new();
+    let mut allow_dpi_sync = false;
     let mut downloads = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -418,6 +435,19 @@ fn parse_args() -> Result<Args, String> {
             "--allow-agents" => allow_agents = true,
             "--virtual-monitor" => virtual_monitor = true,
             "--allow-public-bind" => allow_public_bind = true,
+            "--sw-max-resolution" => {
+                let raw = value()?;
+                nexa_media::sw_probe::parse_sw_res_override(&raw)
+                    .map_err(|e| format!("--sw-max-resolution: {e}\n{USAGE}"))?;
+                sw_max_resolution = Some(raw);
+            }
+            "--allow-display-resize" => {
+                let raw = value()?;
+                display_resize_policy = nexa_agent::DisplayResizePolicy::parse(&raw)
+                    .map_err(|e| format!("{e}\n{USAGE}"))?;
+            }
+            "--resizable-display" => resizable_displays.push(value()?),
+            "--allow-dpi-sync" => allow_dpi_sync = true,
             "--relay-only" => relay_only = true,
             "--no-lan-discovery" => lan_discovery = false,
             "--web" => {
@@ -475,6 +505,10 @@ fn parse_args() -> Result<Args, String> {
         allow_agents,
         virtual_monitor,
         allow_public_bind,
+        sw_max_resolution,
+        display_resize_policy,
+        resizable_displays,
+        allow_dpi_sync,
     })
 }
 
@@ -606,6 +640,10 @@ fn run() -> Result<(), String> {
     use terminal::{Command, TerminalUi};
 
     let args = parse_args()?;
+    if let Some(ref raw) = args.sw_max_resolution {
+        nexa_media::sw_probe::set_cli_override(raw)
+            .map_err(|e| format!("--sw-max-resolution: {e}"))?;
+    }
     #[cfg(target_os = "linux")]
     os::set_runtime_context(
         args.virtual_monitor,
@@ -741,6 +779,12 @@ fn run() -> Result<(), String> {
         password,
         code_asks: args.consent == ConsentMode::Unattended,
         allow_terminal: args.consent != ConsentMode::Unattended,
+        display_resize: nexa_agent::DisplayResizeConfig {
+            policy: args.display_resize_policy,
+            extra_resizable: args.resizable_displays,
+            allow_dpi_sync: args.allow_dpi_sync,
+            restore_dir: Some(args.data_dir.clone()),
+        },
     };
     let platform = os::platform()?;
     // Held until exit: dropping it removes the socket.

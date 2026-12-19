@@ -22,12 +22,12 @@ use windows::{
         },
         Media::MediaFoundation::{
             CLSID_MSH264DecoderMFT, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer,
-            IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform,
-            MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-            MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-            MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION, MFCreateDXGIDeviceManager,
-            MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-            MFSTARTUP_LITE, MFStartup, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+            IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
+            IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+            MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+            MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION,
+            MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+            MFMediaType_Video, MFSTARTUP_LITE, MFStartup, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
             MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
             MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoArea,
             MFVideoFormat_H264, MFVideoFormat_NV12,
@@ -40,7 +40,10 @@ use windows::{
     core::Interface,
 };
 
-use super::gpu::{GpuFrame, GpuTexture, Kind, texture, viewer_device};
+use super::{
+    encoder::com_refcount,
+    gpu::{GpuFrame, GpuTexture, Kind, texture, viewer_device},
+};
 use crate::{CpuFrame, DecodedFrame, Decoder, FrameMeta, MediaError, NativeImage, Result, diag};
 
 fn os(what: &'static str) -> impl FnOnce(windows::core::Error) -> MediaError {
@@ -64,7 +67,7 @@ struct Gpu {
 
 /// One decoded picture, on the GPU or in memory.
 enum Picture {
-    Cpu(CpuFrame),
+    Cpu(Arc<CpuFrame>),
     Gpu(GpuFrame),
 }
 
@@ -87,6 +90,13 @@ pub struct MfDecoder {
     shown: (u32, u32),
     provides_samples: bool,
     out_size: u32,
+    /// Reusable caller-provided output sample when `!provides_samples` (cleared on
+    /// format change in `choose_output`).
+    out_sample: Option<(IMFSample, IMFMediaBuffer)>,
+    /// Reusable CPU NV12 frame buffers (avoids per-frame 3–5.5 MB heap allocations on
+    /// software decode).
+    cpu_pool: [Option<Arc<CpuFrame>>; 3],
+    cpu_slot: usize,
     sample_time: i64,
 }
 
@@ -186,6 +196,9 @@ impl MfDecoder {
                 shown: (0, 0),
                 provides_samples: false,
                 out_size: 0,
+                out_sample: None,
+                cpu_pool: [None, None, None],
+                cpu_slot: 0,
                 sample_time: 0,
             };
             this.choose_output()?;
@@ -226,6 +239,8 @@ impl MfDecoder {
                 .map_err(os("GetOutputStreamInfo"))?;
             self.provides_samples = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
             self.out_size = info.cbSize.max(self.coded.0 * self.coded.1 * 3 / 2).max(1);
+            // Output stream size/format changed: discard any previously cached output sample.
+            self.out_sample = None;
             Ok(())
         }
     }
@@ -317,11 +332,23 @@ impl MfDecoder {
                 let provided = if self.provides_samples {
                     None
                 } else {
-                    let buffer =
-                        MFCreateMemoryBuffer(self.out_size).map_err(os("MFCreateMemoryBuffer"))?;
-                    let sample = MFCreateSample().map_err(os("MFCreateSample"))?;
-                    sample.AddBuffer(&buffer).map_err(os("AddBuffer"))?;
-                    Some(sample)
+                    // Reuse the cached output sample only when neither the sample nor its
+                    // backing buffer has any external COM reference from the MFT.
+                    let reusable = self
+                        .out_sample
+                        .as_ref()
+                        .is_some_and(|(s, b)| com_refcount(s) == 1 && com_refcount(b) == 2);
+                    if !reusable {
+                        let buffer = MFCreateMemoryBuffer(self.out_size)
+                            .map_err(os("MFCreateMemoryBuffer"))?;
+                        let sample = MFCreateSample().map_err(os("MFCreateSample"))?;
+                        sample.AddBuffer(&buffer).map_err(os("AddBuffer"))?;
+                        self.out_sample = Some((sample, buffer));
+                    }
+                    let (sample, buffer) = self.out_sample.as_ref().expect("populated above");
+                    let _ = sample.DeleteAllItems();
+                    buffer.SetCurrentLength(0).map_err(os("SetCurrentLength"))?;
+                    Some(sample.clone())
                 };
                 let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
@@ -358,8 +385,9 @@ impl MfDecoder {
         Ok(None)
     }
 
-    /// The picture in `sample`, without the coded size's padding.
-    fn read(&self, sample: &IMFSample) -> Result<CpuFrame> {
+    /// The picture in `sample`, without the coded size's padding, written into a pooled
+    /// `Arc<CpuFrame>` to avoid per-frame allocations on the CPU decode path.
+    fn read(&mut self, sample: &IMFSample) -> Result<Arc<CpuFrame>> {
         let (cw, ch) = self.coded;
         let (w, h) = (self.shown.0 & !1, self.shown.1 & !1);
         if w == 0 || h == 0 || cw < w || ch < h {
@@ -367,18 +395,35 @@ impl MfDecoder {
                 "decoder output {cw}x{ch}, picture {w}x{h}"
             )));
         }
+        let mut pooled = self
+            .cpu_pool
+            .iter_mut()
+            .find_map(|slot| {
+                if slot.as_mut().and_then(Arc::get_mut).is_some() {
+                    slot.take()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                Arc::new(CpuFrame {
+                    width: 0,
+                    height: 0,
+                    y: Vec::new(),
+                    uv: Vec::new(),
+                })
+            });
+        let frame = Arc::get_mut(&mut pooled).expect("fresh or unshared pool entry");
+        frame.width = w;
+        frame.height = h;
+        frame.y.resize((w * h) as usize, 0);
+        frame.uv.resize((w * h / 2) as usize, 0);
         // SAFETY: the sample's buffer is locked for reading, rows are copied within its
         // pitch and plane offsets, and it is unlocked before returning.
         unsafe {
             let buffer = sample
                 .ConvertToContiguousBuffer()
                 .map_err(os("ConvertToContiguousBuffer"))?;
-            let mut frame = CpuFrame {
-                width: w,
-                height: h,
-                y: vec![0; (w * h) as usize],
-                uv: vec![0; (w * h / 2) as usize],
-            };
             let copy = |base: *const u8, pitch: usize, frame: &mut CpuFrame| {
                 let (w, h, ch) = (w as usize, h as usize, ch as usize);
                 for row in 0..h {
@@ -397,7 +442,7 @@ impl MfDecoder {
                 let mut pitch = 0i32;
                 two_d.Lock2D(&mut line0, &mut pitch).map_err(os("Lock2D"))?;
                 if pitch > 0 {
-                    copy(line0, pitch as usize, &mut frame);
+                    copy(line0, pitch as usize, frame);
                 }
                 let _ = two_d.Unlock2D();
                 if pitch <= 0 {
@@ -411,7 +456,7 @@ impl MfDecoder {
                     .map_err(os("Lock"))?;
                 let needed = cw as usize * ch as usize * 3 / 2;
                 if (len as usize) >= needed {
-                    copy(data, cw as usize, &mut frame);
+                    copy(data, cw as usize, frame);
                 }
                 let _ = buffer.Unlock();
                 if (len as usize) < needed {
@@ -420,8 +465,14 @@ impl MfDecoder {
                     )));
                 }
             }
-            Ok(frame)
         }
+        if let Some(empty) = self.cpu_pool.iter_mut().find(|slot| slot.is_none()) {
+            *empty = Some(Arc::clone(&pooled));
+        } else {
+            self.cpu_pool[self.cpu_slot] = Some(Arc::clone(&pooled));
+            self.cpu_slot = (self.cpu_slot + 1) % self.cpu_pool.len();
+        }
+        Ok(pooled)
     }
 }
 
@@ -517,7 +568,7 @@ impl Decoder for MfDecoder {
         let result = self.decode_one(au);
         self.note(&result, started.elapsed());
         let image = match result? {
-            Picture::Cpu(f) => NativeImage::Cpu(Arc::new(f)),
+            Picture::Cpu(f) => NativeImage::Cpu(f),
             Picture::Gpu(f) => NativeImage::Texture(f),
         };
         Ok(DecodedFrame { image, meta })

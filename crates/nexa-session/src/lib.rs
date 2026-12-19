@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod audio;
+pub mod budget;
 pub mod bulk;
 pub mod clip;
 pub mod cursor;
@@ -28,15 +29,28 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Spins for the last stretch, since OS sleeps overshoot by more than the pacing step.
+/// Linux `nanosleep` timer slack is typically < 100 µs, so a 250 µs spin tail avoids
+/// burning a full CPU core while keeping packet spacing tight; Windows/macOS keep a
+/// slightly wider lead for 1 ms timer granularity.
 pub(crate) fn wait_until(t: Instant) {
+    #[cfg(target_os = "linux")]
+    const SLEEP_THRESHOLD: Duration = Duration::from_micros(350);
+    #[cfg(target_os = "linux")]
+    const SPIN_LEAD: Duration = Duration::from_micros(250);
+
+    #[cfg(not(target_os = "linux"))]
+    const SLEEP_THRESHOLD: Duration = Duration::from_micros(1500);
+    #[cfg(not(target_os = "linux"))]
+    const SPIN_LEAD: Duration = Duration::from_millis(1);
+
     loop {
         let now = Instant::now();
         if now >= t {
             return;
         }
         let left = t - now;
-        if left > Duration::from_millis(2) {
-            std::thread::sleep(left - Duration::from_millis(1));
+        if left > SLEEP_THRESHOLD {
+            std::thread::sleep(left - SPIN_LEAD);
         } else {
             std::hint::spin_loop();
         }

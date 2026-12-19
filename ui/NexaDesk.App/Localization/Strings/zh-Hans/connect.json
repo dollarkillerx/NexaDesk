@@ -51,5 +51,7 @@
   "Connect.SavedPasswordFailed": "无法存进钥匙串：{0}",
   "Connect.SavedPasswordStale": "保存的密码已经不对了",
   "Connect.SavedPasswordStaleDetail": "{0} 的固定密码可能改过了。保存的密码已经删掉，请重新输入。",
-  "Connect.Reason": "原因：{0}"
+  "Connect.Reason": "原因：{0}",
+  "Connect.DismissError": "关闭",
+  "Connect.DismissAllErrors": "全部关闭"
 }

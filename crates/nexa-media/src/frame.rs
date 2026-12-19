@@ -5,7 +5,18 @@
 //! PipeWire, libspa, zbus, or NVENC FFI dependencies.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
+
+/// Process-wide monotonic content-epoch generator for Linux BGRA/GPU frames (base and
+/// cursor-blended alike) so encoders can safely use `content_epoch` as a unique pixel
+/// identity without collisions across PipeWire, `ext-image-copy-capture`, or cursor overlays.
+pub fn next_content_epoch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Relaxed)
+}
 
 /// Maximum number of reusable frame buffers retained per pool.
 const DEFAULT_POOL_CAPACITY: usize = 4;

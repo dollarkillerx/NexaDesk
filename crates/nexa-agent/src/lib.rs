@@ -27,7 +27,8 @@ use nexa_media::{
 use nexa_session::{clip::ClipPlatform, handshake::Consent, input::InputSink};
 use nexa_wire::control::Permissions;
 
-pub use agent::{Agent, AgentConfig, AgentError, FileSettings, start};
+pub use agent::{Agent, AgentConfig, AgentError, DisplayResizeConfig, FileSettings, start};
+pub use nexa_media::display_mode::{DisplayResizePolicy, DisplayRestoreJournal};
 pub use signal::{SignalSetup, SignalState, SignalStatus};
 pub use ui_host::{UiChain, UiHost, UiHostError, start_with_ui};
 
@@ -37,11 +38,49 @@ pub use ui_host::{UiChain, UiHost, UiHostError, start_with_ui};
 pub struct ScreenInfo {
     /// The platform's display id; `CaptureConfig::display`.
     pub display_id: u32,
+    /// Stable display identity derived from hardware topology (`0` = auto-assign from
+    /// `display_id` + `name` via [`disambiguate_display_uids`]).
+    pub uid: u64,
     pub origin_points: (f64, f64),
     pub size_points: (f64, f64),
     pub size_pixels: (u32, u32),
     pub refresh_hz: u32,
     pub name: String,
+    /// True when this display is an allowlisted virtual display (e.g. MttVDD / Mutter
+    /// `MetaVirtualMonitor`) safe for dynamic resolution matching.
+    pub resizable: bool,
+    /// Display logical scale factor × 100 (`0` or `100` = 1.0×, `200` = 2.0×).
+    pub scale_x100: u32,
+}
+
+/// Deterministic 64-bit FNV-1a hash for stable display UIDs (never returns `0`).
+pub fn stable_display_uid(key: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Ensures every entry in `displays` has a non-zero, strictly unique [`ScreenInfo::uid`].
+/// If a platform left `uid == 0` or two displays collide on the same UID, disambiguates
+/// deterministically using `display_id` and ordinal index.
+pub fn disambiguate_display_uids(displays: &mut [ScreenInfo]) {
+    let mut seen = std::collections::HashSet::with_capacity(displays.len());
+    for (idx, d) in displays.iter_mut().enumerate() {
+        if d.uid == 0 {
+            d.uid = stable_display_uid(&format!("id:{}:{}", d.display_id, d.name));
+        }
+        let mut salt = 0u32;
+        while !seen.insert(d.uid) {
+            salt = salt.wrapping_add(1);
+            d.uid = stable_display_uid(&format!(
+                "disambig:{}:{}:{}:{salt}",
+                d.uid, d.display_id, idx
+            ));
+        }
+    }
 }
 
 /// The real world, or a test's fake of it.
@@ -69,6 +108,26 @@ pub trait Platform: Send + Sync + 'static {
     }
     fn capturer(&self, config: CaptureConfig) -> nexa_media::Result<Box<dyn Capturer>>;
     fn encoder(&self, config: EncoderConfig) -> nexa_media::Result<Box<dyn Encoder>>;
+    /// Like [`Platform::encoder`], allowing a single stream to force software encoding
+    /// after a transient hardware failure without disabling hardware encoding globally.
+    fn encoder_for(
+        &self,
+        config: EncoderConfig,
+        force_software: bool,
+    ) -> nexa_media::Result<Box<dyn Encoder>> {
+        let _ = force_software;
+        self.encoder(config)
+    }
+    /// True when this host currently prefers a hardware video encoder. When false,
+    /// `Builder` enforces the probed [`Platform::sw_profile`] pixel-area and FPS limits.
+    fn hardware_encoder_active(&self) -> bool {
+        true
+    }
+    /// Probed software-encoder profile (Windows Media Foundation / Linux OpenH264), used
+    /// on software-only hosts and after runtime HW -> SW fallback rebuilds.
+    fn sw_profile(&self) -> Option<nexa_media::sw_probe::SwEncodeProfile> {
+        None
+    }
     /// Whether injected input would actually work (macOS: Accessibility is granted).
     fn input_available(&self) -> bool;
     /// Called once per session, on the inject thread, only if the session may inject.
@@ -89,6 +148,42 @@ pub trait Platform: Send + Sync + 'static {
     /// it looks, holds this for as long as it lasts.
     fn keep_display_awake(&self) -> Option<Box<dyn Send>> {
         None
+    }
+    /// Resizes a virtual display (within encoder edge caps `(max_w, max_h)` and optional
+    /// pixel-area ceiling `max_pixels`, where `0` means uncapped) to match a viewer's
+    /// `(req_w, req_h, scale_x100)`. `can_touch(uid)` MUST return `true` for every display
+    /// whose mode or virtual-desktop origin the reflow will modify. Returns all display
+    /// UIDs mutated (including reflowed neighbors; empty when no OS change was needed).
+    #[allow(clippy::too_many_arguments)]
+    fn resize_display(
+        &self,
+        _display_uid: u64,
+        _display_id: u32,
+        _req_w: u32,
+        _req_h: u32,
+        _scale_x100: u32,
+        _max_w: u32,
+        _max_h: u32,
+        _max_pixels: u64,
+        _allow_dpi_sync: bool,
+        _journal: Option<&DisplayRestoreJournal>,
+        _can_touch: &dyn Fn(u64) -> bool,
+    ) -> Result<Vec<u64>, String> {
+        Err("dynamic display resize is not supported on this host".into())
+    }
+    /// Restores any displays mutated via [`Platform::resize_display`] back to their
+    /// original pre-session geometry (replaying `journal` if present). When
+    /// `require_resizable` is true, only allowlisted virtual displays or names opted in
+    /// via `extra_resizable` are mutated; `can_touch` gates every live target by current
+    /// watcher ownership under the host-wide resize transaction lock.
+    fn restore_displays(
+        &self,
+        _journal: Option<&DisplayRestoreJournal>,
+        _require_resizable: bool,
+        _extra_resizable: &[String],
+        _can_touch: &dyn Fn(u64) -> bool,
+    ) -> Result<(), String> {
+        Ok(())
     }
 }
 

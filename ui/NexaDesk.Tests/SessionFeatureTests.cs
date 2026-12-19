@@ -4,6 +4,7 @@ using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Styling;
 using NexaDesk.Proto;
+using NexaDesk.Services;
 using NexaDesk.ViewModels;
 using NexaDesk.Views;
 using Xunit;
@@ -22,14 +23,15 @@ public class SessionFeatureTests
         new DisplayInfo(1, "Display 2", 2560, 1440),
     ];
 
-    static ConnectedEvent Connected(bool audio, IReadOnlyList<DisplayInfo>? displays = null) =>
+    static ConnectedEvent Connected(bool audio, IReadOnlyList<DisplayInfo>? displays = null, uint maxStreams = 1) =>
         new(4, Samples.HostKey, "工作室 Mac mini", new Permissions(true, true, true, Audio: audio), 2, false,
-            displays ?? TwoDisplays);
+            displays ?? TwoDisplays, maxStreams);
 
-    static (SessionViewModel vm, FakeSession s) Make(bool audio = true, IReadOnlyList<DisplayInfo>? displays = null)
+    static (SessionViewModel vm, FakeSession s) Make(bool audio = true, IReadOnlyList<DisplayInfo>? displays = null,
+        uint maxStreams = 1)
     {
         var s = new FakeSession(4);
-        return (new SessionViewModel(s, Connected(audio, displays), "192.168.1.20:47800", () => Samples.T0), s);
+        return (new SessionViewModel(s, Connected(audio, displays, maxStreams), "192.168.1.20:47800", () => Samples.T0), s);
     }
 
     // Same golden bytes as crates/nexa-client/src/proto.rs.
@@ -208,6 +210,171 @@ public class SessionFeatureTests
                 Assert.False(t2.FindControl<ComboBox>("DisplayPicker")!.IsVisible);
                 t2.Close();
             });
+    }
+
+    [Fact]
+    public void Multistream_opens_secondary_display_routes_input_and_handles_hotplug()
+    {
+        IReadOnlyList<DisplayInfo> displays =
+        [
+            new DisplayInfo(0, "Primary", 1920, 1080, Uid: 0x1111),
+            new DisplayInfo(1, "Secondary", 2560, 1440, Uid: 0x2222),
+        ];
+        // Legacy host (maxStreams=1) hides "New window".
+        var (legacy, _) = Make(displays: displays, maxStreams: 1);
+        Assert.False(legacy.CanOpenNewWindow);
+
+        var (vm, session) = Make(displays: displays, maxStreams: 4);
+        Assert.True(vm.CanOpenNewWindow);
+        SecondaryStreamViewModel? opened = null;
+        vm.SecondaryWindowRequested += sec => opened = sec;
+
+        vm.OpenDisplayInNewWindowCommand.Execute(null);
+        Assert.NotNull(opened);
+        Assert.Equal(1u, opened!.StreamId);
+        Assert.Equal((1u, 0x2222ul, 1280u, 720u, 1u), Assert.Single(session.OpenedStreams));
+
+        // Focusing the secondary window activates input capture and tags pointer events with streamId=1.
+        vm.OnStreamWindowActivated(opened.StreamId);
+        Assert.True(vm.InputActive);
+        vm.PointerMoved(300, 400, opened.StreamId);
+        vm.PointerButton(0, true, opened.StreamId);
+        Assert.Contains(new SessionCommand.PointerMove(300, 400, 1), session.Commands);
+        Assert.Contains(new SessionCommand.PointerButton(0, true, 1), session.Commands);
+
+        // StreamChanged for stream 1 updates the secondary window, leaving primary display untouched.
+        vm.OnEvent(new StreamChangedEvent(4, 2, StreamMode.Balanced, 2560, 1440, 60, Display: 1, StreamId: 1, DisplayUid: 0x2222));
+        Assert.Contains("2560×1440", opened.StreamText);
+        Assert.Equal(0u, vm.SelectedDisplay?.Id);
+
+        // Hotplug: DisplaysChanged updates list and StreamClosed closes secondary window without ending session.
+        var secClosed = false;
+        opened.Closed += () => secClosed = true;
+        vm.OnEvent(new DisplaysChangedEvent(4, [displays[0]]));
+        Assert.Single(vm.Displays);
+        Assert.False(vm.HasManyDisplays);
+        vm.OnEvent(new StreamClosedEvent(4, 1, "display unplugged"));
+        Assert.True(secClosed);
+        Assert.False(vm.IsEnded);
+        Assert.Equal(0, session.CloseCount);
+    }
+
+    [Fact]
+    public void Multistream_proto_events_decode_cleanly()
+    {
+        // Event { tag: 7, displays_changed (44): { displays (1): { id: 1, name: "DP-1", w: 2560, h: 1440, uid: 99 } } }
+        var dcBytes = new ProtoWriter()
+            .UInt64(20, 7)
+            .Message(44, w => w.Message(1, d => d.UInt32(1, 1).String(2, "DP-1").UInt32(3, 2560).UInt32(4, 1440).UInt64(5, 99)))
+            .ToArray();
+        var dc = Assert.IsType<DisplaysChangedEvent>(ClientCodec.DecodeEvent(dcBytes));
+        Assert.Equal(7ul, dc.Tag);
+        Assert.Equal([new DisplayInfo(1, "DP-1", 2560, 1440, 99)], dc.Displays);
+
+        // Event { tag: 7, stream_closed (45): { stream_id: 2, reason: "unplugged" } }
+        var scBytes = new ProtoWriter()
+            .UInt64(20, 7)
+            .Message(45, w => w.UInt32(1, 2).String(2, "unplugged"))
+            .ToArray();
+        var sc = Assert.IsType<StreamClosedEvent>(ClientCodec.DecodeEvent(scBytes));
+        Assert.Equal((7ul, 2u, "unplugged"), (sc.Tag, sc.StreamId, sc.Reason));
+    }
+
+    [Fact]
+    public void Follow_window_resolution_option_is_gated_persisted_and_restored_cleanly()
+    {
+        IReadOnlyList<DisplayInfo> mixed =
+        [
+            new DisplayInfo(0, "Virtual Display", 1920, 1080, Uid: 0xAA, Resizable: true, ScaleX100: 100),
+            new DisplayInfo(1, "DELL P2425D", 2560, 1440, Uid: 0xBB, Resizable: false, ScaleX100: 100),
+        ];
+        // View-only session must never offer "follow" in Resolutions.
+        var viewOnly = new SessionViewModel(
+            new FakeSession(5),
+            new ConnectedEvent(5, Samples.HostKey, "host", new Permissions(true, false, false), 1, false, mixed, 4),
+            "127.0.0.1:47800",
+            () => Samples.T0);
+        Assert.False(viewOnly.CanMatchDisplay);
+        Assert.DoesNotContain(viewOnly.Resolutions, r => r.Key == "follow");
+
+        var prefs = new MemoryViewerPrefs();
+        var session = new FakeSession(6);
+        var vm = new SessionViewModel(
+            session,
+            new ConnectedEvent(6, Samples.HostKey, "host", new Permissions(true, true, true), 1, false, mixed, 4),
+            "127.0.0.1:47800",
+            () => Samples.T0,
+            prefs);
+        Assert.True(vm.CanMatchDisplay);
+        Assert.Equal("auto", vm.Resolutions[0].Key);
+        Assert.Equal("follow", vm.Resolutions[^1].Key);
+        Assert.Equal("auto", vm.SelectedResolution.Key);
+
+        // Selecting "Follow window" sends Native + SetMatchDisplay(true) and persists "follow".
+        vm.SelectedResolution = vm.Resolutions.Single(r => r.Key == "follow");
+        Assert.True(vm.MatchDisplay);
+        Assert.Contains(new SessionCommand.SetResolution(SessionCommand.SetResolution.Native), session.Commands);
+        Assert.Contains(new SessionCommand.SetMatchDisplay(true, 0), session.Commands);
+        Assert.Equal("follow", prefs.Current.Resolution);
+
+        // Post-resize DisplaysChanged (and transient empty list) must keep "follow" selected.
+        vm.OnEvent(new DisplaysChangedEvent(6, [
+            new DisplayInfo(0, "Virtual Display", 2560, 1440, Uid: 0xAA, Resizable: true, ScaleX100: 100),
+            mixed[1],
+        ]));
+        vm.OnEvent(new DisplaysChangedEvent(6, []));
+        Assert.Equal("follow", vm.SelectedResolution.Key);
+        Assert.True(vm.MatchDisplay);
+
+        // Switching to the physical monitor hides "follow", sends SetMatchDisplay(false),
+        // falls back to "auto", and preserves saved "follow" preference.
+        session.Commands.Clear();
+        vm.SelectedDisplay = vm.Displays[1];
+        Assert.False(vm.CanMatchDisplay);
+        Assert.DoesNotContain(vm.Resolutions, r => r.Key == "follow");
+        Assert.Equal("auto", vm.SelectedResolution.Key);
+        Assert.False(vm.MatchDisplay);
+        Assert.Contains(new SessionCommand.SetMatchDisplay(false, 0), session.Commands);
+        Assert.Equal("follow", prefs.Current.Resolution);
+
+        // Switching back to the virtual monitor re-enables "follow".
+        session.Commands.Clear();
+        vm.SelectedDisplay = vm.Displays[0];
+        Assert.True(vm.CanMatchDisplay);
+        Assert.Equal("follow", vm.SelectedResolution.Key);
+        Assert.Contains(new SessionCommand.SetMatchDisplay(true, 0), session.Commands);
+
+        // Explicitly choosing "Auto" on the virtual display turns off match_display and saves "auto".
+        session.Commands.Clear();
+        vm.SelectedResolution = vm.Resolutions.Single(r => r.Key == "auto");
+        Assert.False(vm.MatchDisplay);
+        Assert.Contains(new SessionCommand.SetMatchDisplay(false, 0), session.Commands);
+        Assert.Contains(new SessionCommand.SetResolution(SessionCommand.SetResolution.FitView), session.Commands);
+        Assert.Equal("auto", prefs.Current.Resolution);
+
+        // A new session with saved "follow" restores it on resizable displays and falls back on non-resizable ones.
+        var savedFollow = new MemoryViewerPrefs(new ViewerPrefs("auto", "follow"));
+        var sFixed = new FakeSession(7);
+        var vmFixed = new SessionViewModel(
+            sFixed,
+            new ConnectedEvent(7, Samples.HostKey, "linux", new Permissions(true, true, true), 3, false, [mixed[1]], 1),
+            "127.0.0.1:47800",
+            () => Samples.T0,
+            savedFollow);
+        Assert.Equal("auto", vmFixed.SelectedResolution.Key);
+        Assert.Empty(sFixed.Commands);
+        Assert.Equal("follow", savedFollow.Current.Resolution);
+
+        var sVirt = new FakeSession(8);
+        var vmVirt = new SessionViewModel(
+            sVirt,
+            new ConnectedEvent(8, Samples.HostKey, "win", new Permissions(true, true, true), 1, false, [mixed[0]], 1),
+            "127.0.0.1:47800",
+            () => Samples.T0,
+            savedFollow);
+        Assert.Equal("follow", vmVirt.SelectedResolution.Key);
+        Assert.Contains(new SessionCommand.SetResolution(SessionCommand.SetResolution.Native), sVirt.Commands);
+        Assert.Contains(new SessionCommand.SetMatchDisplay(true, 0), sVirt.Commands);
     }
 
     [AvaloniaFact]

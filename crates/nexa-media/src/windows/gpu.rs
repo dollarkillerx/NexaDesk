@@ -239,6 +239,10 @@ pub(crate) struct GpuConverter {
     pool: Vec<(Arc<GpuTexture>, ID3D11VideoProcessorOutputView)>,
     next: usize,
     source: (u32, u32),
+    /// Reusable small CPU-readable staging texture and pixel buffer for cursor blending
+    /// so pointer movement never calls `CreateTexture2D` or allocates a Vec per frame.
+    cursor_staging: Option<(ID3D11Texture2D, u32, u32)>,
+    cursor_pixels: Vec<u8>,
 }
 
 impl GpuConverter {
@@ -375,6 +379,8 @@ impl GpuConverter {
                 pool,
                 next: 0,
                 source,
+                cursor_staging: None,
+                cursor_pixels: Vec::new(),
             })
         }
     }
@@ -443,21 +449,33 @@ impl GpuConverter {
             (left + image.width as i32).min(sw),
             (top + image.height as i32).min(sh),
         );
-        // SAFETY: a full copy of the desktop, then the cursor's box read through a small
-        // staging texture, blended and written back to the copy, all within bounds.
+        // Cursor lies completely outside this display: skip copying the desktop entirely
+        // and let `convert` read `self.desktop_view` directly.
+        if x0 >= x1 || y0 >= y1 {
+            return Ok(false);
+        }
+        let (bw, bh) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        let staging = match &self.cursor_staging {
+            Some((tex, tw, th)) if *tw >= bw && *th >= bh => tex.clone(),
+            prev => {
+                let (tw, th) = prev.as_ref().map_or((bw.max(64), bh.max(64)), |(_, w, h)| {
+                    ((*w).max(bw), (*h).max(bh))
+                });
+                let tex = texture(
+                    &self.device,
+                    tw,
+                    th,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Kind::Staging,
+                )?;
+                self.cursor_staging = Some((tex.clone(), tw, th));
+                tex
+            }
+        };
+        // SAFETY: a full copy of the desktop, then the cursor's box read through the
+        // cached staging texture, blended and written back to the copy, all within bounds.
         unsafe {
             self.context.CopyResource(&self.composed, &self.desktop);
-            if x0 >= x1 || y0 >= y1 {
-                return Ok(true);
-            }
-            let (bw, bh) = ((x1 - x0) as u32, (y1 - y0) as u32);
-            let staging = texture(
-                &self.device,
-                bw,
-                bh,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                Kind::Staging,
-            )?;
             let area = D3D11_BOX {
                 left: x0 as u32,
                 top: y0 as u32,
@@ -473,13 +491,14 @@ impl GpuConverter {
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(os("Map cursor"))?;
             let pitch = mapped.RowPitch as usize;
-            let mut pixels = vec![0u8; (bw * bh * 4) as usize];
+            let row_bytes = bw as usize * 4;
+            self.cursor_pixels.resize(row_bytes * bh as usize, 0);
             for r in 0..bh as usize {
                 let row = std::slice::from_raw_parts(
                     (mapped.pData as *const u8).add(r * pitch),
-                    bw as usize * 4,
+                    row_bytes,
                 );
-                pixels[r * bw as usize * 4..(r + 1) * bw as usize * 4].copy_from_slice(row);
+                self.cursor_pixels[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(row);
             }
             self.context.Unmap(&staging, 0);
             for cy in 0..bh {
@@ -492,9 +511,9 @@ impl GpuConverter {
                     }
                     let d = ((cy * bw + cx) * 4) as usize;
                     for (c, from) in [(0, 2), (1, 1), (2, 0)] {
-                        let under = u32::from(pixels[d + c]);
+                        let under = u32::from(self.cursor_pixels[d + c]);
                         let over = u32::from(image.rgba[s + from]);
-                        pixels[d + c] = ((over * a + under * (255 - a)) / 255) as u8;
+                        self.cursor_pixels[d + c] = ((over * a + under * (255 - a)) / 255) as u8;
                     }
                 }
             }
@@ -510,7 +529,7 @@ impl GpuConverter {
                 &self.composed,
                 0,
                 Some(&dest),
-                pixels.as_ptr().cast(),
+                self.cursor_pixels.as_ptr().cast(),
                 bw * 4,
                 0,
             );

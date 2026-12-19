@@ -236,6 +236,11 @@ impl CursorTracker {
         // press and goes on reporting it hidden while injected moves come in, so the
         // viewer shows it again as soon as its own pointer moves, and must know which
         // shape that is by then (an arrow now, an I-beam when it was hidden).
+        let cursor_display = sample
+            .position
+            .and_then(|(x, y)| geometry.points_to_stream(x, y))
+            .map(|(d, _, _)| d)
+            .unwrap_or(0);
         let state = match &self.current {
             Some(shape) => (shape.id, !sample.visible),
             None => (0, true),
@@ -244,6 +249,7 @@ impl CursorTracker {
             out.push(ControlBody::CursorSet(CursorSet {
                 id: state.0,
                 hidden: state.1,
+                display: cursor_display,
             }));
             self.stats.sets_sent += 1;
             self.told = Some(state);

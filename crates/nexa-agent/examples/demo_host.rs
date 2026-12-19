@@ -308,11 +308,14 @@ mod demo {
     fn info(d: &Display) -> ScreenInfo {
         ScreenInfo {
             display_id: d.id,
+            uid: 0,
             origin_points: d.origin,
             size_points: (f64::from(d.size.0), f64::from(d.size.1)),
             size_pixels: d.size,
             refresh_hz: 60,
             name: d.name.into(),
+            resizable: false,
+            scale_x100: 100,
         }
     }
 
@@ -643,6 +646,7 @@ mod demo {
                     password: Some(Arc::new(HostPassword::create(PASSWORD).expect("password"))),
                     code_asks: false,
                     allow_terminal: true,
+                    display_resize: Default::default(),
                 },
                 identity,
                 store,

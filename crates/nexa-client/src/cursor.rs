@@ -70,6 +70,12 @@ pub struct CursorState {
     revealed: bool,
     game: bool,
     locked: bool,
+    /// When `true` (another viewer window currently holds pointer focus in a multi-stream
+    /// session), this window keeps the default local cursor to prevent dual-cursor artifacts.
+    unfocused: bool,
+    /// When set (multi-stream negotiated), matches `CursorMoved.display` against this
+    /// `stream_id` rather than `view.display`.
+    stream_id_override: Option<u32>,
     view: ViewGeometry,
     display: Option<Box<dyn CursorDisplay>>,
     shown: Option<Look>,
@@ -101,6 +107,28 @@ impl CursorState {
 
     pub fn set_locked(&mut self, locked: bool) {
         self.locked = locked;
+        self.apply();
+    }
+
+    pub fn set_unfocused(&mut self, unfocused: bool) {
+        self.unfocused = unfocused;
+        self.apply();
+    }
+
+    pub fn set_stream_id_override(&mut self, stream_id: Option<u32>) {
+        self.stream_id_override = stream_id;
+    }
+
+    /// Seeds this secondary cursor state with the connection's cached cursor shapes and
+    /// latest host `CursorSet` so newly opened monitor windows immediately show the real
+    /// host cursor without waiting for a shape change.
+    pub fn seed_from(&mut self, primary: &CursorState) {
+        self.shapes = primary.shapes.clone();
+        self.host = primary.host;
+        self.revealed = primary.revealed;
+        self.game = primary.game;
+        self.locked = primary.locked;
+        self.shown = None;
         self.apply();
     }
 
@@ -153,7 +181,8 @@ impl CursorState {
     /// The host moved its cursor. Returns the new position in view pixels when the
     /// local cursor was moved there, which only happens while input is captured.
     pub fn on_moved(&mut self, m: &CursorMoved, input_active: bool) -> Option<(f64, f64)> {
-        if self.game || !input_active || m.display != self.view.display {
+        let expected = self.stream_id_override.unwrap_or(self.view.display);
+        if self.game || self.unfocused || !input_active || m.display != expected {
             return None;
         }
         let (x, y) = self.view.to_view(m.x, m.y)?;
@@ -169,7 +198,7 @@ impl CursorState {
         if self.locked {
             return Look::Hidden;
         }
-        if self.game {
+        if self.game || self.unfocused {
             return Look::Default;
         }
         match self.host {
@@ -279,10 +308,12 @@ mod tests {
         s.on_set(CursorSet {
             id: 7,
             hidden: false,
+            display: 0,
         });
         s.on_set(CursorSet {
             id: 7,
             hidden: false,
+            display: 0,
         });
         // 32×48 stream px at 0.25 pt per stream px.
         assert_eq!(
@@ -298,6 +329,7 @@ mod tests {
         s.on_set(CursorSet {
             id: 7,
             hidden: false,
+            display: 0,
         });
         s.set_view(ViewGeometry {
             view_w: 4000,
@@ -317,15 +349,18 @@ mod tests {
         s.on_set(CursorSet {
             id: 9,
             hidden: false,
+            display: 0,
         });
         s.on_set(CursorSet {
             id: 0,
             hidden: true,
+            display: 0,
         });
         s.on_shape(shape(9));
         s.on_set(CursorSet {
             id: 9,
             hidden: false,
+            display: 0,
         });
         s.set_game(true);
         s.set_locked(true);
@@ -346,7 +381,11 @@ mod tests {
     }
 
     fn set(id: u64, hidden: bool) -> CursorSet {
-        CursorSet { id, hidden }
+        CursorSet {
+            id,
+            hidden,
+            display: 0,
+        }
     }
 
     /// Typing on a Mac host hides its cursor, and the Mac goes on saying "hidden" while
@@ -464,6 +503,7 @@ mod tests {
         s.on_set(CursorSet {
             id: 1,
             hidden: false,
+            display: 0,
         });
         assert!(
             fake.0.lock().unwrap().is_empty(),

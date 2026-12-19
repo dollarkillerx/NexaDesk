@@ -8,8 +8,16 @@
 
 use std::{
     path::Path,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
+
+/// Set to `true` only when this process's live startup probe confirmed no hardware
+/// encoder works. Prevents a stale disk cache from permanently locking out NVENC/VA-API
+/// after a transient startup failure.
+static LIVE_SOFTWARE_ONLY: AtomicBool = AtomicBool::new(false);
 
 use nexa_wire::control::{Caps, Chroma, Codec};
 use serde::{Deserialize, Serialize};
@@ -80,6 +88,7 @@ pub struct LinuxCapsKeyInputs {
     pub drm_driver: String,
     pub libva_driver_override: String,
     pub encoder_override: String,
+    pub sw_max_res_override: String,
 }
 
 /// Builds a complete Linux [`CapsKey`] capturing compositor render node PCI ID, full DRM
@@ -89,12 +98,13 @@ pub struct LinuxCapsKeyInputs {
 pub fn build_linux_caps_key(inp: &LinuxCapsKeyInputs) -> CapsKey {
     CapsKey {
         os_build: format!(
-            "linux|k={}|nv={}|drm={}|va={}|ov={}",
+            "linux|k={}|nv={}|drm={}|va={}|ov={}|sw={}",
             inp.kernel_release,
             inp.nvidia_driver,
             inp.drm_driver,
             inp.libva_driver_override,
-            inp.encoder_override
+            inp.encoder_override,
+            inp.sw_max_res_override,
         ),
         gpu: format!(
             "render={}|topo={}",
@@ -247,6 +257,7 @@ fn probe_live_uncached() -> EncoderReport {
                     rfi: false,
                     ltr: false,
                     max_fps: 60,
+                    max_streams: 0,
                 },
                 primary: EncoderKind::Nvenc,
                 render_node_pci,
@@ -295,6 +306,7 @@ fn probe_live_uncached() -> EncoderReport {
                     rfi: false,
                     ltr: false,
                     max_fps: 60,
+                    max_streams: 0,
                 },
                 primary: EncoderKind::Vaapi,
                 render_node_pci,
@@ -315,7 +327,9 @@ fn probe_live_uncached() -> EncoderReport {
         ));
     }
 
-    // 3. BSD-2-Clause OpenH264 CPU software fallback (capped at 1080p30 + LTR)
+    // 3. BSD-2-Clause OpenH264 CPU software fallback (probed adaptive tier + LTR)
+    LIVE_SOFTWARE_ONLY.store(true, Relaxed);
+    let sw_profile = openh264::sw_profile();
     let sw_caps = openh264::probe_caps();
     let hw_summary = skipped
         .iter()
@@ -332,7 +346,8 @@ fn probe_live_uncached() -> EncoderReport {
         nvidia_driver,
         drm_driver,
         degraded_reason: Some(format!(
-            "software encoding via OpenH264 (capped at 1080p30; hardware skipped: {hw_summary})"
+            "software encoding via OpenH264 ({}; hardware skipped: {hw_summary})",
+            sw_profile.summary()
         )),
         skipped,
     }
@@ -372,6 +387,9 @@ fn pre_probe_key_inputs() -> LinuxCapsKeyInputs {
         drm_driver: detect_primary_drm_driver().unwrap_or_else(|| "none".into()),
         libva_driver_override: va_env,
         encoder_override: std::env::var("NEXA_LINUX_ENCODER").unwrap_or_else(|_| "auto".into()),
+        sw_max_res_override: crate::sw_probe::active_override()
+            .map(|o| o.raw)
+            .unwrap_or_else(|| "auto".into()),
     }
 }
 
@@ -401,6 +419,15 @@ fn load_cached_report(cache_dir: &Path, key: &CapsKey) -> Option<EncoderReport> 
 
 fn store_cached_report(cache_dir: &Path, key: &CapsKey, report: &EncoderReport) {
     if report.caps.encode.is_empty() {
+        return;
+    }
+    // Never persist a software-fallback probe to disk when a DRM render node exists
+    // (unless explicitly forced via `NEXA_LINUX_ENCODER=openh264`): a transient driver or
+    // VA-API startup failure must not permanently disable hardware encoding across restarts.
+    if report.primary == EncoderKind::OpenH264
+        && report.render_node_pci.is_some()
+        && encoder_override() != Some(EncoderKind::OpenH264)
+    {
         return;
     }
     if caps_cache::store(&cache_dir.join(caps_cache::FILE_NAME), key, &report.caps).is_err() {
@@ -478,13 +505,26 @@ pub fn create_encoder(config: EncoderConfig) -> Result<Box<dyn Encoder>> {
         return Ok(Box::new(VaapiEncoder::new(config)?));
     }
 
+    // If THIS process's live probe already confirmed no hardware encoder works, go
+    // straight to OpenH264 instead of re-probing NVENC/VA-API on every stream rebuild.
+    if forced.is_none()
+        && LIVE_SOFTWARE_ONLY.load(Relaxed)
+        && config.codec == Codec::H264
+        && config.chroma == Chroma::Yuv420
+    {
+        return Ok(Box::new(OpenH264Encoder::new(config)?));
+    }
+
+    let mut tried_hw = false;
+
     // 1. Hardware NVENC
     if NvencEncoder::available() {
+        tried_hw = true;
         match NvencEncoder::new(config) {
             Ok(enc) => return Ok(Box::new(enc)),
             Err(nv_err) => {
                 eprintln!(
-                    "[nexa-media/linux] NVENC open failed ({nv_err}); trying VA-API / OpenH264"
+                    "[nexa-media/linux] NVENC open failed ({nv_err}); trying VA-API / software rebuild"
                 );
             }
         }
@@ -492,12 +532,13 @@ pub fn create_encoder(config: EncoderConfig) -> Result<Box<dyn Encoder>> {
 
     // 2. Hardware VA-API (Intel iHD / AMD radeonsi)
     if VaapiEncoder::available() {
+        tried_hw = true;
         match VaapiEncoder::new(config) {
             Ok(enc) => return Ok(Box::new(enc)),
             Err(va_err) => {
                 if config.codec == Codec::H264 && config.chroma == Chroma::Yuv420 {
                     eprintln!(
-                        "[nexa-media/linux] VA-API open failed ({va_err}); falling back to OpenH264"
+                        "[nexa-media/linux] VA-API open failed ({va_err}); requesting software rebuild"
                     );
                 } else {
                     return Err(va_err);
@@ -506,7 +547,16 @@ pub fn create_encoder(config: EncoderConfig) -> Result<Box<dyn Encoder>> {
         }
     }
 
-    // 3. Software fallback (H.264 4:2:0 @ <= 1080p30)
+    // If hardware encoding was advertised and negotiated, never silently fall through to
+    // OpenH264 at hardware-sized dimensions/fps: signal `NeedsRebuild` so the caller
+    // latches software mode and re-negotiates within the software tier.
+    if tried_hw {
+        return Err(MediaError::NeedsRebuild(
+            "hardware H.264 init failed; renegotiate pipeline for software tier".into(),
+        ));
+    }
+
+    // 3. Software fallback (H.264 4:2:0, host already negotiated software caps via sw_probe)
     if config.codec == Codec::H264 && config.chroma == Chroma::Yuv420 {
         return Ok(Box::new(OpenH264Encoder::new(config)?));
     }
@@ -533,6 +583,7 @@ mod tests {
             drm_driver: "nvidia".into(),
             libva_driver_override: "auto".into(),
             encoder_override: "auto".into(),
+            sw_max_res_override: "auto".into(),
         };
         let k_base = build_linux_caps_key(&base);
 
@@ -563,6 +614,7 @@ mod tests {
             rfi: true,
             ltr: false,
             max_fps: 60,
+            max_streams: 0,
         };
         let mk_report = |c: &Caps| EncoderReport {
             caps: c.clone(),

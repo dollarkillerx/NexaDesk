@@ -1,12 +1,13 @@
 //! The viewer core: connection, handshake and the session's lifetime.
 
 use std::{
+    collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
         atomic::{
-            AtomicBool,
+            AtomicBool, AtomicU8, AtomicU32, AtomicU64,
             Ordering::{Relaxed, SeqCst},
         },
         mpsc::{self, Sender},
@@ -51,11 +52,11 @@ use nexa_session::{
         signal::SignalConfig,
     },
     transfer::{self, CONFIRM_TIMEOUT, TransferConfig, TransferLimits, Transfers},
-    viewer::{AudioSink, ViewerMedia, ViewerOptions, ViewerParams},
+    viewer::{AudioSink, ViewerOptions, ViewerParams, ViewerStreamHandle, ViewerTransport},
 };
 use nexa_wire::signal::normalize_short_id;
 use nexa_wire::{
-    control::{Caps, Codec, Mode, Os, StreamConfig},
+    control::{Caps, Codec, DEFAULT_MAX_STREAMS, Mode, Os, StreamConfig},
     framing::StreamType,
 };
 use quinn::{Connection, ConnectionError, Endpoint, EndpointConfig, TokioRuntime};
@@ -73,10 +74,10 @@ use crate::{
     presenter::PresenterSlot,
     proto::{
         ClipboardCode, ClipboardNotice, Command, ConnectAuth, ConnectRequest, ConnectStage,
-        Connected, Connecting, DisconnectReason, Disconnected, DisplayInfo, Event, EventBody,
-        KnownHost, LanDevice, LanDevices, PathKind, Permissions, Ready, Reconnecting,
-        SessionCommand, Stats, StreamChanged, TailnetDevice, TailnetDevices, TailscaleState,
-        Transfer, Warning, WarningCode,
+        Connected, Connecting, DisconnectReason, Disconnected, DisplayInfo, DisplaysChangedEvent,
+        Event, EventBody, KnownHost, LanDevice, LanDevices, PathKind, Permissions, Ready,
+        Reconnecting, SessionCommand, Stats, StreamChanged, StreamClosedEvent, TailnetDevice,
+        TailnetDevices, TailscaleState, Transfer, Warning, WarningCode,
     },
 };
 
@@ -332,7 +333,7 @@ impl Core {
         self.caps
             .get_or_init(|| async {
                 let deps = self.deps.clone();
-                tokio::task::spawn_blocking(move || deps.caps())
+                let mut caps = tokio::task::spawn_blocking(move || deps.caps())
                     .await
                     .unwrap_or(Caps {
                         encode: Vec::new(),
@@ -340,7 +341,12 @@ impl Core {
                         rfi: false,
                         ltr: false,
                         max_fps: 0,
-                    })
+                        max_streams: 0,
+                    });
+                if caps.max_streams == 0 {
+                    caps.max_streams = DEFAULT_MAX_STREAMS;
+                }
+                caps
             })
             .await
             .clone()
@@ -377,13 +383,20 @@ impl Core {
             core: self.clone(),
             presenter: Arc::new(PresenterSlot::default()),
             view: Arc::new(Mutex::new(ViewGeometry::default())),
+            stream_views: Arc::new(Mutex::new(HashMap::new())),
+            stream_cursors: Arc::new(Mutex::new(HashMap::new())),
+            extra_streams: Mutex::new(HashMap::new()),
+            next_stream_gen: AtomicU64::new(0),
+            host_max_streams: AtomicU32::new(1),
+            focused_stream: AtomicU8::new(0),
             input_tx,
             input_rx: Mutex::new(Some(input_rx)),
             input_started: AtomicBool::new(false),
             input_granted: OnceLock::new(),
             want_active: AtomicBool::new(false),
             command: Mutex::new(None),
-            media: Mutex::new(None),
+            transport: Mutex::new(None),
+            primary_handle: Mutex::new(None),
             fallback: Arc::new(Mutex::new(None)),
             clip: Arc::new(Mutex::new(None)),
             close: watch::channel(false).0,
@@ -397,6 +410,7 @@ impl Core {
             audio_switch: Arc::new(AudioSwitch::default()),
             lock_stats: Arc::new(Mutex::new(LockStats::default())),
             transfers: Mutex::new(None),
+            match_debounce: Mutex::new(HashMap::new()),
         });
         let s = session.clone();
         let core = self.clone();
@@ -422,7 +436,11 @@ impl Core {
 }
 
 pub enum SessionCtl {
-    Stream(StreamRequest),
+    Stream {
+        request: StreamRequest,
+        /// Generation token of the secondary stream slot (`0` for primary stream 0).
+        generation: u64,
+    },
     Control(ControlBody),
     /// A terminal the app opened: its stream, on this connection.
     Terminal(crate::terminal::TermLink),
@@ -438,12 +456,36 @@ pub enum SessionCtl {
     ),
 }
 
+/// Per-stream state for secondary multi-monitor windows (`stream_id >= 1`) sharing one
+/// session and QUIC connection.
+struct SecondaryStream {
+    generation: u64,
+    closing: bool,
+    presenter: Arc<PresenterSlot>,
+    view: Arc<Mutex<ViewGeometry>>,
+    request: StreamRequest,
+    cursor: Arc<Mutex<CursorState>>,
+    handle: Option<ViewerStreamHandle>,
+}
+
 /// The handle behind `NexaSession*`. All methods return immediately.
 pub struct Session {
     tag: u64,
     core: Arc<Core>,
     presenter: Arc<PresenterSlot>,
     view: Arc<Mutex<ViewGeometry>>,
+    /// Per-stream view geometries shared with `InputThread` (`stream_id >= 1`).
+    stream_views: Arc<Mutex<HashMap<u8, Arc<Mutex<ViewGeometry>>>>>,
+    /// Per-stream cursor states shared with `InputThread` (`stream_id >= 1`).
+    stream_cursors: Arc<Mutex<HashMap<u8, Arc<Mutex<CursorState>>>>>,
+    extra_streams: Mutex<HashMap<u8, SecondaryStream>>,
+    /// Monotonic generation counter preventing stale debounce/close callbacks from
+    /// affecting a reused secondary stream slot.
+    next_stream_gen: AtomicU64,
+    /// Effective concurrent streams allowed by the host (`1` for legacy hosts).
+    host_max_streams: AtomicU32,
+    /// Which stream window currently has pointer focus (only this window draws remote cursor).
+    focused_stream: AtomicU8,
     /// Always the same channel, so a capture created before the input thread starts
     /// (on the main thread, in `attach_view`) reaches it too.
     input_tx: Sender<InputCmd>,
@@ -452,13 +494,14 @@ pub struct Session {
     input_granted: OnceLock<bool>,
     want_active: AtomicBool,
     command: Mutex<Option<async_mpsc::UnboundedSender<SessionCtl>>>,
-    media: Mutex<Option<ViewerMedia>>,
+    transport: Mutex<Option<Arc<ViewerTransport>>>,
+    primary_handle: Mutex<Option<ViewerStreamHandle>>,
     fallback: Arc<Mutex<Option<Box<dyn KeySource>>>>,
     clip: Arc<Mutex<Option<ClipHandle>>>,
     close: watch::Sender<bool>,
-    /// What the viewer last asked of the host: mode, frame rate and display (§6.7).
+    /// What the viewer last asked of the host for stream 0 (§6.7).
     stream: Mutex<StreamRequest>,
-    /// The host's cursor over the video (§6.9).
+    /// The host's cursor over stream 0 (§6.9).
     cursor: Arc<Mutex<CursorState>>,
     /// Only in sessions granted the audio permission.
     audio: Arc<Mutex<Option<AudioPlayback>>>,
@@ -467,6 +510,18 @@ pub struct Session {
     lock_stats: Arc<Mutex<LockStats>>,
     /// Only while connected, and only if the host granted `file`.
     transfers: Mutex<Option<Transfers>>,
+    /// Per-stream 600 ms debounce timers for `match_display` window resizes (Phase 3).
+    match_debounce: Mutex<HashMap<u8, tokio::task::AbortHandle>>,
+}
+
+const MATCH_DISPLAY_DEBOUNCE: Duration = Duration::from_millis(600);
+
+fn scale_to_x100(scale: f32) -> u32 {
+    if scale.is_finite() && scale > 0.1 {
+        (scale * 100.0).round().clamp(50.0, 400.0) as u32
+    } else {
+        100
+    }
 }
 
 impl Session {
@@ -515,14 +570,238 @@ impl Session {
         lock(&self.cursor).set_view(view);
     }
 
+    fn cancel_match_debounce(&self, stream_id: u8) {
+        if let Some(handle) = lock(&self.match_debounce).remove(&stream_id) {
+            handle.abort();
+        }
+    }
+
+    fn schedule_match_display_resize(&self, stream_id: u8, w: u32, h: u32, scale_x100: u32) {
+        let (request, expected_gen) = if stream_id == 0 {
+            let mut r = lock(&self.stream);
+            r.window_w = w;
+            r.window_h = h;
+            r.scale_x100 = scale_x100;
+            r.stream_id = 0;
+            r.close_stream = false;
+            (r.clone(), 0u64)
+        } else {
+            let mut extras = lock(&self.extra_streams);
+            let Some(slot) = extras.get_mut(&stream_id).filter(|s| !s.closing) else {
+                return;
+            };
+            slot.request.window_w = w;
+            slot.request.window_h = h;
+            slot.request.scale_x100 = scale_x100;
+            slot.request.stream_id = u32::from(stream_id);
+            slot.request.close_stream = false;
+            (slot.request.clone(), slot.generation)
+        };
+        let Some(ctl) = lock(&self.command).clone() else {
+            return;
+        };
+        let mut timers = lock(&self.match_debounce);
+        if let Some(prev) = timers.remove(&stream_id) {
+            prev.abort();
+        }
+        let task = self.core.handle.spawn(async move {
+            tokio::time::sleep(MATCH_DISPLAY_DEBOUNCE).await;
+            let _ = ctl.send(SessionCtl::Stream {
+                request,
+                generation: expected_gen,
+            });
+        });
+        timers.insert(stream_id, task.abort_handle());
+    }
+
     fn send_stream_request(&self, f: impl FnOnce(&mut StreamRequest)) {
-        let request = {
+        self.send_stream_request_for(0, f);
+    }
+
+    fn send_stream_request_for(&self, stream_id: u8, f: impl FnOnce(&mut StreamRequest)) {
+        let host_max = self.host_max_streams.load(Relaxed);
+        if stream_id != 0 && host_max <= 1 {
+            return;
+        }
+        // Any superseding display, mode, quality, or resolution change cancels a stale
+        // debounced resize so an older snapshot can never revert the change or reopen a slot.
+        self.cancel_match_debounce(stream_id);
+        let (request, generation) = if stream_id == 0 {
             let mut r = lock(&self.stream);
             f(&mut r);
-            r.clone()
+            r.stream_id = 0;
+            r.close_stream = false;
+            (r.clone(), 0u64)
+        } else {
+            let mut extras = lock(&self.extra_streams);
+            let Some(slot) = extras.get_mut(&stream_id).filter(|s| !s.closing) else {
+                return;
+            };
+            f(&mut slot.request);
+            slot.request.stream_id = u32::from(stream_id);
+            slot.request.close_stream = false;
+            (slot.request.clone(), slot.generation)
         };
         if let Some(ctl) = lock(&self.command).as_ref() {
-            let _ = ctl.send(SessionCtl::Stream(request));
+            let _ = ctl.send(SessionCtl::Stream {
+                request,
+                generation,
+            });
+        }
+    }
+
+    /// Maximum concurrent streams supported by the connected host (`1` for legacy hosts).
+    pub fn host_max_streams(&self) -> u32 {
+        self.host_max_streams.load(Relaxed)
+    }
+
+    /// Marks which stream window holds pointer focus so only one viewer window renders the
+    /// tracked remote cursor at a time (preventing dual-cursor artifacts across windows).
+    pub fn set_focused_stream(&self, stream_id: u8) {
+        let prev = self.focused_stream.swap(stream_id, Relaxed);
+        if prev == stream_id {
+            return;
+        }
+        let has_extras = !lock(&self.extra_streams).is_empty();
+        if !has_extras {
+            lock(&self.cursor).set_unfocused(false);
+            return;
+        }
+        lock(&self.cursor).set_unfocused(stream_id != 0);
+        let extras = lock(&self.extra_streams);
+        for (&sid, slot) in extras.iter() {
+            lock(&slot.cursor).set_unfocused(sid != stream_id);
+        }
+    }
+
+    /// Opens an additional display stream (`stream_id` in `1..host_max_streams`) on this
+    /// session for multi-monitor viewing in a secondary window.
+    pub fn open_stream(
+        &self,
+        display: u32,
+        display_uid: u64,
+        window_w: u32,
+        window_h: u32,
+    ) -> Result<u8, &'static str> {
+        let host_max = self.host_max_streams.load(Relaxed);
+        if host_max <= 1 {
+            return Err("the host does not support multiple simultaneous streams");
+        }
+        let Some(ctl) = lock(&self.command).clone() else {
+            return Err("session is not connected");
+        };
+        let base_req = lock(&self.stream).clone();
+        let mut extras = lock(&self.extra_streams);
+        // Slots remain in `extras` while `closing == true` until host `StreamClosed`
+        // and decoder teardown complete, so an ID is never reused mid-teardown.
+        let Some(stream_id) = (1..host_max.min(255) as u8).find(|id| !extras.contains_key(id))
+        else {
+            return Err("maximum concurrent streams reached");
+        };
+        let generation = self.next_stream_gen.fetch_add(1, Relaxed) + 1;
+        let req = StreamRequest {
+            mode: base_req.mode,
+            fps: base_req.fps,
+            display,
+            quality: base_req.quality,
+            lines: base_req.lines,
+            window_w,
+            window_h,
+            stream_id: u32::from(stream_id),
+            close_stream: false,
+            scale_x100: base_req.scale_x100,
+            match_display: false,
+            display_uid,
+        };
+        let view = Arc::new(Mutex::new(ViewGeometry {
+            display,
+            ..Default::default()
+        }));
+        let mut cursor_state = CursorState::default();
+        cursor_state.seed_from(&lock(&self.cursor));
+        cursor_state.set_stream_id_override(Some(u32::from(stream_id)));
+        cursor_state.set_unfocused(true);
+        let cursor_arc = Arc::new(Mutex::new(cursor_state));
+        let slot = SecondaryStream {
+            generation,
+            closing: false,
+            presenter: Arc::new(PresenterSlot::default()),
+            view: view.clone(),
+            request: req.clone(),
+            cursor: cursor_arc.clone(),
+            handle: None,
+        };
+        extras.insert(stream_id, slot);
+        lock(&self.stream_views).insert(stream_id, view);
+        lock(&self.stream_cursors).insert(stream_id, cursor_arc);
+        drop(extras);
+        if ctl
+            .send(SessionCtl::Stream {
+                request: req,
+                generation,
+            })
+            .is_err()
+        {
+            // Connection command channel already closed: roll back slot allocation so no
+            // ghost secondary stream remains registered while disconnected.
+            lock(&self.extra_streams).remove(&stream_id);
+            lock(&self.stream_views).remove(&stream_id);
+            lock(&self.stream_cursors).remove(&stream_id);
+            return Err("session is disconnected".into());
+        }
+        Ok(stream_id)
+    }
+
+    /// Closes a secondary stream (`stream_id >= 1`) without ending the session.
+    pub fn close_stream(&self, stream_id: u8) {
+        if stream_id == 0 || self.host_max_streams.load(Relaxed) <= 1 {
+            return;
+        }
+        self.cancel_match_debounce(stream_id);
+        lock(&self.stream_views).remove(&stream_id);
+        lock(&self.stream_cursors).remove(&stream_id);
+        let (close_gen, has_active_extras) = {
+            let mut extras = lock(&self.extra_streams);
+            let mut gen_opt = None;
+            if let Some(slot) = extras.get_mut(&stream_id) {
+                if slot.closing {
+                    return;
+                }
+                slot.closing = true;
+                slot.presenter.detach();
+                if let Some(mut disp) = lock(&slot.cursor).detach() {
+                    disp.reset();
+                }
+                slot.handle = None;
+                gen_opt = Some(slot.generation);
+            }
+            (gen_opt, extras.values().any(|s| !s.closing))
+        };
+        let Some(close_gen) = close_gen else {
+            return;
+        };
+        if self.focused_stream.load(Relaxed) == stream_id {
+            self.set_focused_stream(0);
+        } else if !has_active_extras {
+            lock(&self.cursor).set_unfocused(false);
+        }
+        if let Some(ctl) = lock(&self.command).as_ref() {
+            if ctl
+                .send(SessionCtl::Stream {
+                    request: StreamRequest {
+                        stream_id: u32::from(stream_id),
+                        close_stream: true,
+                        ..Default::default()
+                    },
+                    generation: close_gen,
+                })
+                .is_err()
+            {
+                lock(&self.extra_streams).remove(&stream_id);
+            }
+        } else {
+            // Not connected: no host ACK will arrive, so release the closing slot now.
+            lock(&self.extra_streams).remove(&stream_id);
         }
     }
 
@@ -636,13 +915,31 @@ impl Session {
         if let Some(mut display) = display {
             display.reset();
         }
+        let extras = std::mem::take(&mut *lock(&self.extra_streams));
+        lock(&self.stream_views).clear();
+        for (_, slot) in extras {
+            slot.presenter.detach();
+            if let Some(mut d) = lock(&slot.cursor).detach() {
+                d.reset();
+            }
+        }
         self.stop_input();
+        for (_, h) in std::mem::take(&mut *lock(&self.match_debounce)) {
+            h.abort();
+        }
         let _ = self.close.send(true);
     }
 
-    fn repaint(&self) {
-        if let Some(media) = lock(&self.media).as_ref() {
-            media.repaint();
+    fn repaint_stream(&self, stream_id: u8) {
+        if stream_id == 0 {
+            if let Some(h) = lock(&self.primary_handle).as_ref() {
+                h.repaint();
+            }
+        } else if let Some(h) = lock(&self.extra_streams)
+            .get(&stream_id)
+            .and_then(|s| s.handle.clone())
+        {
+            h.repaint();
         }
     }
 
@@ -657,28 +954,100 @@ impl Session {
         scale: f32,
     ) -> Result<(), String> {
         // SAFETY: forwarded from the caller.
+        unsafe { self.attach_stream_view(0, handle, kind, w, h, scale) }
+    }
+
+    /// Attaches a native view to stream slot `stream_id` (`0` = primary window, `1..` = secondary).
+    ///
+    /// # Safety
+    /// See [`Deps::attach_view`].
+    pub unsafe fn attach_stream_view(
+        &self,
+        stream_id: u8,
+        handle: *mut std::ffi::c_void,
+        kind: u32,
+        w: u32,
+        h: u32,
+        scale: f32,
+    ) -> Result<(), String> {
+        if stream_id == 0 {
+            // SAFETY: forwarded from the caller.
+            let presenter = unsafe {
+                self.core
+                    .deps
+                    .attach_view(handle, kind, w, h, scale, self.presenter.current_mode())
+            }
+            .inspect_err(|e| nexa_media::diag!("view could not be attached: {e}"))?;
+            self.presenter.attach(presenter);
+            // SAFETY: forwarded from the caller, like the presenter's.
+            let display = unsafe { self.core.deps.cursor_display(handle, kind) };
+            lock(&self.cursor).attach(display);
+            self.update_view(|view| {
+                view.view_w = w;
+                view.view_h = h;
+                view.scale = scale;
+            });
+            let should_send_size = {
+                let r = lock(&self.stream);
+                let sx = scale_to_x100(scale);
+                w > 0
+                    && h > 0
+                    && (window_changed((r.window_w, r.window_h), (w, h))
+                        || (r.match_display && r.scale_x100 != sx))
+            };
+            if should_send_size {
+                self.send_stream_request(|r| {
+                    r.window_w = w;
+                    r.window_h = h;
+                    r.scale_x100 = scale_to_x100(scale);
+                });
+            }
+            if self.input_granted.get().copied().unwrap_or(true) {
+                let mut slot = lock(&self.fallback);
+                if slot.is_none() {
+                    *slot = self.core.deps.fallback_key_source(self.input_tx.clone());
+                }
+            }
+            self.repaint_stream(0);
+            return Ok(());
+        }
+
+        let (presenter_slot, view_arc, cursor_arc) = {
+            let extras = lock(&self.extra_streams);
+            let slot = extras
+                .get(&stream_id)
+                .filter(|s| !s.closing)
+                .ok_or_else(|| format!("unknown stream {stream_id}"))?;
+            (slot.presenter.clone(), slot.view.clone(), slot.cursor.clone())
+        };
+        // SAFETY: forwarded from the caller.
         let presenter = unsafe {
             self.core
                 .deps
-                .attach_view(handle, kind, w, h, scale, self.presenter.current_mode())
+                .attach_view(handle, kind, w, h, scale, presenter_slot.current_mode())
         }
-        .inspect_err(|e| nexa_media::diag!("view could not be attached: {e}"))?;
-        self.presenter.attach(presenter);
-        // SAFETY: forwarded from the caller, like the presenter's.
+        .inspect_err(|e| nexa_media::diag!("stream {stream_id} view could not be attached: {e}"))?;
+        presenter_slot.attach(presenter);
+        // SAFETY: forwarded from the caller.
         let display = unsafe { self.core.deps.cursor_display(handle, kind) };
-        lock(&self.cursor).attach(display);
-        self.update_view(|view| {
+        lock(&cursor_arc).attach(display);
+        let updated = {
+            let mut view = lock(&view_arc);
             view.view_w = w;
             view.view_h = h;
             view.scale = scale;
-        });
-        if self.input_granted.get().copied().unwrap_or(true) {
-            let mut slot = lock(&self.fallback);
-            if slot.is_none() {
-                *slot = self.core.deps.fallback_key_source(self.input_tx.clone());
-            }
+            *view
+        };
+        lock(&cursor_arc).set_view(updated);
+        self.repaint_stream(stream_id);
+        if w > 0 && h > 0 {
+            let scale_x100 = scale_to_x100(scale);
+            self.send_stream_request_for(stream_id, |r| {
+                r.window_w = w;
+                r.window_h = h;
+                r.scale_x100 = scale_x100;
+            });
         }
-        self.repaint();
         Ok(())
     }
 
@@ -688,35 +1057,116 @@ impl Session {
     }
 
     pub fn resize_view(&self, w: u32, h: u32, scale: f32) {
-        self.presenter.resize(w, h, scale);
-        self.update_view(|view| {
-            view.view_w = w;
-            view.view_h = h;
-            view.scale = scale;
-        });
-        self.repaint();
-        // The host fits the picture to this view (unless told a size); small changes,
-        // as while dragging a corner, are not worth a new picture.
-        let (sent_w, sent_h) = {
-            let r = lock(&self.stream);
-            (r.window_w, r.window_h)
-        };
-        if w > 0 && h > 0 && window_changed((sent_w, sent_h), (w, h)) {
-            self.send_stream_request(|r| {
-                r.window_w = w;
-                r.window_h = h;
+        self.resize_stream_view(0, w, h, scale);
+    }
+
+    pub fn resize_stream_view(&self, stream_id: u8, w: u32, h: u32, scale: f32) {
+        let scale_x100 = scale_to_x100(scale);
+        if stream_id == 0 {
+            self.presenter.resize(w, h, scale);
+            self.update_view(|view| {
+                view.view_w = w;
+                view.view_h = h;
+                view.scale = scale;
             });
+            self.repaint_stream(0);
+            let (sent_w, sent_h, sent_scale, match_disp) = {
+                let r = lock(&self.stream);
+                (r.window_w, r.window_h, r.scale_x100, r.match_display)
+            };
+            if w > 0
+                && h > 0
+                && (window_changed((sent_w, sent_h), (w, h)) || (match_disp && sent_scale != scale_x100))
+            {
+                if match_disp {
+                    self.schedule_match_display_resize(0, w, h, scale_x100);
+                } else {
+                    self.send_stream_request(|r| {
+                        r.window_w = w;
+                        r.window_h = h;
+                        r.scale_x100 = scale_x100;
+                    });
+                }
+            }
+            return;
+        }
+        let info = {
+            let extras = lock(&self.extra_streams);
+            extras.get(&stream_id).map(|s| {
+                (
+                    s.presenter.clone(),
+                    s.view.clone(),
+                    s.cursor.clone(),
+                    (
+                        s.request.window_w,
+                        s.request.window_h,
+                        s.request.scale_x100,
+                        s.request.match_display,
+                    ),
+                )
+            })
+        };
+        if let Some((presenter, view_arc, cursor_arc, (sent_w, sent_h, sent_scale, match_disp))) = info {
+            presenter.resize(w, h, scale);
+            let updated = {
+                let mut view = lock(&view_arc);
+                view.view_w = w;
+                view.view_h = h;
+                view.scale = scale;
+                *view
+            };
+            lock(&cursor_arc).set_view(updated);
+            self.repaint_stream(stream_id);
+            if w > 0
+                && h > 0
+                && (window_changed((sent_w, sent_h), (w, h)) || (match_disp && sent_scale != scale_x100))
+            {
+                if match_disp {
+                    self.schedule_match_display_resize(stream_id, w, h, scale_x100);
+                } else {
+                    self.send_stream_request_for(stream_id, |r| {
+                        r.window_w = w;
+                        r.window_h = h;
+                        r.scale_x100 = scale_x100;
+                    });
+                }
+            }
         }
     }
 
     pub fn detach_view(&self) {
-        self.presenter.detach();
-        let display: Option<Box<dyn CursorDisplay>> = lock(&self.cursor).detach();
-        drop(display);
-        self.update_view(|view| {
-            view.view_w = 0;
-            view.view_h = 0;
-        });
+        self.detach_stream_view(0);
+    }
+
+    pub fn detach_stream_view(&self, stream_id: u8) {
+        if stream_id == 0 {
+            self.presenter.detach();
+            let display: Option<Box<dyn CursorDisplay>> = lock(&self.cursor).detach();
+            drop(display);
+            self.update_view(|view| {
+                view.view_w = 0;
+                view.view_h = 0;
+            });
+            return;
+        }
+        let info = {
+            let extras = lock(&self.extra_streams);
+            extras
+                .get(&stream_id)
+                .map(|s| (s.presenter.clone(), s.view.clone(), s.cursor.clone()))
+        };
+        if let Some((presenter, view_arc, cursor_arc)) = info {
+            presenter.detach();
+            let display: Option<Box<dyn CursorDisplay>> = lock(&cursor_arc).detach();
+            drop(display);
+            let updated = {
+                let mut view = lock(&view_arc);
+                view.view_w = 0;
+                view.view_h = 0;
+                *view
+            };
+            lock(&cursor_arc).set_view(updated);
+        }
     }
 
     /// `Err` if the host refused input for this session.
@@ -735,8 +1185,24 @@ impl Session {
             return Err("empty command");
         };
         let cmd = match command {
-            Command::Move(m) => InputCmd::Move(m.x, m.y),
-            Command::Button(b) => InputCmd::Button(b.button, b.down),
+            Command::Move(m) => {
+                let sid = m.stream_id.min(255) as u8;
+                self.set_focused_stream(sid);
+                if sid == 0 {
+                    InputCmd::Move(m.x, m.y)
+                } else {
+                    InputCmd::MoveOn(sid, m.x, m.y)
+                }
+            }
+            Command::Button(b) => {
+                let sid = b.stream_id.min(255) as u8;
+                self.set_focused_stream(sid);
+                if sid == 0 {
+                    InputCmd::Button(b.button, b.down)
+                } else {
+                    InputCmd::ButtonOn(sid, b.button, b.down)
+                }
+            }
             Command::Wheel(w) => InputCmd::Wheel(w.dx, w.dy),
             Command::Text(t) => InputCmd::Text(t.utf8),
             Command::System(s) => InputCmd::System(
@@ -757,7 +1223,8 @@ impl Session {
                 }
             }
             Command::Mode(m) => {
-                self.send_stream_request(|r| {
+                let sid = m.stream_id.min(255) as u8;
+                self.send_stream_request_for(sid, |r| {
                     r.mode = m.mode;
                     r.fps = m.fps;
                 });
@@ -766,15 +1233,46 @@ impl Session {
             Command::Quality(q) => {
                 let quality =
                     StreamQuality::try_from(q.quality as i32).map_err(|_| "unknown quality")?;
-                self.send_stream_request(|r| r.quality = quality as i32);
+                let sid = q.stream_id.min(255) as u8;
+                self.send_stream_request_for(sid, |r| r.quality = quality as i32);
                 return Ok(());
             }
             Command::Resolution(res) => {
-                self.send_stream_request(|r| r.lines = res.lines);
+                let sid = res.stream_id.min(255) as u8;
+                self.send_stream_request_for(sid, |r| r.lines = res.lines);
+                return Ok(());
+            }
+            Command::MatchDisplay(md) => {
+                let sid = md.stream_id.min(255) as u8;
+                self.cancel_match_debounce(sid);
+                let (vw, vh, scale_x100) = if sid == 0 {
+                    let v = *lock(&self.view);
+                    (v.view_w, v.view_h, scale_to_x100(v.scale))
+                } else {
+                    lock(&self.extra_streams)
+                        .get(&sid)
+                        .map(|s| {
+                            let v = *lock(&s.view);
+                            (v.view_w, v.view_h, scale_to_x100(v.scale))
+                        })
+                        .unwrap_or((0, 0, 100))
+                };
+                self.send_stream_request_for(sid, |r| {
+                    r.match_display = md.enabled;
+                    if vw > 0 && vh > 0 {
+                        r.window_w = vw;
+                        r.window_h = vh;
+                    }
+                    r.scale_x100 = scale_x100;
+                });
                 return Ok(());
             }
             Command::Display(d) => {
-                self.send_stream_request(|r| r.display = d.display);
+                let sid = d.stream_id.min(255) as u8;
+                self.send_stream_request_for(sid, |r| {
+                    r.display = d.display;
+                    r.display_uid = d.display_uid;
+                });
                 return Ok(());
             }
             Command::Audio(a) => return self.set_audio(a.enabled),
@@ -1285,9 +1783,30 @@ fn store_pairing(device: &Device, accepted: &ViewerAccepted, name: &str) -> Resu
 }
 
 struct Running {
-    media_codec: Option<Codec>,
+    codecs: HashMap<u8, Codec>,
     last_config: Option<StreamConfig>,
     audio: Option<AudioSink>,
+}
+
+fn ensure_transport(
+    core: &Arc<Core>,
+    session: &Arc<Session>,
+    conn: &Connection,
+    audio: &Option<AudioSink>,
+) -> Arc<ViewerTransport> {
+    let mut slot = lock(&session.transport);
+    if let Some(t) = slot.as_ref() {
+        return Arc::clone(t);
+    }
+    let t = Arc::new(ViewerTransport::new(
+        conn.clone(),
+        ViewerOptions {
+            thread_init: core.deps.thread_init(),
+            audio: audio.clone(),
+        },
+    ));
+    *slot = Some(Arc::clone(&t));
+    t
 }
 
 fn apply_config(
@@ -1301,47 +1820,85 @@ fn apply_config(
         return Err("unknown codec".to_owned());
     };
     let mode = Mode::try_from(config.mode).unwrap_or(Mode::Balanced);
-    session.update_view(|view| {
-        view.stream_w = config.w;
-        view.stream_h = config.h;
-        view.display = config.display;
-    });
-    // The host's StreamConfig is what both ends act on (§6.7), whoever asked.
-    {
-        let mut r = lock(&session.stream);
-        r.mode = config.mode;
-        r.display = config.display;
-    }
-    lock(&session.cursor).set_game(mode == Mode::Game);
-    session.presenter.set_mode(if mode == Mode::Game {
+    let sid = config.stream_id.min(255) as u8;
+    let present_mode = if mode == Mode::Game {
         PresentMode::Immediate
     } else {
         PresentMode::Vsync
-    });
-    session.to_input(InputCmd::GameMode(mode == Mode::Game));
-    if running.media_codec != Some(codec) {
-        let decoder = core.deps.decoder(codec)?;
-        let old = lock(&session.media).take();
-        if let Some(old) = old {
-            std::thread::spawn(move || old.stop());
+    };
+
+    if sid == 0 {
+        session.update_view(|view| {
+            view.stream_w = config.w;
+            view.stream_h = config.h;
+            view.display = config.display;
+        });
+        // The host's StreamConfig is what both ends act on (§6.7), whoever asked.
+        {
+            let mut r = lock(&session.stream);
+            r.mode = config.mode;
+            r.display = config.display;
+            r.display_uid = config.display_uid;
         }
-        let params = ViewerParams {
-            stream: 0,
-            frame_deadline: frame_deadline(mode, config.fps),
-            reorder_grace: Duration::from_millis(2),
+        lock(&session.cursor).set_game(mode == Mode::Game);
+        session.presenter.set_mode(present_mode);
+        session.to_input(InputCmd::GameMode(mode == Mode::Game));
+        if running.codecs.get(&0) != Some(&codec) {
+            let decoder = core.deps.decoder(codec)?;
+            let transport = ensure_transport(core, session, conn, &running.audio);
+            let params = ViewerParams {
+                stream: 0,
+                frame_deadline: frame_deadline(mode, config.fps),
+                reorder_grace: Duration::from_millis(2),
+            };
+            let handle = transport.attach_stream(decoder, session.presenter.proxy(), params);
+            *lock(&session.primary_handle) = Some(handle);
+            running.codecs.insert(0, codec);
+        }
+        running.last_config = Some(config.clone());
+    } else {
+        let slot_info = {
+            let mut extras = lock(&session.extra_streams);
+            extras.get_mut(&sid).filter(|s| !s.closing).map(|slot| {
+                slot.request.mode = config.mode;
+                slot.request.display = config.display;
+                slot.request.display_uid = config.display_uid;
+                (
+                    slot.presenter.clone(),
+                    slot.view.clone(),
+                    slot.cursor.clone(),
+                )
+            })
         };
-        let media = ViewerMedia::spawn_full(
-            conn.clone(),
-            decoder,
-            session.presenter.proxy(),
-            params,
-            ViewerOptions {
-                thread_init: core.deps.thread_init(),
-                audio: running.audio.clone(),
-            },
-        );
-        *lock(&session.media) = Some(media);
-        running.media_codec = Some(codec);
+        if let Some((presenter_slot, view_arc, cursor_arc)) = slot_info {
+            let updated = {
+                let mut view = lock(&view_arc);
+                view.stream_w = config.w;
+                view.stream_h = config.h;
+                view.display = config.display;
+                *view
+            };
+            {
+                let mut c = lock(&cursor_arc);
+                c.set_view(updated);
+                c.set_game(mode == Mode::Game);
+            }
+            presenter_slot.set_mode(present_mode);
+            if running.codecs.get(&sid) != Some(&codec) {
+                let decoder = core.deps.decoder(codec)?;
+                let transport = ensure_transport(core, session, conn, &running.audio);
+                let params = ViewerParams {
+                    stream: sid,
+                    frame_deadline: frame_deadline(mode, config.fps),
+                    reorder_grace: Duration::from_millis(2),
+                };
+                let handle = transport.attach_stream(decoder, presenter_slot.proxy(), params);
+                if let Some(slot) = lock(&session.extra_streams).get_mut(&sid) {
+                    slot.handle = Some(handle);
+                }
+                running.codecs.insert(sid, codec);
+            }
+        }
     }
     core.events.send(
         session.tag,
@@ -1352,9 +1909,10 @@ fn apply_config(
             h: config.h,
             fps: config.fps,
             display: config.display,
+            stream_id: config.stream_id,
+            display_uid: config.display_uid,
         }),
     );
-    running.last_config = Some(config);
     Ok(())
 }
 
@@ -1381,6 +1939,8 @@ fn apply_agent_config(
             h: config.h,
             fps: 0,
             display: config.display,
+            stream_id: config.stream_id,
+            display_uid: config.display_uid,
         }),
     );
     running.last_config = Some(config);
@@ -1426,6 +1986,9 @@ fn start_input(
             clip: session.clip.clone(),
             commands: tx.clone(),
             view: session.view.clone(),
+            stream_views: session.stream_views.clone(),
+            stream_cursors: session.stream_cursors.clone(),
+            multi_stream: session.host_max_streams.load(Relaxed) > 1,
             events: core.events.clone(),
             tag: session.tag,
             start_active,
@@ -1640,6 +2203,21 @@ async fn stream_session(
         .filter(|n| !n.is_empty())
         .or_else(|| accepted.accept.displays.first().map(|d| d.name.clone()))
         .unwrap_or_default();
+    let local_max = core.caps().await.effective_max_streams();
+    let host_max_streams = if core.deps.is_agent() {
+        1
+    } else {
+        accepted
+            .accept
+            .caps
+            .as_ref()
+            .map_or(1, Caps::effective_max_streams)
+            .min(local_max)
+            .min(nexa_session::host::MAX_STREAMS as u32)
+            .max(1)
+    };
+    session.host_max_streams.store(host_max_streams, Relaxed);
+    lock(&session.cursor).set_stream_id_override((host_max_streams > 1).then_some(0));
     let displays: Vec<DisplayInfo> = accepted
         .accept
         .displays
@@ -1649,6 +2227,9 @@ async fn stream_session(
             name: d.name.clone(),
             w: d.w,
             h: d.h,
+            uid: d.uid,
+            resizable: d.resizable,
+            scale_x100: d.scale_x100,
         })
         .collect();
     let paired_now = match store_pairing(&device, &accepted, &host_name) {
@@ -1715,9 +2296,67 @@ async fn stream_session(
         fps: request.fps,
         ..lock(&session.stream).clone()
     }));
+    // Replay active secondary streams across reconnects, and cleanly close any slot that
+    // was closing or is no longer supported after renegotiating capabilities.
+    {
+        let mut to_replay = Vec::new();
+        let mut to_close = Vec::new();
+        {
+            let mut extras = lock(&session.extra_streams);
+            let sids: Vec<u8> = extras.keys().copied().collect();
+            for sid in sids {
+                let unsupported = u32::from(sid) >= host_max_streams;
+                let closing = extras.get(&sid).is_none_or(|s| s.closing);
+                if unsupported || closing {
+                    if let Some(slot) = extras.remove(&sid) {
+                        slot.presenter.detach();
+                        if let Some(mut d) = lock(&slot.cursor).detach() {
+                            d.reset();
+                        }
+                    }
+                    lock(&session.stream_views).remove(&sid);
+                    lock(&session.stream_cursors).remove(&sid);
+                    to_close.push((
+                        sid,
+                        if unsupported {
+                            "host no longer supports this secondary stream after reconnect"
+                                .to_owned()
+                        } else {
+                            "closed before reconnect".to_owned()
+                        },
+                    ));
+                } else if let Some(slot) = extras.get_mut(&sid) {
+                    slot.handle = None;
+                    to_replay.push(slot.request.clone());
+                }
+            }
+        }
+        for req in to_replay {
+            let _ = ctl_tx.send(ControlBody::Request(req));
+        }
+        for (sid, reason) in to_close {
+            core.events.send(
+                tag,
+                EventBody::StreamClosed(StreamClosedEvent {
+                    stream_id: u32::from(sid),
+                    reason,
+                }),
+            );
+        }
+    }
 
     let (cmd_tx, mut cmd_rx) = async_mpsc::unbounded_channel();
     *lock(&session.command) = Some(cmd_tx);
+    // Guarantee `session.command` is cleared on every exit path (including early errors
+    // such as `open_uni` failure) so `open_stream` never sees a dead sender while
+    // disconnected.
+    struct CommandClearGuard<'a>(&'a Mutex<Option<async_mpsc::UnboundedSender<SessionCtl>>>);
+    impl Drop for CommandClearGuard<'_> {
+        fn drop(&mut self) {
+            *lock(self.0) = None;
+        }
+    }
+    let _command_guard = CommandClearGuard(&session.command);
 
     // Set before the Connected event, so the UI can never activate capture it lacks.
     let _ = session.input_granted.set(perms.input);
@@ -1730,6 +2369,7 @@ async fn stream_session(
             host_os: host_os as u32,
             paired_now,
             displays,
+            max_streams: host_max_streams,
         }),
     );
 
@@ -1847,7 +2487,7 @@ async fn stream_session(
     }
 
     let mut running = Running {
-        media_codec: None,
+        codecs: HashMap::new(),
         last_config: None,
         audio: audio_sink,
     };
@@ -1882,24 +2522,107 @@ async fn stream_session(
                         config.h,
                         config.fps
                     );
+                    let config_sid = config.stream_id;
                     if config.codec == Codec::Unknown as i32 && core.deps.is_agent() {
                         apply_agent_config(core, session, &mut running, config);
                     } else if let Err(e) = apply_config(core, session, conn, &mut running, config) {
-                        nexa_media::diag!("stream could not start: {e}");
-                        break (DisconnectReason::PipelineFailed, e);
+                        nexa_media::diag!("stream {config_sid} could not start: {e}");
+                        if config_sid > 0 {
+                            let sid = config_sid.min(255) as u8;
+                            running.codecs.remove(&sid);
+                            session.close_stream(sid);
+                            core.events.send(
+                                tag,
+                                EventBody::StreamClosed(StreamClosedEvent {
+                                    stream_id: config_sid,
+                                    reason: e,
+                                }),
+                            );
+                        } else {
+                            break (DisconnectReason::PipelineFailed, e);
+                        }
                     }
                 }
                 Ok(Some(ControlMsg { body: Some(ControlBody::CursorShape(shape)) })) => {
-                    lock(&session.cursor).on_shape(shape);
+                    lock(&session.cursor).on_shape(shape.clone());
+                    for slot in lock(&session.extra_streams).values() {
+                        lock(&slot.cursor).on_shape(shape.clone());
+                    }
                 }
                 Ok(Some(ControlMsg { body: Some(ControlBody::CursorSet(set)) })) => {
-                    lock(&session.cursor).on_set(set);
+                    lock(&session.cursor).on_set(set.clone());
+                    for slot in lock(&session.extra_streams).values() {
+                        lock(&slot.cursor).on_set(set.clone());
+                    }
                 }
                 Ok(Some(ControlMsg { body: Some(ControlBody::CursorMoved(moved)) })) => {
                     let active = session.want_active.load(Relaxed) && perms.input;
-                    if lock(&session.cursor).on_moved(&moved, active).is_some() {
+                    let mut warped = lock(&session.cursor).on_moved(&moved, active).is_some();
+                    if !warped {
+                        for slot in lock(&session.extra_streams).values() {
+                            if lock(&slot.cursor).on_moved(&moved, active).is_some() {
+                                warped = true;
+                                break;
+                            }
+                        }
+                    }
+                    if warped {
                         session.to_input(InputCmd::Warped(moved.x, moved.y));
                     }
+                }
+                Ok(Some(ControlMsg { body: Some(ControlBody::DisplaysChanged(dc)) })) => {
+                    let displays: Vec<DisplayInfo> = dc
+                        .displays
+                        .into_iter()
+                        .map(|d| DisplayInfo {
+                            id: d.id,
+                            name: d.name,
+                            w: d.w,
+                            h: d.h,
+                            uid: d.uid,
+                            resizable: d.resizable,
+                            scale_x100: d.scale_x100,
+                        })
+                        .collect();
+                    core.events.send(
+                        tag,
+                        EventBody::DisplaysChanged(DisplaysChangedEvent { displays }),
+                    );
+                }
+                Ok(Some(ControlMsg { body: Some(ControlBody::StreamClosed(sc)) })) => {
+                    let sid = sc.stream_id.min(255) as u8;
+                    running.codecs.remove(&sid);
+                    // Wait for decoder teardown BEFORE releasing the slot ID so an immediate
+                    // reopen cannot race with a stale detach thread.
+                    let transport_to_detach = { lock(&session.transport).clone() };
+                    if let Some(t) = transport_to_detach {
+                        tokio::task::block_in_place(|| t.detach_stream(sid));
+                    }
+                    if sid == 0 {
+                        *lock(&session.primary_handle) = None;
+                    } else {
+                        session.cancel_match_debounce(sid);
+                        lock(&session.stream_views).remove(&sid);
+                        lock(&session.stream_cursors).remove(&sid);
+                        if let Some(slot) = lock(&session.extra_streams).remove(&sid) {
+                            slot.presenter.detach();
+                            if let Some(mut d) = lock(&slot.cursor).detach() {
+                                d.reset();
+                            }
+                        }
+                        if session.focused_stream.load(Relaxed) == sid {
+                            session.set_focused_stream(0);
+                        } else if lock(&session.extra_streams).is_empty() {
+                            lock(&session.cursor).set_unfocused(false);
+                        }
+                    }
+                    core.events.send(
+                        tag,
+                        EventBody::StreamClosed(StreamClosedEvent {
+                            stream_id: sc.stream_id,
+                            reason: sc.reason,
+                        }),
+                    );
                 }
                 Ok(Some(ControlMsg { body: Some(ControlBody::Focus(focus)) })) => {
                     let class = FocusClass::try_from(focus.cls).unwrap_or(FocusClass::Default);
@@ -1919,7 +2642,19 @@ async fn stream_session(
                 Err(e) => break (DisconnectReason::Network, e.to_string()),
             },
             Some(cmd) = cmd_rx.recv() => match cmd {
-                SessionCtl::Stream(request) => {
+                SessionCtl::Stream {
+                    request,
+                    generation,
+                } => {
+                    if request.stream_id > 0 {
+                        let sid = request.stream_id.min(255) as u8;
+                        let valid = lock(&session.extra_streams).get(&sid).is_some_and(|s| {
+                            s.generation == generation && (request.close_stream || !s.closing)
+                        });
+                        if !valid {
+                            continue;
+                        }
+                    }
                     let _ = ctl_tx.send(ControlBody::Request(request));
                 }
                 SessionCtl::Control(body) => {
@@ -1953,7 +2688,7 @@ async fn stream_session(
                     warned_path = Some(path);
                     core.events.send(tag, EventBody::Warning(Warning::new(code, text, "")));
                 }
-                if let Some(media) = lock(&session.media).as_ref() {
+                if let Some(media) = lock(&session.primary_handle).as_ref() {
                     use std::sync::atomic::Ordering::Relaxed as R;
                     let s = &media.stats;
                     let g = *lock(&gate_stats);
@@ -2022,15 +2757,19 @@ async fn stream_session(
     }
     *lock(&session.command) = None;
     *lock(&session.clip) = None;
-    let media = lock(&session.media).take();
+    *lock(&session.primary_handle) = None;
+    for slot in lock(&session.extra_streams).values_mut() {
+        slot.handle = None;
+    }
+    let transport = lock(&session.transport).take();
     let rx = tokio::task::spawn_blocking(move || {
         // The clipboard first: the input thread may be asking it about a paste.
         if let Some(c) = clipboard {
             c.stop();
         }
         let rx = input_thread.and_then(|thread| thread.join().ok());
-        if let Some(m) = media {
-            m.stop();
+        if let Some(t) = transport {
+            t.shutdown();
         }
         rx
     })
@@ -2083,7 +2822,7 @@ fn log_stats(tag: u64, last: &mut Option<(Instant, Stats)>, now: &Stats) {
     nexa_media::diag!(
         "session {tag} picture: received {:.1} frames/s, decoded {:.1}, shown {:.1}, lost {}, \
          decode errors {}, {:.2} Mbit/s, round trip {} ms; ms (median/p99): host+network {}, \
-         decode queue {}, decode {}, present queue {}, present {}, total {}",
+         receive {}, decode queue {}, decode {}, present queue {}, present {}, total {}",
         rate(now.complete, before.complete),
         rate(now.decoded, before.decoded),
         rate(now.presented, before.presented),
@@ -2092,6 +2831,7 @@ fn log_stats(tag: u64, last: &mut Option<(Instant, Stats)>, now: &Stats) {
         rate(now.rx_bytes, before.rx_bytes) * 8.0 / 1e6,
         now.rtt_us / 1000,
         ms(S::HostAndNetwork),
+        ms(S::Receive),
         ms(S::DecodeQueue),
         ms(S::Decode),
         ms(S::PresentQueue),

@@ -306,13 +306,17 @@ fn describe(d: &LinuxDisplay, regions: &[EisRegion]) -> ScreenInfo {
         (d.origin_points, d.size_points)
     };
 
+    let uid = nexa_agent::stable_display_uid(&format!("linux:{}", d.connector));
     ScreenInfo {
         display_id: d.display_id,
+        uid,
         origin_points,
         size_points,
         size_pixels: d.size_pixels,
         refresh_hz: d.refresh_hz,
         name: d.name.clone(),
+        resizable: d.resizable,
+        scale_x100: (d.scale * 100.0).round().clamp(50.0, 400.0) as u32,
     }
 }
 
@@ -366,6 +370,26 @@ impl Platform for RealPlatform {
         create_encoder(config)
     }
 
+    fn encoder_for(
+        &self,
+        config: EncoderConfig,
+        force_software: bool,
+    ) -> nexa_media::Result<Box<dyn Encoder>> {
+        if force_software {
+            Ok(Box::new(nexa_media::linux::OpenH264Encoder::new(config)?))
+        } else {
+            create_encoder(config)
+        }
+    }
+
+    fn hardware_encoder_active(&self) -> bool {
+        nexa_media::linux::probe_report().primary.is_hardware()
+    }
+
+    fn sw_profile(&self) -> Option<nexa_media::sw_probe::SwEncodeProfile> {
+        Some(nexa_media::linux::encode::openh264::sw_profile())
+    }
+
     fn input_available(&self) -> bool {
         self.eis_available.load(Relaxed)
     }
@@ -407,6 +431,92 @@ impl Platform for RealPlatform {
         *self.clipboard_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&shared));
         Ok(Box::new(SharedClipboard(shared)))
     }
+
+    fn resize_display(
+        &self,
+        display_uid: u64,
+        display_id: u32,
+        req_w: u32,
+        req_h: u32,
+        scale_x100: u32,
+        max_w: u32,
+        max_h: u32,
+        max_pixels: u64,
+        allow_dpi_sync: bool,
+        _journal: Option<&nexa_agent::DisplayRestoreJournal>,
+        _can_touch: &dyn Fn(u64) -> bool,
+    ) -> Result<Vec<u64>, String> {
+        use nexa_media::display_mode::{compute_target_pixels, is_significant_resize};
+        // Mutter virtual monitors clamp to 3840x2160; apply that realizable bound BEFORE
+        // aspect/DPI computation so portrait or ultrawide targets keep exact aspect ratio
+        // and subsequent resize checks compare against the same realizable geometry.
+        let (eff_max_w, eff_max_h) =
+            if self.broker.kind() == nexa_media::linux::BrokerKind::MutterDirect {
+                (max_w.min(3840), max_h.min(2160))
+            } else {
+                (max_w, max_h)
+            };
+        let (target_w, target_h) = compute_target_pixels(
+            req_w,
+            req_h,
+            scale_x100,
+            allow_dpi_sync,
+            eff_max_w,
+            eff_max_h,
+            max_pixels,
+        );
+        // Only apply temporary Mutter HiDPI scaling when `--allow-dpi-sync` is enabled;
+        // otherwise keep 1x logical scale so a HiDPI viewer never alters host scaling
+        // unexpectedly.
+        let eff_scale_x100 = if !allow_dpi_sync {
+            100
+        } else if target_w < req_w && scale_x100 > 100 {
+            ((u64::from(scale_x100) * u64::from(target_w)) / u64::from(req_w.max(1)))
+                .clamp(100, u64::from(scale_x100)) as u32
+        } else {
+            scale_x100
+        };
+        if let Ok(list) = self.broker.displays()
+            && let Some(cur) = list.iter().find(|d| d.display_id == display_id)
+        {
+            let cur_scale_x100 = (cur.scale * 100.0).round() as u32;
+            let want_scale = if eff_scale_x100 >= 100 {
+                eff_scale_x100
+            } else {
+                100
+            };
+            if !is_significant_resize(cur.size_pixels.0, cur.size_pixels.1, target_w, target_h)
+                && cur_scale_x100.abs_diff(want_scale) < 15
+            {
+                return Ok(Vec::new());
+            }
+        }
+        let (eff_w, eff_h, eff_scale) = self
+            .capture
+            .resize_display(display_id, target_w, target_h, eff_scale_x100)
+            .map_err(|e| e.to_string())?;
+        if self.broker.kind() == nexa_media::linux::BrokerKind::MutterDirect {
+            let _ = self.connect_fresh_eis();
+        }
+        eprintln!(
+            "nexa-agent: resized Linux virtual display #{display_id} to {eff_w}x{eff_h} @ {eff_scale:.2}x"
+        );
+        Ok(vec![display_uid])
+    }
+
+    fn restore_displays(
+        &self,
+        _journal: Option<&nexa_agent::DisplayRestoreJournal>,
+        _require_resizable: bool,
+        _extra_resizable: &[String],
+        _can_touch: &dyn Fn(u64) -> bool,
+    ) -> Result<(), String> {
+        self.capture.restore_displays().map_err(|e| e.to_string())?;
+        if self.broker.kind() == nexa_media::linux::BrokerKind::MutterDirect {
+            let _ = self.connect_fresh_eis();
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -426,6 +536,7 @@ mod tests {
             refresh_hz: 60,
             name: "Primary".into(),
             primary: true,
+            resizable: false,
         };
         let regs = vec![
             EisRegion {
@@ -820,6 +931,7 @@ mod tests {
                     scale: 1.0,
                     refresh_hz: 60,
                     primary: true,
+                    resizable: false,
                     name: "Portal-0".into(),
                     mapping_id: "portal-0".into(),
                 }])
@@ -888,6 +1000,7 @@ mod tests {
                     scale: 1.0,
                     refresh_hz: 60,
                     primary: true,
+                    resizable: false,
                     name: "Meta-0".into(),
                     mapping_id: "meta-0".into(),
                 }])

@@ -56,6 +56,9 @@ pub struct PointerMove {
     pub x: f64,
     #[prost(double, tag = "2")]
     pub y: f64,
+    /// Target stream slot on multi-monitor sessions (`0` = primary stream).
+    #[prost(uint32, tag = "3")]
+    pub stream_id: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -64,6 +67,9 @@ pub struct PointerButton {
     pub button: u32,
     #[prost(bool, tag = "2")]
     pub down: bool,
+    /// Target stream slot on multi-monitor sessions (`0` = primary stream).
+    #[prost(uint32, tag = "3")]
+    pub stream_id: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -86,6 +92,8 @@ pub struct SetMode {
     pub mode: i32,
     #[prost(uint32, tag = "2")]
     pub fps: u32,
+    #[prost(uint32, tag = "3")]
+    pub stream_id: u32,
 }
 
 /// Mute (false) or unmute the host's system audio. Needs the audio permission.
@@ -101,6 +109,8 @@ pub struct SetAudio {
 pub struct SetQuality {
     #[prost(uint32, tag = "1")]
     pub quality: u32,
+    #[prost(uint32, tag = "2")]
+    pub stream_id: u32,
 }
 
 /// How many lines the host sends: 0 fits this view, 1 the host's own pixels, more a cap.
@@ -108,6 +118,8 @@ pub struct SetQuality {
 pub struct SetResolution {
     #[prost(uint32, tag = "1")]
     pub lines: u32,
+    #[prost(uint32, tag = "2")]
+    pub stream_id: u32,
 }
 
 /// One key, as a USB HID usage on the keyboard page (0x07): the iOS keyboard bar and
@@ -131,6 +143,11 @@ pub struct KeyPress {
 pub struct SelectDisplay {
     #[prost(uint32, tag = "1")]
     pub display: u32,
+    #[prost(uint32, tag = "2")]
+    pub stream_id: u32,
+    /// Stable [`DisplayInfo::uid`]; when non-zero, host resolves strictly by UID.
+    #[prost(uint64, tag = "3")]
+    pub display_uid: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -195,6 +212,17 @@ pub enum Command {
     Key(KeyPress),
     #[prost(message, tag = "28")]
     System(SystemCommand),
+    #[prost(message, tag = "29")]
+    MatchDisplay(SetMatchDisplay),
+}
+
+/// Enable or disable dynamic host virtual-display resolution matching for a stream.
+#[derive(Clone, PartialEq, Message)]
+pub struct SetMatchDisplay {
+    #[prost(bool, tag = "1")]
+    pub enabled: bool,
+    #[prost(uint32, tag = "2")]
+    pub stream_id: u32,
 }
 
 /// Asks the host's system for something keys cannot (`nexa_session::proto::SystemAction`):
@@ -209,7 +237,7 @@ pub struct SystemCommand {
 pub struct SessionCommand {
     #[prost(
         oneof = "Command",
-        tags = "1, 2, 3, 4, 5, 6, 20, 21, 22, 23, 24, 25, 26, 27, 28"
+        tags = "1, 2, 3, 4, 5, 6, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
     )]
     pub cmd: Option<Command>,
 }
@@ -296,6 +324,15 @@ pub struct DisplayInfo {
     pub w: u32,
     #[prost(uint32, tag = "4")]
     pub h: u32,
+    /// Stable hardware-topology display UID (`0` for legacy hosts).
+    #[prost(uint64, tag = "5")]
+    pub uid: u64,
+    /// True when the host permits dynamic virtual-display resolution matching on this display.
+    #[prost(bool, tag = "6")]
+    pub resizable: bool,
+    /// Display logical scale factor × 100 (`0` = unspecified/100%).
+    #[prost(uint32, tag = "7")]
+    pub scale_x100: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -312,6 +349,9 @@ pub struct Connected {
     pub paired_now: bool,
     #[prost(message, repeated, tag = "20")]
     pub displays: Vec<DisplayInfo>,
+    /// Effective concurrent streams supported by this host (`>= 1`).
+    #[prost(uint32, tag = "21")]
+    pub max_streams: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -329,6 +369,28 @@ pub struct StreamChanged {
     /// Which display is streamed (`DisplayInfo.id`).
     #[prost(uint32, tag = "20")]
     pub display: u32,
+    /// Stream slot on this session (`0` = primary stream, `1..3` = secondary).
+    #[prost(uint32, tag = "21")]
+    pub stream_id: u32,
+    /// Stable [`DisplayInfo::uid`] bound to this stream (`0` for legacy hosts).
+    #[prost(uint64, tag = "22")]
+    pub display_uid: u64,
+}
+
+/// Host's attached displays changed (monitor plugged/unplugged or resized).
+#[derive(Clone, PartialEq, Message)]
+pub struct DisplaysChangedEvent {
+    #[prost(message, repeated, tag = "1")]
+    pub displays: Vec<DisplayInfo>,
+}
+
+/// An individual stream slot on this session closed without ending the session.
+#[derive(Clone, PartialEq, Message)]
+pub struct StreamClosedEvent {
+    #[prost(uint32, tag = "1")]
+    pub stream_id: u32,
+    #[prost(string, tag = "2")]
+    pub reason: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Enumeration)]
@@ -756,6 +818,10 @@ pub enum EventBody {
     Transfer(Transfer),
     #[prost(message, tag = "43")]
     Lan(LanDevices),
+    #[prost(message, tag = "44")]
+    DisplaysChanged(DisplaysChangedEvent),
+    #[prost(message, tag = "45")]
+    StreamClosed(StreamClosedEvent),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -764,7 +830,7 @@ pub struct Event {
     pub tag: u64,
     #[prost(
         oneof = "EventBody",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 40, 41, 42, 43"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 40, 41, 42, 43, 44, 45"
     )]
     pub body: Option<EventBody>,
 }
@@ -953,11 +1019,17 @@ mod tests {
     fn picture_commands_match_the_csharp_golden_bytes() {
         let cmd = |c| SessionCommand { cmd: Some(c) }.encode_to_vec();
         assert_eq!(
-            hex(&cmd(Command::Quality(SetQuality { quality: 3 }))),
+            hex(&cmd(Command::Quality(SetQuality {
+                quality: 3,
+                stream_id: 0,
+            }))),
             "ca01020803"
         );
         assert_eq!(
-            hex(&cmd(Command::Resolution(SetResolution { lines: 1080 }))),
+            hex(&cmd(Command::Resolution(SetResolution {
+                lines: 1080,
+                stream_id: 0,
+            }))),
             "d2010308b808"
         );
     }
@@ -975,7 +1047,11 @@ mod tests {
             "a20100"
         );
         assert_eq!(
-            hex(&cmd(Command::Display(SelectDisplay { display: 1 }))),
+            hex(&cmd(Command::Display(SelectDisplay {
+                display: 1,
+                stream_id: 0,
+                display_uid: 0,
+            }))),
             "aa01020801"
         );
         assert_eq!(
@@ -999,6 +1075,8 @@ mod tests {
             h: 0,
             fps: 0,
             display: 1,
+            stream_id: 0,
+            display_uid: 0,
         };
         assert_eq!(hex(&event(EventBody::Stream(stream))), "220708021002a00101");
         let stats = Stats {
@@ -1016,6 +1094,9 @@ mod tests {
             name: "d".into(),
             w: 2,
             h: 3,
+            uid: 0,
+            resizable: false,
+            scale_x100: 0,
         };
         let connected = Connected {
             host_name: "n".into(),

@@ -178,6 +178,69 @@ public class ConnectViewModelTests
         Assert.Contains("对方结束了会话", vm.Error?.Title);
         Assert.Empty(vm.Sessions);
     }
+
+    [Fact]
+    public void Multiple_errors_stack_dedupe_dismiss_and_auto_clear_on_reconnect()
+    {
+        var vm = Vm();
+        // Open two sessions against two different hosts.
+        vm.Address = "falcon.stormbird.xyz:47800";
+        vm.Code = "ABCD2345";
+        vm.ConnectCommand.Execute(null);
+        var tag1 = _client.Requests[^1].Tag;
+        _client.Raise(new ConnectedEvent(tag1, "11".PadRight(64, '1'), "falcon", new Permissions(true, true, true), 3, false));
+
+        vm.Address = "falcon-win11.stormbird.xyz:47810";
+        vm.Code = "ABCD2345";
+        vm.ConnectCommand.Execute(null);
+        var tag2 = _client.Requests[^1].Tag;
+        _client.Raise(new ConnectedEvent(tag2, "22".PadRight(64, '2'), "falcon-win11", new Permissions(true, true, true), 1, false));
+
+        // Both sessions drop unexpectedly: both errors stay visible (newest first), no overwrite.
+        _client.Raise(new DisconnectedEvent(tag1, DisconnectReason.Network, "dropped"));
+        _client.Raise(new DisconnectedEvent(tag2, DisconnectReason.HostEnded, "host closed"));
+        Assert.Equal(2, vm.Errors.Count);
+        Assert.True(vm.HasMultipleErrors);
+        Assert.Contains("falcon-win11", vm.Errors[0].Title);
+        Assert.Contains("falcon", vm.Errors[1].Title);
+
+        // Reconnecting to falcon clears only falcon's old error, leaving falcon-win11 intact.
+        vm.Address = "falcon.stormbird.xyz:47800";
+        vm.Code = "ABCD2345";
+        vm.ConnectCommand.Execute(null);
+        var tag3 = _client.Requests[^1].Tag;
+        _client.Raise(new ConnectedEvent(tag3, "11".PadRight(64, '1'), "falcon", new Permissions(true, true, true), 3, false));
+        Assert.Single(vm.Errors);
+        Assert.False(vm.HasMultipleErrors);
+        Assert.Contains("falcon-win11", vm.Errors[0].Title);
+
+        // Distinct connect failures cap at MaxErrors (3) and dedupe same target.
+        for (var i = 1; i <= 4; i++)
+        {
+            vm.Address = $"10.0.0.{i}:47800";
+            vm.Code = "ABCD2345";
+            vm.ConnectCommand.Execute(null);
+            _client.Raise(new DisconnectedEvent(_client.Requests[^1].Tag, DisconnectReason.TimedOut, $"t{i}"));
+        }
+        Assert.Equal(ConnectViewModel.MaxErrors, vm.Errors.Count);
+        Assert.Contains("t4", vm.Errors[0].Detail);
+
+        // Retrying the same target replaces its notice in place rather than duplicating.
+        vm.Address = "10.0.0.4:47800";
+        vm.Code = "ABCD2345";
+        vm.ConnectCommand.Execute(null);
+        _client.Raise(new DisconnectedEvent(_client.Requests[^1].Tag, DisconnectReason.AuthFailed, "bad"));
+        Assert.Equal(ConnectViewModel.MaxErrors, vm.Errors.Count);
+        Assert.Contains("bad", vm.Errors[0].Detail);
+
+        // Dismiss single removes only that item; DismissAllErrors clears everything.
+        vm.Errors[0].DismissCommand.Execute(null);
+        Assert.Equal(ConnectViewModel.MaxErrors - 1, vm.Errors.Count);
+        vm.DismissAllErrorsCommand.Execute(null);
+        Assert.Empty(vm.Errors);
+        Assert.False(vm.HasError);
+        Assert.Null(vm.Error);
+    }
 }
 
 public class SessionViewModelTests

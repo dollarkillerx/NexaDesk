@@ -519,6 +519,9 @@ public sealed partial class HostViewModel : ObservableObject
     public bool IsStarting => State == HostState.Starting;
     public bool IsHosting => State == HostState.Hosting;
     public bool HasError => Error != null;
+
+    [RelayCommand]
+    private void DismissError() => Error = null;
     public string CodeDisplay => Texts.GroupCode(Code);
 
     static readonly TimeSpan CopiedFor = TimeSpan.FromSeconds(2);
@@ -1180,7 +1183,7 @@ public sealed partial class MainViewModel : ObservableObject
         switch (await ServerTrust.EnsureAsync(server))
         {
             case TrustOutcome.NowTrusted when retryConnect:
-                Connect.Error = null;
+                Connect.ClearErrorsFor(address: Connect.Address);
                 if (Connect.ConnectCommand.CanExecute(null)) Connect.ConnectCommand.Execute(null);
                 if (Host.IsHosting) Host.Notice = L.Get("Trust.SavedHost");
                 break;

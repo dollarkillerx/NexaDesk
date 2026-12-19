@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "caps.json";
 /// Bumped when the probe changes what it measures.
-pub const PROBE_VERSION: u32 = 3;
+pub const PROBE_VERSION: u32 = 6;
 const MAX_ENTRIES: usize = 4;
 const MAX_FILE: u64 = 256 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
@@ -97,6 +97,7 @@ fn caps_of(j: &JsonCaps) -> Option<Caps> {
         rfi: j.rfi,
         ltr: j.ltr,
         max_fps: j.max_fps,
+        max_streams: 0,
     })
 }
 
@@ -214,6 +215,7 @@ mod tests {
             rfi: false,
             ltr: true,
             max_fps: fps,
+            max_streams: 0,
         }
     }
 
@@ -271,6 +273,7 @@ mod tests {
             rfi: false,
             ltr: false,
             max_fps: 60,
+            max_streams: 0,
         };
         assert_eq!(cached(&path, &key("b", "g"), || empty.clone()), empty);
         assert!(!path.exists());

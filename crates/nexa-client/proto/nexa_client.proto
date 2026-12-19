@@ -49,20 +49,22 @@ message SessionCommand {
     SetResolution resolution = 26;
     KeyPress key = 27;
     SystemCommand system = 28;
+    SetMatchDisplay match_display = 29;
   }
 }
-message PointerMove { double x = 1; double y = 2; }
-message PointerButton { uint32 button = 1; bool down = 2; }    // 0 left, 1 right, 2+ others
+message PointerMove { double x = 1; double y = 2; uint32 stream_id = 3; }
+message PointerButton { uint32 button = 1; bool down = 2; uint32 stream_id = 3; } // 0 left, 1 right, 2+ others
 message PointerWheel { sint32 dx = 1; sint32 dy = 2; }         // 1/120 notch; + is right/up
 message SendText { string utf8 = 1; }
-message SetMode { Mode mode = 1; uint32 fps = 2; }
+message SetMode { Mode mode = 1; uint32 fps = 2; uint32 stream_id = 3; }
 message SetClipboardPolicy { bool outbound = 1; bool inbound = 2; }
 message SetAudio { bool enabled = 1; }                         // mute is false; needs Permissions.audio
-message SetQuality { uint32 quality = 1; }                     // StreamQuality: 0 auto, 1 clear, 2 balanced, 3 weak
-message SetResolution { uint32 lines = 1; }                    // 0 fits the view, 1 the host's own pixels, more a cap
+message SetQuality { uint32 quality = 1; uint32 stream_id = 2; } // StreamQuality: 0 auto, 1 clear, 2 balanced, 3 weak
+message SetResolution { uint32 lines = 1; uint32 stream_id = 2; } // 0 fits the view, 1 the host's own pixels, more a cap
 message KeyPress { uint32 usage = 1; bool down = 2; bool exact = 3; }  // USB HID usage, keyboard page 0x07 (iOS); exact: already in the host's terms, past the keymap rules
 message SystemCommand { int32 action = 1; }                   // 0 locks the host's screen; needs Permissions.input
-message SelectDisplay { uint32 display = 1; }                  // a DisplayInfo.id from Connected
+message SetMatchDisplay { bool enabled = 1; uint32 stream_id = 2; } // dynamic virtual-display matching
+message SelectDisplay { uint32 display = 1; uint32 stream_id = 2; uint64 display_uid = 3; } // DisplayInfo.id + stable uid
 // §3.1 stream 4. Needs Permissions.file; only this side's own files can be sent.
 message SendFiles { repeated string paths = 1; }               // absolute paths, at most 100
 message CancelTransfer { uint64 id = 1; }                      // a Transfer.id, either direction
@@ -94,6 +96,8 @@ message Event {
     TailnetDevices tailnet = 41;     // tag 0: this machine's Tailscale and the peers that answer on the NexaDesk port
     Transfer transfer = 42;          // a file transfer of this session moved on
     LanDevices lan = 43;             // tag 0: hosts heard on the LAN over mDNS (§4.11)
+    DisplaysChangedEvent displays_changed = 44;
+    StreamClosedEvent stream_closed = 45;
   }
 }
 
@@ -101,7 +105,7 @@ message Event {
 message Ready { string this_device_key = 1; repeated KnownHost hosts = 2; string error = 3; }
 enum ConnectStage { STAGE_QUIC = 0; STAGE_RESOLVING = 1; STAGE_GATHERING = 2; STAGE_CHECKING = 3; }
 message Connecting { ConnectStage stage = 1; }
-message DisplayInfo { uint32 id = 1; string name = 2; uint32 w = 3; uint32 h = 4; }
+message DisplayInfo { uint32 id = 1; string name = 2; uint32 w = 3; uint32 h = 4; uint64 uid = 5; bool resizable = 6; uint32 scale_x100 = 7; }
 message Connected {
   string host_key = 1;
   string host_name = 2;
@@ -109,8 +113,14 @@ message Connected {
   uint32 host_os = 4;          // 0 unknown, 1 windows, 2 macos, 3 linux
   bool paired_now = 5;         // this connection added or replaced the pin
   repeated DisplayInfo displays = 20;
+  uint32 max_streams = 21;     // effective concurrent streams supported (>= 1)
 }
-message StreamChanged { uint32 codec = 1; Mode mode = 2; uint32 w = 3; uint32 h = 4; uint32 fps = 5; uint32 display = 20; }
+message StreamChanged {
+  uint32 codec = 1; Mode mode = 2; uint32 w = 3; uint32 h = 4; uint32 fps = 5;
+  uint32 display = 20; uint32 stream_id = 21; uint64 display_uid = 22;
+}
+message DisplaysChangedEvent { repeated DisplayInfo displays = 1; }
+message StreamClosedEvent { uint32 stream_id = 1; string reason = 2; }
 enum CaptureState {
   CAPTURE_INACTIVE = 0;
   CAPTURE_ACTIVE = 1;

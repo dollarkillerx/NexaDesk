@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use crate::{
     CaptureConfig, CaptureEvent, CapturedFrame, Capturer, CursorImage, CursorSample, CursorSource,
-    DisplayMode, MediaError, NativeImage, Rect, Result,
+    DisplayMode, MediaError, NativeImage, Rect, Result, advance_capture_grid,
     fanout::{Fanout, Feed, Source, Update},
-    frame::{BgraFrame, FrameBuf, FramePool, GpuSurfaceOps},
+    frame::{BgraFrame, FrameBuf, FramePool, GpuSurfaceOps, next_content_epoch},
 };
 
 use super::broker::{SessionBroker, StreamBackend, StreamTarget};
@@ -34,17 +34,75 @@ pub struct SharedCursor {
     pub visible: bool,
 }
 
+#[derive(Clone)]
+struct CursorMirror {
+    global: Arc<Mutex<SharedCursor>>,
+    transform: Arc<Mutex<(f64, f64, f64)>>,
+}
+
 /// Thread-safe cursor state updated by PipeWire `SPA_META_Cursor` metadata.
+///
+/// Per-display hubs mirror updates atomically to the global host cursor hub (used by
+/// `LinuxCursorSource` for remote-cursor mode), transforming display-local pixel
+/// coordinates into global host logical points via `(origin_points, scale)`, while keeping
+/// each display's local software-blended cursor state isolated.
 #[derive(Clone, Default)]
 pub struct CursorHub {
     inner: Arc<Mutex<SharedCursor>>,
+    mirror: Option<CursorMirror>,
 }
 
 impl CursorHub {
+    pub fn with_mirror(global: &CursorHub) -> Self {
+        Self::with_mirror_transform(global, (0.0, 0.0), 1.0)
+    }
+
+    pub fn with_mirror_transform(global: &CursorHub, origin_points: (f64, f64), scale: f64) -> Self {
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        Self {
+            inner: Arc::new(Mutex::new(SharedCursor::default())),
+            mirror: Some(CursorMirror {
+                global: Arc::clone(&global.inner),
+                transform: Arc::new(Mutex::new((origin_points.0, origin_points.1, s))),
+            }),
+        }
+    }
+
+    pub fn set_transform(&self, origin_points: (f64, f64), scale: f64) {
+        if let Some(ref m) = self.mirror {
+            let s = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
+            *m.transform.lock().unwrap_or_else(|e| e.into_inner()) =
+                (origin_points.0, origin_points.1, s);
+        }
+    }
+
+    fn publish_mirror(&self, snap: &SharedCursor) {
+        if let Some(ref m) = self.mirror {
+            let (ox, oy, scale) = *m.transform.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = m.global.lock().unwrap_or_else(|e| e.into_inner());
+            g.position = snap.position.map(|(x, y)| (ox + x / scale, oy + y / scale));
+            g.visible = snap.visible;
+            g.image = snap.image.clone();
+            g.image_id = snap.image_id;
+        }
+    }
+
     pub fn update_position(&self, x: f64, y: f64, visible: bool) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.position = Some((x, y));
-        g.visible = visible;
+        let snap = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.position = Some((x, y));
+            g.visible = visible;
+            g.clone()
+        };
+        self.publish_mirror(&snap);
     }
 
     pub fn update_image(&self, img: CursorImage) {
@@ -55,9 +113,14 @@ impl CursorHub {
         img.hot_y.to_bits().hash(&mut h);
         img.rgba.hash(&mut h);
         let id = h.finish().max(1);
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.image = Some(Arc::new(img));
-        g.image_id = id;
+        let arc = Arc::new(img);
+        let snap = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.image = Some(arc);
+            g.image_id = id;
+            g.clone()
+        };
+        self.publish_mirror(&snap);
     }
 
     pub fn snapshot(&self) -> SharedCursor {
@@ -114,13 +177,25 @@ pub(crate) struct CapturedPicture {
     pub(crate) surface: PictureSurface,
     pub(crate) captured_at: Instant,
     pub(crate) dirty: Vec<Rect>,
-    pub(crate) cursor: SharedCursor,
 }
+
+enum PwControl {
+    Quit,
+    Resize {
+        width: u32,
+        height: u32,
+        req_gen: u64,
+        ack: mpsc::SyncSender<Result<(u32, u32)>>,
+    },
+    CancelResize(u64),
+}
+
+static PW_RESIZE_GEN: AtomicU64 = AtomicU64::new(1);
 
 struct PwSource {
     rx: Receiver<PwEvent>,
     stop: Arc<AtomicBool>,
-    quit: Option<pipewire::channel::Sender<()>>,
+    ctrl: Option<pipewire::channel::Sender<PwControl>>,
     thread: Option<JoinHandle<()>>,
     info: StreamTarget,
 }
@@ -132,34 +207,45 @@ pub(crate) enum PwEvent {
 }
 
 impl PwSource {
-    fn open(target: StreamTarget, cursor_hub: CursorHub) -> Result<Self> {
+    fn open(
+        target: StreamTarget,
+        cursor_hub: CursorHub,
+        ctrl_slot: Arc<Mutex<Option<pipewire::channel::Sender<PwControl>>>>,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<PwEvent>(2);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let info = target.clone();
+        let initial_virtual_size = if target.connector == "__virtual__" {
+            Some((target.width, target.height))
+        } else {
+            None
+        };
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
 
-        let (quit, thread) = match target.backend {
+        let (ctrl, thread) = match target.backend {
             StreamBackend::PipeWire {
                 pipewire_fd,
                 node_id,
             } => {
-                let (quit_tx, quit_rx) = pipewire::channel::channel::<()>();
+                let (ctrl_tx, ctrl_rx) = pipewire::channel::channel::<PwControl>();
+                *ctrl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctrl_tx.clone());
                 let thread = thread::Builder::new()
                     .name(format!("pw-vid-{node_id}"))
                     .spawn(move || {
                         run_video_loop(
                             node_id,
                             pipewire_fd,
+                            initial_virtual_size,
                             tx,
-                            quit_rx,
+                            ctrl_rx,
                             stop_bg,
                             cursor_hub,
                             ready_tx,
                         );
                     })
                     .map_err(|e| MediaError::Other(format!("spawn pw-vid: {e}")))?;
-                (Some(quit_tx), thread)
+                (Some(ctrl_tx), thread)
             }
             StreamBackend::ExtWayland {
                 wayland_display,
@@ -186,7 +272,7 @@ impl PwSource {
             Ok(Ok(())) => Ok(Self {
                 rx,
                 stop,
-                quit,
+                ctrl,
                 thread: Some(thread),
                 info,
             }),
@@ -196,8 +282,8 @@ impl PwSource {
             }
             Err(_) => {
                 stop.store(true, Relaxed);
-                if let Some(q) = quit {
-                    let _ = q.send(());
+                if let Some(q) = ctrl {
+                    let _ = q.send(PwControl::Quit);
                 }
                 let _ = thread.join();
                 Err(MediaError::Other("Linux video capture stream init timed out".into()))
@@ -209,8 +295,8 @@ impl PwSource {
 impl Drop for PwSource {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
-        if let Some(q) = self.quit.take() {
-            let _ = q.send(());
+        if let Some(q) = self.ctrl.take() {
+            let _ = q.send(PwControl::Quit);
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -239,10 +325,17 @@ impl Source for PwSource {
 
 static PW_FANOUT: Fanout<PwSource> = Fanout::new();
 
+type PwCtrlSlot = Arc<Mutex<Option<pipewire::channel::Sender<PwControl>>>>;
+
 /// Shared capture hub across all Linux sessions (`MAX_SESSIONS = 4`).
 pub struct LinuxCaptureHub {
     broker: Arc<dyn SessionBroker>,
     cursor: CursorHub,
+    /// Per-display cursor hubs so software cursor blending uses each display's live
+    /// coordinates without cross-monitor contamination.
+    display_cursors: Mutex<std::collections::HashMap<u32, CursorHub>>,
+    /// Latest PipeWire control sender per `display_id` for live virtual-monitor resize.
+    controls: Mutex<std::collections::HashMap<u32, PwCtrlSlot>>,
 }
 
 impl LinuxCaptureHub {
@@ -250,6 +343,8 @@ impl LinuxCaptureHub {
         Arc::new(Self {
             broker,
             cursor: CursorHub::default(),
+            display_cursors: Mutex::new(std::collections::HashMap::new()),
+            controls: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -259,27 +354,204 @@ impl LinuxCaptureHub {
 
     pub fn open_capturer(&self, config: CaptureConfig) -> Result<Box<dyn Capturer>> {
         let target = self.broker.ensure_stream(config.display)?;
-        let cursor = self.cursor.clone();
-        let feed = PW_FANOUT.subscribe(config.display, || PwSource::open(target.clone(), cursor))?;
+        let (origin_points, display_scale) = self
+            .broker
+            .displays()
+            .ok()
+            .and_then(|list| list.into_iter().find(|d| d.display_id == config.display))
+            .map_or(((0.0, 0.0), 1.0), |d| (d.origin_points, d.scale));
+        let display_cursor = {
+            let mut map = self
+                .display_cursors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let hub = map
+                .entry(config.display)
+                .or_insert_with(|| {
+                    CursorHub::with_mirror_transform(&self.cursor, origin_points, display_scale)
+                })
+                .clone();
+            hub.set_transform(origin_points, display_scale);
+            hub
+        };
+        let source_cursor = display_cursor.clone();
+        let ctrl_slot = {
+            let mut map = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(config.display)
+                    .or_insert_with(|| Arc::new(Mutex::new(None))),
+            )
+        };
+        let feed = PW_FANOUT.subscribe(config.display, || {
+            PwSource::open(target.clone(), source_cursor, ctrl_slot)
+        })?;
         let init_size = (feed.info().width, feed.info().height);
+        let interval = Duration::from_secs_f64(1.0 / f64::from(config.fps.max(1)));
         Ok(Box::new(LinuxCapturer {
             feed,
             config,
+            cursor_hub: display_cursor,
+            interval,
+            next_at: Instant::now(),
             last_size: init_size,
             last_seq: 0,
             last_cursor_rect: None,
+            last_cursor_state: None,
         }))
+    }
+
+    /// Resizes a Mutter virtual monitor live by renegotiating PipeWire `SPA_FORMAT_VIDEO_size`,
+    /// waiting for PipeWire format confirmation, and only then committing the observed
+    /// geometry and applying a temporary (`method = 1`, non-persistent) HiDPI scale.
+    pub fn resize_display(
+        &self,
+        display_id: u32,
+        width: u32,
+        height: u32,
+        scale_x100: u32,
+    ) -> Result<(u32, u32, f64)> {
+        let (eff_w, eff_h, _) = self
+            .broker
+            .resize_display(display_id, width, height, scale_x100)?;
+        let sender = {
+            let map = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&display_id)
+                .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        };
+        let tx = sender.ok_or_else(|| {
+            MediaError::Other(format!(
+                "no active PipeWire control channel for display #{display_id}"
+            ))
+        })?;
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<Result<(u32, u32)>>(1);
+        let req_gen = PW_RESIZE_GEN.fetch_add(1, Relaxed);
+        tx.send(PwControl::Resize {
+            width: eff_w,
+            height: eff_h,
+            req_gen,
+            ack: ack_tx,
+        })
+        .map_err(|_| MediaError::Other("PipeWire control channel closed".into()))?;
+        let (obs_w, obs_h) = match ack_rx.recv_timeout(Duration::from_millis(1500)) {
+            Ok(res) => res?,
+            Err(_) => {
+                let _ = tx.send(PwControl::CancelResize(req_gen));
+                return Err(MediaError::Other(format!(
+                    "timed out waiting for PipeWire format renegotiation to {eff_w}x{eff_h}"
+                )));
+            }
+        };
+        let applied_scale = self
+            .broker
+            .commit_virtual_geometry(obs_w, obs_h, scale_x100)
+            .unwrap_or(1.0);
+        if let Some(hub) = self
+            .display_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&display_id)
+            .cloned()
+        {
+            let origin = self
+                .broker
+                .displays()
+                .ok()
+                .and_then(|list| list.into_iter().find(|d| d.display_id == display_id))
+                .map_or((0.0, 0.0), |d| d.origin_points);
+            hub.set_transform(origin, applied_scale);
+        }
+        Ok((obs_w, obs_h, applied_scale))
+    }
+
+    /// Restores any dynamically resized virtual monitor back to its default geometry.
+    pub fn restore_displays(&self) -> Result<()> {
+        let senders: Vec<(u32, pipewire::channel::Sender<PwControl>)> = {
+            let map = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter_map(|(&id, slot)| {
+                    slot.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .map(|tx| (id, tx))
+                })
+                .collect()
+        };
+        let mut failures: Vec<String> = Vec::new();
+        for (id, tx) in senders {
+            let (ack_tx, ack_rx) = mpsc::sync_channel::<Result<(u32, u32)>>(1);
+            let req_gen = PW_RESIZE_GEN.fetch_add(1, Relaxed);
+            if tx
+                .send(PwControl::Resize {
+                    width: 1920,
+                    height: 1080,
+                    req_gen,
+                    ack: ack_tx,
+                })
+                .is_err()
+            {
+                failures.push(format!("display #{id}: PipeWire control channel closed"));
+                continue;
+            }
+            match ack_rx.recv_timeout(Duration::from_millis(1500)) {
+                Ok(Ok((1920, 1080))) => {}
+                Ok(Ok((w, h))) => {
+                    failures.push(format!(
+                        "display #{id}: PipeWire negotiated {w}x{h} instead of 1920x1080"
+                    ));
+                }
+                Ok(Err(e)) => {
+                    failures.push(format!("display #{id}: PipeWire restore failed: {e}"));
+                }
+                Err(_) => {
+                    let _ = tx.send(PwControl::CancelResize(req_gen));
+                    failures.push(format!(
+                        "display #{id}: timed out waiting for PipeWire restore to 1920x1080"
+                    ));
+                }
+            }
+        }
+        if !failures.is_empty() {
+            return Err(MediaError::Other(failures.join("; ")));
+        }
+        self.broker.restore_displays()?;
+        let hubs: Vec<(u32, CursorHub)> = self
+            .display_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(&id, hub)| (id, hub.clone()))
+            .collect();
+        for (id, hub) in hubs {
+            let origin = self
+                .broker
+                .displays()
+                .ok()
+                .and_then(|list| list.into_iter().find(|d| d.display_id == id))
+                .map_or((0.0, 0.0), |d| d.origin_points);
+            hub.set_transform(origin, 1.0);
+        }
+        Ok(())
     }
 }
 
 pub struct LinuxCapturer {
     feed: Feed<PwSource>,
     config: CaptureConfig,
+    /// Per-display live cursor state (used when `config.show_cursor` is true so
+    /// pointer-only updates always blend the latest cursor rather than the stale
+    /// snapshot from the last desktop picture).
+    cursor_hub: CursorHub,
+    /// Target frame interval enforced on a fixed grid (updated in place by `set_fps`).
+    interval: Duration,
+    next_at: Instant,
     last_size: (u32, u32),
     /// Last delivered picture sequence number (`0` before the first frame).
     last_seq: u64,
     /// Per-Feed last software-blended cursor rectangle (for erasing old cursor on move).
     last_cursor_rect: Option<Rect>,
+    /// Last blended cursor identity `(rect, image_id, visible)` for deduping unchanged
+    /// pointer-only notifications.
+    last_cursor_state: Option<(Option<Rect>, u64, bool)>,
 }
 
 /// Computes the clamped cursor rectangle on a `frame_w × frame_h` surface.
@@ -353,21 +625,34 @@ fn compute_dirty_rects(
 
 impl Capturer for LinuxCapturer {
     fn next(&mut self, timeout: Duration) -> Result<CaptureEvent> {
-        let pic = match self.feed.next(timeout, self.config.show_cursor) {
+        // Respect target FPS cap (e.g. 30 fps on 1440p or in-place EncodeBudget throttles)
+        // on a fixed grid while letting the first two frames after an idle gap pass without
+        // stalling (`Fanout` always keeps the newest picture).
+        let now = Instant::now();
+        if let Some(wait) = self
+            .next_at
+            .checked_duration_since(now)
+            .and_then(|d| d.checked_sub(Duration::from_millis(1)))
+            && !wait.is_zero()
+        {
+            thread::sleep(wait.min(timeout));
+        }
+        let (pic, is_pointer_only) = match self.feed.next(timeout, self.config.show_cursor) {
             Update::Idle => return Ok(CaptureEvent::Idle),
             Update::Lost => return Ok(CaptureEvent::AccessLost),
             Update::Failed(e) => return Err(e),
             Update::Pointer => match self.feed.latest() {
-                Some(p) => p,
+                Some(p) => (p, true),
                 None => return Ok(CaptureEvent::Idle),
             },
-            Update::Picture(p) => p,
+            Update::Picture(p) => (p, false),
         };
         let sz = pic.surface.dimensions();
         if self.last_size != (0, 0) && sz != self.last_size {
             self.last_size = sz;
             self.last_seq = 0;
             self.last_cursor_rect = None;
+            self.last_cursor_state = None;
             return Ok(CaptureEvent::ModeChanged(DisplayMode {
                 width: sz.0,
                 height: sz.1,
@@ -376,14 +661,24 @@ impl Capturer for LinuxCapturer {
         }
         self.last_size = sz;
 
-        let cur_cursor_rect = if self.config.show_cursor
-            && pic.cursor.visible
-            && let (Some((cx, cy)), Some(img)) = (pic.cursor.position, &pic.cursor.image)
+        let cursor = self.config.show_cursor.then(|| self.cursor_hub.snapshot());
+        let cur_cursor_rect = if let Some(ref c) = cursor
+            && c.visible
+            && let (Some((cx, cy)), Some(img)) = (c.position, &c.image)
         {
             cursor_rect(cx, cy, img, sz.0, sz.1)
         } else {
             None
         };
+        let cur_cursor_state = cursor
+            .as_ref()
+            .map(|c| (cur_cursor_rect, c.image_id, c.visible));
+
+        // On pointer-only updates (`pic.seq == self.last_seq`), skip blending and encoding
+        // when the clipped cursor rect, visibility, and shape did not actually change.
+        if pic.seq == self.last_seq && cur_cursor_state == self.last_cursor_state {
+            return Ok(CaptureEvent::Idle);
+        }
 
         let Some(dirty) = compute_dirty_rects(
             self.last_seq,
@@ -397,17 +692,23 @@ impl Capturer for LinuxCapturer {
         };
         self.last_seq = pic.seq;
         self.last_cursor_rect = cur_cursor_rect;
+        self.last_cursor_state = cur_cursor_state;
 
-        let image = if self.config.show_cursor
-            && pic.cursor.visible
-            && let (Some((cx, cy)), Some(img)) = (pic.cursor.position, &pic.cursor.image)
+        let image = if let Some(ref c) = cursor
+            && c.visible
+            && let (Some((cx, cy)), Some(img)) = (c.position, &c.image)
         {
-            let base = match &pic.surface {
-                PictureSurface::Bgra(b) => Arc::clone(b),
-                PictureSurface::Gpu(g) => g.readback_bgra()?,
+            let mut blended = match &pic.surface {
+                PictureSurface::Bgra(b) => (**b).clone(),
+                PictureSurface::Gpu(g) => {
+                    let read = g.readback_bgra()?;
+                    Arc::try_unwrap(read).unwrap_or_else(|arc| (*arc).clone())
+                }
             };
-            let mut blended = (*base).clone();
             blend_cursor_bgra(&mut blended, cx, cy, img);
+            // Every cursor-blended frame carries its own unique process-wide epoch so
+            // encoders never mistake a moved cursor for the previous base picture.
+            blended.content_epoch = next_content_epoch();
             NativeImage::Bgra(Arc::new(blended))
         } else {
             match &pic.surface {
@@ -416,11 +717,28 @@ impl Capturer for LinuxCapturer {
             }
         };
 
+        // Advance the pacing grid only when a real frame is returned (never on
+        // hidden-cursor or unchanged pointer updates that return `Idle`).
+        let wake = Instant::now();
+        self.next_at = advance_capture_grid(self.next_at, wake, self.interval);
+
+        // Stamp newly composed pointer-only frames at sampling time so moving the cursor
+        // after an idle stretch does not inherit seconds-old `pic.captured_at`.
+        let captured_at = if is_pointer_only {
+            wake
+        } else {
+            pic.captured_at
+        };
+
         Ok(CaptureEvent::Frame(CapturedFrame {
             image,
-            captured_at: pic.captured_at,
+            captured_at,
             dirty,
         }))
+    }
+
+    fn set_fps(&mut self, fps: u32) {
+        self.interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
     }
 }
 
@@ -575,18 +893,20 @@ fn inspect_format_modifier(param: &libspa::pod::Pod) -> (bool, bool, Option<u64>
 }
 
 fn renegotiate_stream_to_memfd(stream: &pipewire::stream::Stream) {
-    let memfd_fmt = build_video_format_pod(None, None);
+    let memfd_fmt = build_video_format_pod(None, None, None);
     if let Some(pod) = libspa::pod::Pod::from_bytes(&memfd_fmt) {
         let mut params = [pod];
         let _ = stream.update_params(&mut params);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_video_loop(
     node_id: u32,
     pw_fd: Option<Arc<std::os::fd::OwnedFd>>,
+    initial_size: Option<(u32, u32)>,
     tx: SyncSender<PwEvent>,
-    quit_rx: pipewire::channel::Receiver<()>,
+    ctrl_rx: pipewire::channel::Receiver<PwControl>,
     stop: Arc<AtomicBool>,
     cursor_hub: CursorHub,
     ready: mpsc::Sender<Result<()>>,
@@ -596,20 +916,20 @@ fn run_video_loop(
         let _ = ready.send(Err(MediaError::Other("pw MainLoop::new failed".into())));
         return;
     };
-    let Ok(context) = pipewire::context::ContextBox::new(mainloop.loop_(), None) else {
+    let Ok(context) = pipewire::context::ContextRc::new(&mainloop, None) else {
         let _ = ready.send(Err(MediaError::Other("pw Context::new failed".into())));
         return;
     };
     let core = if let Some(ref fd) = pw_fd {
         match fd.try_clone() {
-            Ok(dup_fd) => context.connect_fd(dup_fd, None),
+            Ok(dup_fd) => context.connect_fd_rc(dup_fd, None),
             Err(e) => {
                 let _ = ready.send(Err(MediaError::Other(format!("dup PipeWire fd: {e}"))));
                 return;
             }
         }
     } else {
-        context.connect(None)
+        context.connect_rc(None)
     };
     let Ok(core) = core else {
         let _ = ready.send(Err(MediaError::Other("pw Context::connect failed".into())));
@@ -622,16 +942,20 @@ fn run_video_loop(
         *pipewire::keys::MEDIA_ROLE => "Screen",
     };
 
-    let Ok(stream) = pipewire::stream::StreamBox::new(&core, "nexadesk-video", props) else {
+    let Ok(stream) = pipewire::stream::StreamRc::new(core, "nexadesk-video", props) else {
         let _ = ready.send(Err(MediaError::Other("pw Stream::new failed".into())));
         return;
     };
 
-    let epoch = Arc::new(AtomicU64::new(1));
     let pic_seq = Arc::new(AtomicU64::new(1));
     let frame_pool = FramePool::default();
     let fmt_state = Arc::new(Mutex::new(NegotiatedFormat::default()));
     let fmt_param = Arc::clone(&fmt_state);
+    let fmt_ctrl = Arc::clone(&fmt_state);
+    type PendingResize = Mutex<Option<(u32, u32, u64, mpsc::SyncSender<Result<(u32, u32)>>)>>;
+    let pending_resize: Arc<PendingResize> = Arc::new(Mutex::new(None));
+    let pending_resize_param = Arc::clone(&pending_resize);
+    let pending_resize_ctrl = Arc::clone(&pending_resize);
     let tx_state = tx.clone();
 
     // Decide once at stream startup whether in-callback EGL-CUDA DMA-BUF zero-copy is eligible.
@@ -710,9 +1034,12 @@ fn run_video_loop(
                 // unfixated choice of modifiers, reply with the fixated EnumFormat pod
                 // (plus MemFd fallback) and wait for the fixated `param_changed` callback.
                 if allow_dmabuf && modifier_is_choice {
-                    let fixated_pod =
-                        build_video_format_pod(None, Some((size.width, size.height, info.format(), modifier)));
-                    let memfd_pod = build_video_format_pod(None, None);
+                    let fixated_pod = build_video_format_pod(
+                        None,
+                        Some((size.width, size.height, info.format(), modifier)),
+                        None,
+                    );
+                    let memfd_pod = build_video_format_pod(None, None, None);
                     if let (Some(p1), Some(p2)) = (
                         libspa::pod::Pod::from_bytes(&fixated_pod),
                         libspa::pod::Pod::from_bytes(&memfd_pod),
@@ -769,6 +1096,18 @@ fn run_video_loop(
                     .collect();
                 if !pods.is_empty() {
                     let _ = stream.update_params(&mut pods);
+                }
+                if size.width > 0 && size.height > 0 {
+                    let mut pending = pending_resize_param
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some((want_w, want_h, _, _)) = pending.as_ref()
+                        && size.width == *want_w
+                        && size.height == *want_h
+                        && let Some((_, _, _, ack)) = pending.take()
+                    {
+                        let _ = ack.try_send(Ok((size.width, size.height)));
+                    }
                 }
             }
         })
@@ -888,6 +1227,9 @@ fn run_video_loop(
                 (g.width, g.height, g.is_rgbx, g.modifier)
             };
             if fmt.0 == 0 || fmt.1 == 0 {
+                if !dirty.is_empty() || !cursor_changed {
+                    pic_seq.fetch_add(1, Relaxed);
+                }
                 return;
             }
 
@@ -902,6 +1244,9 @@ fn run_video_loop(
                 &[]
             };
             if datas.is_empty() {
+                if !dirty.is_empty() || !cursor_changed {
+                    pic_seq.fetch_add(1, Relaxed);
+                }
                 if cursor_changed {
                     let _ = tx.try_send(PwEvent::Pointer);
                 }
@@ -910,6 +1255,9 @@ fn run_video_loop(
 
             let d0 = &datas[0];
             if d0.chunk.is_null() {
+                if !dirty.is_empty() || !cursor_changed {
+                    pic_seq.fetch_add(1, Relaxed);
+                }
                 if cursor_changed {
                     let _ = tx.try_send(PwEvent::Pointer);
                 }
@@ -969,6 +1317,7 @@ fn run_video_loop(
                         eprintln!(
                             "[nexa-media/pipewire] NVIDIA DMA-BUF missing SPA_META_SyncTimeline; locking and renegotiating stream to FramePool MemFd"
                         );
+                        pic_seq.fetch_add(1, Relaxed);
                         dmabuf_locked_proc.store(true, Relaxed);
                         renegotiate_stream_to_memfd(stream);
                         return;
@@ -982,7 +1331,7 @@ fn run_video_loop(
                         }
                         // DRM_FORMAT_XRGB8888 ('XR24') / DRM_FORMAT_XBGR8888 ('XB24')
                         let fourcc: u32 = if fmt.2 { 0x3432_4258 } else { 0x3432_5258 };
-                        let content_epoch = epoch.fetch_add(1, Relaxed);
+                        let content_epoch = next_content_epoch();
                         match importer.import_in_callback(
                             d0.fd as i32,
                             fourcc,
@@ -1001,7 +1350,6 @@ fn run_video_loop(
                                     surface: PictureSurface::Gpu(gpu_surf),
                                     captured_at,
                                     dirty: Vec::new(), // Drop dirty-row partial upload on GPU zero-copy path
-                                    cursor: cursor_hub.snapshot(),
                                 };
                                 let _ = tx.try_send(PwEvent::Picture(pic));
                                 return;
@@ -1010,6 +1358,7 @@ fn run_video_loop(
                                 eprintln!(
                                     "[nexa-media/pipewire] EGL-CUDA DMA-BUF import failed ({e}); locking and renegotiating stream to FramePool MemFd"
                                 );
+                                pic_seq.fetch_add(1, Relaxed);
                                 dmabuf_locked_proc.store(true, Relaxed);
                                 renegotiate_stream_to_memfd(stream);
                                 return;
@@ -1019,6 +1368,8 @@ fn run_video_loop(
                 }
                 // In-flight DMA-BUF arrived while locked off / renegotiating back to MemFd:
                 // signal release timeline if present and drop cleanly (never mmap/read DmaBuf).
+                // Bump `pic_seq` so the next delivered frame cannot inherit stale partial damage.
+                pic_seq.fetch_add(1, Relaxed);
                 if let (Some((tl, tl_ptr)), Some(importer)) = (timeline, egl_cuda.as_ref()) {
                     unsafe {
                         (*tl_ptr).flags &= !libspa::sys::SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE;
@@ -1084,7 +1435,7 @@ fn run_video_loop(
                 && stride >= fmt.0.saturating_mul(4)
                 && data.len() >= needed
             {
-                let content_epoch = epoch.fetch_add(1, Relaxed);
+                let content_epoch = next_content_epoch();
                 // Increment `seq` before `try_send` so a dropped frame leaves a gap
                 // (`pic.seq > last_seq + 1`), forcing full-frame upload on the next frame.
                 let seq = pic_seq.fetch_add(1, Relaxed);
@@ -1099,9 +1450,12 @@ fn run_video_loop(
                     })),
                     captured_at,
                     dirty,
-                    cursor: cursor_hub.snapshot(),
                 };
                 let _ = tx.try_send(PwEvent::Picture(pic));
+            } else {
+                // Non-empty PipeWire buffer could not be mapped/copied: bump `pic_seq` so
+                // the next delivered picture falls back to full-frame damage.
+                pic_seq.fetch_add(1, Relaxed);
             }
         })
         .register()
@@ -1116,9 +1470,9 @@ fn run_video_loop(
     // Build SPA_PARAM_EnumFormat negotiating BGRx / BGRA / RGBx / RGBA up to 4K@120.
     // When EGL-CUDA DMA-BUF zero-copy is enabled, offer a modifier-bearing EnumFormat first
     // followed by a MemFd fallback EnumFormat so compositors can negotiate explicit-sync DMA-BUF.
-    let memfd_pod = build_video_format_pod(None, None);
+    let memfd_pod = build_video_format_pod(None, None, initial_size);
     let dmabuf_pod = if !dmabuf_locked_off.load(Relaxed) && !egl_modifiers.is_empty() {
-        Some(build_video_format_pod(Some(&egl_modifiers), None))
+        Some(build_video_format_pod(Some(&egl_modifiers), None, initial_size))
     } else {
         None
     };
@@ -1139,9 +1493,80 @@ fn run_video_loop(
     }
 
     let loop_weak = mainloop.downgrade();
-    let _attached = quit_rx.attach(mainloop.loop_(), move |_| {
-        if let Some(ml) = loop_weak.upgrade() {
-            ml.quit();
+    let stream_ctrl = stream.clone();
+    let dmabuf_ctrl = Arc::clone(&dmabuf_locked_off);
+    let mods_ctrl = egl_modifiers.clone();
+    let _attached = ctrl_rx.attach(mainloop.loop_(), move |msg| match msg {
+        PwControl::Quit => {
+            if let Some(ml) = loop_weak.upgrade() {
+                ml.quit();
+            }
+        }
+        PwControl::CancelResize(req_gen) => {
+            let mut pending = pending_resize_ctrl
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pending.as_ref().is_some_and(|(_, _, g, _)| *g == req_gen) {
+                *pending = None;
+            }
+        }
+        PwControl::Resize {
+            width: w,
+            height: h,
+            req_gen,
+            ack,
+        } => {
+            let cur = {
+                let g = fmt_ctrl.lock().unwrap_or_else(|e| e.into_inner());
+                (g.width, g.height)
+            };
+            if cur == (w, h) {
+                let _ = ack.try_send(Ok(cur));
+                return;
+            }
+            let memfd_pod = build_video_format_pod(None, None, Some((w, h)));
+            let dmabuf_pod = if !dmabuf_ctrl.load(Relaxed) && !mods_ctrl.is_empty() {
+                Some(build_video_format_pod(Some(&mods_ctrl), None, Some((w, h))))
+            } else {
+                None
+            };
+            let mut pods: Vec<&libspa::pod::Pod> = Vec::with_capacity(2);
+            if let Some(ref dp) = dmabuf_pod
+                && let Some(p) = libspa::pod::Pod::from_bytes(dp)
+            {
+                pods.push(p);
+            }
+            if let Some(p) = libspa::pod::Pod::from_bytes(&memfd_pod) {
+                pods.push(p);
+            }
+            if pods.is_empty() {
+                let _ = ack.try_send(Err(MediaError::Other(
+                    "failed to encode PipeWire format pod".into(),
+                )));
+                return;
+            }
+            {
+                let mut pending = pending_resize_ctrl
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((_, _, _, old_ack)) = pending.replace((w, h, req_gen, ack)) {
+                    let _ = old_ack.try_send(Err(MediaError::Other(
+                        "superseded by newer PipeWire resize request".into(),
+                    )));
+                }
+            }
+            if let Err(e) = stream_ctrl.update_params(&mut pods) {
+                let mut pending = pending_resize_ctrl
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if pending.as_ref().is_some_and(|(_, _, g, _)| *g == req_gen)
+                    && let Some((_, _, _, ack)) = pending.take()
+                {
+                    let _ = ack.try_send(Err(MediaError::Other(format!(
+                        "PipeWire update_params({w}x{h}) failed: {e}"
+                    ))));
+                }
+            }
         }
     });
 
@@ -1176,6 +1601,7 @@ fn find_drm_render_node_for_pci(target_pci: &str) -> Option<String> {
 fn build_video_format_pod(
     modifiers: Option<&[u64]>,
     fixated: Option<(u32, u32, libspa::param::video::VideoFormat, u64)>,
+    exact_size: Option<(u32, u32)>,
 ) -> Vec<u8> {
     use libspa::pod::{ChoiceValue, Object, Property, PropertyFlags, Value, ValueArray};
     use libspa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
@@ -1247,27 +1673,38 @@ fn build_video_format_pod(
                 ))),
             });
         }
-        properties.push(Property {
-            key: libspa::param::format::FormatProperties::VideoSize.as_raw(),
-            flags: PropertyFlags::empty(),
-            value: Value::Choice(ChoiceValue::Rectangle(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Range {
-                    default: Rectangle {
-                        width: 1920,
-                        height: 1080,
+        if let Some((w, h)) = exact_size {
+            properties.push(Property {
+                key: libspa::param::format::FormatProperties::VideoSize.as_raw(),
+                flags: PropertyFlags::empty(),
+                value: Value::Rectangle(Rectangle {
+                    width: w,
+                    height: h,
+                }),
+            });
+        } else {
+            properties.push(Property {
+                key: libspa::param::format::FormatProperties::VideoSize.as_raw(),
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Rectangle(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: Rectangle {
+                            width: 1920,
+                            height: 1080,
+                        },
+                        min: Rectangle {
+                            width: 64,
+                            height: 64,
+                        },
+                        max: Rectangle {
+                            width: 7680,
+                            height: 4320,
+                        },
                     },
-                    min: Rectangle {
-                        width: 64,
-                        height: 64,
-                    },
-                    max: Rectangle {
-                        width: 7680,
-                        height: 4320,
-                    },
-                },
-            ))),
-        });
+                ))),
+            });
+        }
     }
 
     properties.push(Property {
@@ -1462,12 +1899,12 @@ mod tests {
 
     #[test]
     fn spa_format_buffers_and_meta_pods_serialize_and_inspect_modifiers() {
-        let memfd_pod = build_video_format_pod(None, None);
+        let memfd_pod = build_video_format_pod(None, None, None);
         let p_mem = libspa::pod::Pod::from_bytes(&memfd_pod).expect("memfd pod");
         assert_eq!(inspect_format_modifier(p_mem), (false, false, None));
 
         let mods = [0x0300_0000_0060_6014u64, 0u64];
-        let dmabuf_pod = build_video_format_pod(Some(&mods), None);
+        let dmabuf_pod = build_video_format_pod(Some(&mods), None, None);
         let p_dma = libspa::pod::Pod::from_bytes(&dmabuf_pod).expect("dmabuf choice pod");
         assert_eq!(
             inspect_format_modifier(p_dma),
@@ -1477,9 +1914,14 @@ mod tests {
         let fixated_pod = build_video_format_pod(
             None,
             Some((1920, 1080, libspa::param::video::VideoFormat::BGRx, 0u64)),
+            None,
         );
         let p_fix = libspa::pod::Pod::from_bytes(&fixated_pod).expect("fixated pod");
         assert_eq!(inspect_format_modifier(p_fix), (true, false, Some(0u64)));
+
+        // Exact virtual-monitor resize pod serializes cleanly.
+        let resized_pod = build_video_format_pod(None, None, Some((2560, 1440)));
+        assert!(libspa::pod::Pod::from_bytes(&resized_pod).is_some());
 
         assert!(libspa::pod::Pod::from_bytes(&build_buffers_param_pod(true)).is_some());
         assert!(libspa::pod::Pod::from_bytes(&build_buffers_param_pod(false)).is_some());
@@ -1488,5 +1930,68 @@ mod tests {
             std::mem::size_of::<libspa::sys::spa_meta_sync_timeline>() as i32,
         ))
         .is_some());
+    }
+
+    #[test]
+    fn capture_grid_grants_one_burst_credit_after_idle_and_caps_sustained_fps() {
+        let t0 = Instant::now();
+        let interval = Duration::from_secs_f64(1.0 / 30.0);
+
+        // After 1 s idle, frames at T and T+5 ms both pass with zero wait; the 3rd waits for the grid.
+        let idle_t = t0 + Duration::from_secs(1);
+        let next1 = advance_capture_grid(t0, idle_t, interval);
+        assert_eq!(next1, idle_t, "first frame after idle grants 1 burst credit");
+        let t_second = idle_t + Duration::from_millis(5);
+        assert!(t_second >= next1, "second frame at T+5 ms must not wait");
+        let next2 = advance_capture_grid(next1, t_second, interval);
+        assert!(
+            next2 >= t_second + interval - Duration::from_millis(5),
+            "third frame must wait for the 30 fps grid (next2={:?})",
+            next2.saturating_duration_since(t_second)
+        );
+
+        // Sustained 60 Hz source capped at 30 fps over 5 s delivers 30 +/- 1 fps.
+        let src_step = Duration::from_secs_f64(1.0 / 60.0);
+        let mut next_at = t0;
+        let mut sim_now = t0;
+        let end = t0 + Duration::from_secs(5);
+        let mut delivered = 0u32;
+        while sim_now < end {
+            if next_at > sim_now {
+                sim_now = next_at;
+            }
+            // Snap to next 60 Hz source frame at or after sim_now.
+            let steps = ((sim_now - t0).as_secs_f64() / src_step.as_secs_f64()).ceil() as u64;
+            let wake = t0 + src_step.mul_f64(steps as f64);
+            if wake >= end {
+                break;
+            }
+            delivered += 1;
+            next_at = advance_capture_grid(next_at, wake, interval);
+            sim_now = wake + Duration::from_micros(1);
+        }
+        let fps = f64::from(delivered) / 5.0;
+        assert!(
+            (29.0..=31.0).contains(&fps),
+            "sustained 60 Hz source capped at 30 fps delivered {fps:.2} fps"
+        );
+    }
+
+    #[test]
+    fn per_display_cursor_hub_isolates_displays_and_mirrors_global() {
+        let global = CursorHub::default();
+        let disp_a = CursorHub::with_mirror_transform(&global, (0.0, 0.0), 1.0);
+        let disp_b = CursorHub::with_mirror_transform(&global, (1920.0, 0.0), 2.0);
+
+        disp_a.update_position(120.0, 240.0, true);
+        assert_eq!(disp_a.snapshot().position, Some((120.0, 240.0)));
+        assert_eq!(disp_b.snapshot().position, None);
+        assert_eq!(global.snapshot().position, Some((120.0, 240.0)));
+
+        disp_b.update_position(200.0, 100.0, true);
+        assert_eq!(disp_a.snapshot().position, Some((120.0, 240.0)));
+        assert_eq!(disp_b.snapshot().position, Some((200.0, 100.0)));
+        // Global mirror transforms display-local pixels via origin + px/scale.
+        assert_eq!(global.snapshot().position, Some((2020.0, 50.0)));
     }
 }

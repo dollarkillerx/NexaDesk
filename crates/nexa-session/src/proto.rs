@@ -55,7 +55,7 @@
 //! ```
 
 use nexa_wire::control::{
-    AuthStep, ButtonEvent, ClientHello, CursorSet, CursorShape, FocusContext, KeyEvent,
+    AuthStep, ButtonEvent, ClientHello, CursorSet, CursorShape, Display, FocusContext, KeyEvent,
     KeyStateSync, PathSwitch, SessionAccept, StreamConfig, TextInput,
 };
 use prost::{Enumeration, Message, Oneof};
@@ -121,6 +121,25 @@ pub struct StreamRequest {
     pub window_w: u32,
     #[prost(uint32, tag = "7")]
     pub window_h: u32,
+    /// Stream slot on this connection (`0` = primary stream, `1..max_streams` = secondary).
+    /// Must stay `0` when talking to a legacy host (`max_streams <= 1`).
+    #[prost(uint32, tag = "8")]
+    pub stream_id: u32,
+    /// When `true`, closes `stream_id` without ending the session.
+    /// Must stay `false` when talking to a legacy host (`max_streams <= 1`).
+    #[prost(bool, tag = "9")]
+    pub close_stream: bool,
+    /// Viewer display scale factor × 100 (e.g. `100` = 1×, `200` = 2× Retina; `0` = unspecified).
+    #[prost(uint32, tag = "10")]
+    pub scale_x100: u32,
+    /// When `true`, requests the host to resize a `resizable` virtual display to match
+    /// `(window_w, window_h, scale_x100)` within encoder limits and host policy.
+    #[prost(bool, tag = "11")]
+    pub match_display: bool,
+    /// Stable [`Display::uid`] to bind to this stream. When non-zero, strictly wins over
+    /// `display` (tag 3) and rejects stale UIDs instead of falling back to a list index.
+    #[prost(uint64, tag = "12")]
+    pub display_uid: u64,
 }
 
 /// `StreamRequest.lines`: fit the viewer's window.
@@ -204,6 +223,29 @@ pub enum ControlBody {
     /// sessions that came through the rendezvous; checked like any other.
     #[prost(message, tag = "24")]
     Candidates(CandidateUpdate),
+    /// Host → viewer: the host's attached display list changed (hotplug or geometry change).
+    #[prost(message, tag = "25")]
+    DisplaysChanged(DisplaysChanged),
+    /// Host → viewer: a stream slot was explicitly closed (e.g. display unplugged, stale
+    /// `display_uid`, or viewer `close_stream`), leaving the session and other streams intact.
+    #[prost(message, tag = "26")]
+    StreamClosed(StreamClosed),
+}
+
+/// Host → viewer: updated display topology after hotplug or layout change.
+#[derive(Clone, PartialEq, Message)]
+pub struct DisplaysChanged {
+    #[prost(message, repeated, tag = "1")]
+    pub displays: Vec<Display>,
+}
+
+/// Host → viewer: an individual stream slot closed without terminating the session.
+#[derive(Clone, PartialEq, Message)]
+pub struct StreamClosed {
+    #[prost(uint32, tag = "1")]
+    pub stream_id: u32,
+    #[prost(string, tag = "2")]
+    pub reason: String,
 }
 
 /// §4.5: after a network change, candidates go over the authenticated control
@@ -218,7 +260,7 @@ pub struct CandidateUpdate {
 pub struct ControlMsg {
     #[prost(
         oneof = "ControlBody",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 20, 21, 22, 23, 24"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 20, 21, 22, 23, 24, 25, 26"
     )]
     pub body: Option<ControlBody>,
 }
@@ -347,6 +389,11 @@ mod tests {
             lines: 720,
             window_w: 2560,
             window_h: 1440,
+            stream_id: 1,
+            close_stream: false,
+            scale_x100: 200,
+            match_display: true,
+            display_uid: 0xDEAD_BEEF_CAFE_BABEu64,
         })
         .into();
         assert_eq!(ControlMsg::decode(m.encode_to_vec().as_slice()).unwrap(), m);
@@ -367,6 +414,25 @@ mod tests {
             ControlBody::CursorSet(CursorSet {
                 id: 42,
                 hidden: true,
+                display: 1,
+            }),
+            ControlBody::DisplaysChanged(DisplaysChanged {
+                displays: vec![Display {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    w: 2560,
+                    h: 1440,
+                    name: "Display 1".into(),
+                    refresh_hz: 60,
+                    uid: 42,
+                    resizable: true,
+                    scale_x100: 200,
+                }],
+            }),
+            ControlBody::StreamClosed(StreamClosed {
+                stream_id: 1,
+                reason: "display unplugged".into(),
             }),
             ControlBody::CursorMoved(CursorMoved {
                 x: -10,

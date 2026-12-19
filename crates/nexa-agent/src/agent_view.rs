@@ -432,11 +432,14 @@ mod tests {
     fn screen() -> ScreenInfo {
         ScreenInfo {
             display_id: 1,
+            uid: 1,
             origin_points: (0.0, 0.0),
             size_points: (1440.0, 900.0),
             size_pixels: (2880, 1800),
             refresh_hz: 60,
             name: "Built-in".into(),
+            resizable: false,
+            scale_x100: 200,
         }
     }
 

@@ -31,6 +31,7 @@ static class ArcLook
         app.Resources["IconScreens"] = ArcIcons.Laptop;
         app.Resources["IconCopy"] = ArcIcons.Copy;
         app.Resources["IconCheck"] = ArcIcons.Check;
+        app.Resources["IconClose"] = ArcIcons.X;
         app.Resources["IconSliders"] = ArcIcons.Settings;
         // Progress bars, focus rings and selection take the accent from Fluent's palette.
         foreach (var fluent in app.Styles.OfType<FluentTheme>())
