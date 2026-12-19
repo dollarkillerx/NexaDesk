@@ -112,6 +112,7 @@ const INJECT_TICK: Duration = Duration::from_millis(100);
 struct PointerState {
     last_seq: Option<u16>,
     was_relative: bool,
+    last_display: u8,
     x: i32,
     y: i32,
     wheel_h: i32,
@@ -142,12 +143,17 @@ impl PointerState {
             if dx != 0 || dy != 0 {
                 sink.move_relative(dx, dy);
             }
-        } else if (!self.have_position || self.was_relative || p.x != self.x || p.y != self.y)
+        } else if (!self.have_position
+            || self.was_relative
+            || p.display != self.last_display
+            || p.x != self.x
+            || p.y != self.y)
             && let Some((x, y)) = map.to_points(u32::from(p.display), p.x, p.y)
         {
             sink.move_absolute(x, y);
         }
         self.was_relative = p.relative;
+        self.last_display = p.display;
         self.have_position = true;
         self.x = p.x;
         self.y = p.y;

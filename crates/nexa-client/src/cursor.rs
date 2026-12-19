@@ -119,6 +119,19 @@ impl CursorState {
         self.stream_id_override = stream_id;
     }
 
+    /// Seeds this secondary cursor state with the connection's cached cursor shapes and
+    /// latest host `CursorSet` so newly opened monitor windows immediately show the real
+    /// host cursor without waiting for a shape change.
+    pub fn seed_from(&mut self, primary: &CursorState) {
+        self.shapes = primary.shapes.clone();
+        self.host = primary.host;
+        self.revealed = primary.revealed;
+        self.game = primary.game;
+        self.locked = primary.locked;
+        self.shown = None;
+        self.apply();
+    }
+
     pub fn on_shape(&mut self, s: CursorShape) {
         if s.png.is_empty() || s.png.len() > MAX_PNG || s.w == 0 || s.h == 0 {
             return;

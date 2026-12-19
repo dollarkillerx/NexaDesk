@@ -198,15 +198,19 @@ impl PointMap for Geometry {
         if in_bounds {
             return Some(pixels_to_points(&geom.screen, geom.stream, x, y));
         }
-        // Cross-monitor drag support: if coordinates lie outside the originating stream's
-        // bounds, check whether the unclamped virtual-desktop point lands on another host
-        // display before clamping to the originating display.
-        let vx = geom.screen.origin_points.0 + f64::from(x) * geom.screen.size_points.0 / sw;
-        let vy = geom.screen.origin_points.1 + f64::from(y) * geom.screen.size_points.1 / sh;
-        if st.all_displays.len() > 1
-            && st.all_displays.iter().any(|d| contains_point(d, vx, vy))
-        {
-            return Some((vx, vy));
+        // Cross-monitor drag support: only when multi-stream is negotiated, allow
+        // coordinates outside the originating stream if they land on another currently
+        // active negotiated display stream (never escaping to unviewed monitors).
+        if st.multi_stream && st.streams.len() > 1 {
+            let vx = geom.screen.origin_points.0 + f64::from(x) * geom.screen.size_points.0 / sw;
+            let vy = geom.screen.origin_points.1 + f64::from(y) * geom.screen.size_points.1 / sh;
+            if st
+                .streams
+                .values()
+                .any(|other| contains_point(&other.screen, vx, vy))
+            {
+                return Some((vx, vy));
+            }
         }
         Some(pixels_to_points(&geom.screen, geom.stream, x, y))
     }
@@ -518,13 +522,17 @@ impl Builder {
 
 /// Runs on the capture thread when the display changes or the viewer asks (§6.7).
 struct Rebuilder {
+    session_id: u64,
     stream_id: u8,
     builder: Arc<Builder>,
+    display_resize: Arc<crate::agent::DisplayResizeGuard>,
     mode: Mode,
     fps: u32,
     display: u32,
-    /// Stable display UID bound to this stream (`0` for legacy index-addressed requests).
+    /// Last committed stable display UID bound to this stream (`0` if unset).
     display_uid: Arc<std::sync::Mutex<u64>>,
+    /// Requested UID for the next `RebuildReason::Requested` switch (`Some(0)` = index-only).
+    pending_uid: Arc<std::sync::Mutex<Option<u64>>>,
     /// Durable software CPU-budget degrade rung (preserved across `ModeChanged` /
     /// `AccessLost` rebuilds; cleared only on explicit `RebuildReason::Overload` step-up).
     degrade_rung: u8,
@@ -553,13 +561,21 @@ struct Rebuilder {
 impl StreamRebuilder for Rebuilder {
     fn rebuild(&mut self, reason: RebuildReason) -> nexa_media::Result<Rebuilt> {
         let previous = (self.mode, self.fps, self.display);
-        let requested_uid = *self.display_uid.lock().unwrap_or_else(|e| e.into_inner());
-        let mut active_uid = requested_uid;
+        let prev_uid = *self.display_uid.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active_uid = prev_uid;
         match reason {
             RebuildReason::Requested { mode, fps, display } => {
                 self.mode = mode;
                 self.fps = fps;
                 self.display = display;
+                if let Some(req_uid) = self
+                    .pending_uid
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    active_uid = req_uid;
+                }
             }
             RebuildReason::EncoderFallback { .. } => {
                 self.force_software = true;
@@ -582,12 +598,13 @@ impl StreamRebuilder for Rebuilder {
             self.force_software,
         );
         let unavailable = matches!(built, Err(MediaError::Unavailable(_)));
-        let switched = (self.mode, self.fps, self.display) != previous;
+        let switched = (self.mode, self.fps, self.display) != previous || active_uid != prev_uid;
         if built.is_err() && !unavailable && switched {
             // The viewer asked for something this host cannot do (a display that
-            // went away, say): stay on what worked rather than end the stream.
+            // went away, say): stay on what worked rather than end the stream,
+            // preserving the previously committed display UID.
             (self.mode, self.fps, self.display) = previous;
-            active_uid = 0;
+            active_uid = prev_uid;
             built = self.builder.build(
                 self.stream_id,
                 self.mode,
@@ -610,6 +627,11 @@ impl StreamRebuilder for Rebuilder {
                 let (mode, fps, size) = (self.mode, p.config.fps, (p.config.w, p.config.h));
                 self.display = p.config.display;
                 *self.display_uid.lock().unwrap_or_else(|e| e.into_inner()) = p.config.display_uid;
+                self.display_resize.register_watcher(
+                    self.session_id,
+                    self.stream_id,
+                    p.config.display_uid,
+                );
                 *self.effective_policy.lock().unwrap_or_else(|e| e.into_inner()) =
                     (self.force_software, self.degrade_rung);
                 *self.logged_mode.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -936,12 +958,17 @@ pub(crate) async fn run(
             }
         };
 
-    let multi_stream =
-        env.caps.effective_max_streams() > 1 && viewer_caps.effective_max_streams() > 1;
+    let negotiated_max_streams = (env
+        .caps
+        .effective_max_streams()
+        .min(viewer_caps.effective_max_streams())
+        .min(MAX_STREAMS as u32)
+        .max(1)) as usize;
+    let multi_stream = negotiated_max_streams > 1;
     let initial_stream_id: u8 = if multi_stream {
         u8::try_from(request.stream_id)
             .ok()
-            .filter(|&s| (s as usize) < MAX_STREAMS)
+            .filter(|&s| (s as usize) < negotiated_max_streams)
             .unwrap_or(0)
     } else {
         0
@@ -1073,10 +1100,17 @@ pub(crate) async fn run(
     ));
     let _ = transport_ref.set(Arc::downgrade(&transport));
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeOutcome {
+    Resized,
+    Cooldown,
+    NoChange,
+}
+
 /// Attempts a guarded OS virtual-display resize when a viewer sets `match_display = true`.
 /// Enforces `perms.input`, host `DisplayResizePolicy`, per-display `resizable`, exclusive
-/// viewer ownership across every touched display (including browser sessions), and a 2 s
-/// per-display cooldown. Returns `true` when the OS display geometry actually changed.
+/// viewer ownership across every touched display (including browser sessions), a host-wide
+/// display transaction lock, and a 2 s per-display cooldown.
 async fn maybe_resize_display(
     env: &Arc<SessionEnv>,
     session_id: u64,
@@ -1086,9 +1120,9 @@ async fn maybe_resize_display(
     stream_force_software: bool,
     stream_degrade_rung: u8,
     ctl_tx: &mpsc::UnboundedSender<ControlBody>,
-) -> bool {
+) -> ResizeOutcome {
     if !req.match_display || !perms_input || req.window_w == 0 || req.window_h == 0 {
-        return false;
+        return ResizeOutcome::NoChange;
     }
     let env_c = env.clone();
     let disp_idx = req.display;
@@ -1102,22 +1136,27 @@ async fn maybe_resize_display(
     let scale_x100 = req.scale_x100;
     let now = Instant::now();
 
-    let resized = tokio::task::spawn_blocking(move || -> Option<u64> {
-        let mut all = env_c.platform.displays().ok()?;
+    let outcome = tokio::task::spawn_blocking(move || -> ResizeOutcome {
+        let _tx = env_c.display_resize.lock_tx();
+        let Ok(mut all) = env_c.platform.displays() else {
+            return ResizeOutcome::NoChange;
+        };
         crate::disambiguate_display_uids(&mut all);
-        let target = if req_uid != 0 {
-            all.iter().find(|d| d.uid == req_uid)?.clone()
+        let Some(target) = (if req_uid != 0 {
+            all.iter().find(|d| d.uid == req_uid).cloned()
         } else {
-            all.get(disp_idx as usize)?.clone()
+            all.get(disp_idx as usize).cloned()
+        }) else {
+            return ResizeOutcome::NoChange;
         };
         if !env_c
             .display_resize
             .can_touch_display(session_id, perms_input, &target)
         {
-            return None;
+            return ResizeOutcome::NoChange;
         }
         if !env_c.display_resize.cooldown_ready(target.uid, now) {
-            return None;
+            return ResizeOutcome::Cooldown;
         }
         let mut max_w = env_c
             .caps
@@ -1167,41 +1206,54 @@ async fn maybe_resize_display(
             env_c.display_resize.journal.as_ref(),
             &can_touch,
         ) {
-            Ok(true) => {
-                env_c.display_resize.note_mutated(target.uid, Instant::now());
-                Some(target.uid)
+            Ok(mutated_uids) if !mutated_uids.is_empty() => {
+                env_c
+                    .display_resize
+                    .note_mutated_all(&mutated_uids, Instant::now());
+                ResizeOutcome::Resized
             }
-            Ok(false) => None,
+            Ok(_) => ResizeOutcome::NoChange,
             Err(e) => {
                 eprintln!("nexa-agent: session {session_id}: display resize skipped: {e}");
-                None
+                ResizeOutcome::NoChange
             }
         }
     })
     .await
-    .ok()
-    .flatten();
+    .unwrap_or(ResizeOutcome::NoChange);
 
-    if resized.is_some() {
+    if outcome == ResizeOutcome::Resized {
         let displays =
             crate::agent::describe_displays_with_guard(&*env.platform, Some(&env.display_resize));
         let _ = ctl_tx.send(ControlBody::DisplaysChanged(DisplaysChanged { displays }));
-        true
-    } else {
-        false
     }
+    outcome
 }
 
-async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> bool {
+async fn maybe_restore_displays(
+    env: &Arc<SessionEnv>,
+    should_restore: bool,
+    mid_session: Option<(u64, bool)>,
+) -> bool {
     if !should_restore {
         return false;
     }
     let env_c = env.clone();
     tokio::task::spawn_blocking(move || {
-        if let Err(e) = env_c
-            .platform
-            .restore_displays(env_c.display_resize.journal.as_ref())
-        {
+        let _tx = env_c.display_resize.lock_tx();
+        let allowed = match mid_session {
+            Some((sid, perms_input)) => env_c
+                .display_resize
+                .can_restore_for_session(sid, perms_input),
+            None => env_c.display_resize.can_restore_idle(),
+        };
+        if !allowed {
+            return false;
+        }
+        if let Err(e) = env_c.platform.restore_displays(
+            env_c.display_resize.journal.as_ref(),
+            env_c.display_resize.require_resizable_on_restore(),
+        ) {
             eprintln!("nexa-agent: display restore failed: {e}");
             false
         } else {
@@ -1218,8 +1270,10 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
         current: (Mode, u32, u32, u64),
         view: Arc<std::sync::Mutex<View>>,
         display_uid: Arc<std::sync::Mutex<u64>>,
+        pending_uid: Arc<std::sync::Mutex<Option<u64>>>,
         effective_policy: Arc<std::sync::Mutex<(bool, u8)>>,
         match_display: bool,
+        pending_match_resize: Option<(StreamRequest, Instant)>,
         built_key: (u32, u32),
         deferred: Option<(Mode, u32, u32, u64)>,
         last_rebuild: Instant,
@@ -1228,6 +1282,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
 
     let initial_view_arc = Arc::new(std::sync::Mutex::new(initial_view));
     let initial_uid_arc = Arc::new(std::sync::Mutex::new(config.display_uid));
+    let initial_pending_uid = Arc::new(std::sync::Mutex::new(None));
     let initial_policy_arc = Arc::new(std::sync::Mutex::new((false, 0u8)));
     let initial_log_mode = Arc::new(std::sync::Mutex::new((config.w, config.h, config.fps)));
     let wanted_bps_map = Arc::new(std::sync::Mutex::new(HashMap::from([(
@@ -1245,12 +1300,15 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
         },
         HostOptions {
             rebuilder: Some(Box::new(Rebuilder {
+                session_id,
                 stream_id: initial_stream_id,
                 builder: builder.clone(),
+                display_resize: env.display_resize.clone(),
                 mode: initial_mode,
                 fps: request.fps,
                 display,
                 display_uid: initial_uid_arc.clone(),
+                pending_uid: initial_pending_uid.clone(),
                 degrade_rung: 0,
                 force_software: false,
                 effective_policy: initial_policy_arc.clone(),
@@ -1277,6 +1335,32 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
     let mut streams: HashMap<u8, StreamSlotState> = HashMap::new();
     env.display_resize
         .register_watcher(session_id, initial_stream_id, config.display_uid);
+    let mut initial_deferred = None;
+    let mut initial_last_rebuild = Instant::now();
+    let mut initial_pending_resize = None;
+    if request.match_display {
+        match maybe_resize_display(
+            &env,
+            session_id,
+            perms.input,
+            &request,
+            config.display_uid,
+            false,
+            0,
+            &ctl_tx,
+        )
+        .await
+        {
+            ResizeOutcome::Resized => {
+                initial_deferred = Some((initial_mode, request.fps, display, config.display_uid));
+                initial_last_rebuild = Instant::now() - MIN_REBUILD_INTERVAL;
+            }
+            ResizeOutcome::Cooldown => {
+                initial_pending_resize = Some((request.clone(), Instant::now() + Duration::from_secs(2)));
+            }
+            ResizeOutcome::NoChange => {}
+        }
+    }
     streams.insert(
         initial_stream_id,
         StreamSlotState {
@@ -1284,11 +1368,13 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
             current: (initial_mode, request.fps, display, config.display_uid),
             view: initial_view_arc,
             display_uid: initial_uid_arc,
+            pending_uid: initial_pending_uid,
             effective_policy: initial_policy_arc,
             match_display: request.match_display,
+            pending_match_resize: initial_pending_resize,
             built_key: initial_view.size_key(),
-            deferred: None,
-            last_rebuild: Instant::now(),
+            deferred: initial_deferred,
+            last_rebuild: initial_last_rebuild,
             _log: log0,
         },
     );
@@ -1334,11 +1420,18 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
     }
 
     let (reason, message) = loop {
-        // Earliest due deferred rebuild across all active streams.
+        // Earliest due deferred rebuild or cooldown-deferred Follow-window resize.
         let next_deferred_due = streams
             .values()
-            .filter(|s| s.deferred.is_some())
-            .map(|s| s.last_rebuild + MIN_REBUILD_INTERVAL)
+            .filter_map(|s| {
+                let r = s.deferred.as_ref().map(|_| s.last_rebuild + MIN_REBUILD_INTERVAL);
+                let m = s.pending_match_resize.as_ref().map(|(_, due)| *due);
+                match (r, m) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                }
+            })
             .min();
 
         tokio::select! {
@@ -1355,10 +1448,12 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                 Ok(Some(ControlMsg { body: Some(ControlBody::Request(r)) })) => {
                     let sid_u32 = if multi_stream { r.stream_id } else { 0 };
                     let Ok(sid) = u8::try_from(sid_u32) else { continue };
-                    if usize::from(sid) >= MAX_STREAMS {
+                    if usize::from(sid) >= negotiated_max_streams {
                         let _ = ctl_tx.send(ControlBody::StreamClosed(StreamClosed {
                             stream_id: sid_u32,
-                            reason: format!("stream_id {sid_u32} exceeds max_streams {MAX_STREAMS}"),
+                            reason: format!(
+                                "stream_id {sid_u32} exceeds negotiated max_streams {negotiated_max_streams}"
+                            ),
                         }));
                         continue;
                     }
@@ -1379,9 +1474,15 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                             if total_wanted > 0 {
                                 transport.set_wanted_bps(total_wanted);
                             }
+                            let max_bps = streams
+                                .values()
+                                .map(|s| s.view.lock().unwrap_or_else(|e| e.into_inner()).ceiling_bps())
+                                .max()
+                                .unwrap_or(MAX_RATE_BPS);
+                            transport.set_max_bps(max_bps);
                             let should_restore =
                                 env.display_resize.unregister_watcher(session_id, sid);
-                            maybe_restore_displays(&env, should_restore).await;
+                            maybe_restore_displays(&env, should_restore, None).await;
                         }
                         let _ = ctl_tx.send(ControlBody::StreamClosed(StreamClosed {
                             stream_id: sid_u32,
@@ -1415,8 +1516,8 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                         let any_other_matching = streams
                             .iter()
                             .any(|(&other_sid, s)| other_sid != sid && s.match_display);
-                        let os_resized = if r.match_display {
-                            maybe_resize_display(
+                        let (os_resized, pending_retry) = if r.match_display {
+                            match maybe_resize_display(
                                 &env,
                                 session_id,
                                 perms.input,
@@ -1427,13 +1528,22 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                                 &ctl_tx,
                             )
                             .await
+                            {
+                                ResizeOutcome::Resized => (true, None),
+                                ResizeOutcome::Cooldown => {
+                                    (false, Some((r.clone(), Instant::now() + Duration::from_secs(2))))
+                                }
+                                ResizeOutcome::NoChange => (false, None),
+                            }
                         } else if was_matching
                             && !any_other_matching
                             && env
                                 .display_resize
                                 .can_restore_for_session(session_id, perms.input)
                         {
-                            let restored = maybe_restore_displays(&env, true).await;
+                            let restored =
+                                maybe_restore_displays(&env, true, Some((session_id, perms.input)))
+                                    .await;
                             if restored {
                                 let displays = crate::agent::describe_displays_with_guard(
                                     &*env.platform,
@@ -1442,25 +1552,23 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                                 let _ = ctl_tx
                                     .send(ControlBody::DisplaysChanged(DisplaysChanged { displays }));
                             }
-                            restored
+                            (restored, None)
                         } else {
-                            false
+                            (false, None)
                         };
                         let slot = streams.get_mut(&sid).expect("slot still present");
+                        slot.pending_match_resize = pending_retry;
                         *slot.view.lock().unwrap_or_else(|e| e.into_inner()) = asked;
+                        slot.handle.set_ceiling_bps(asked.ceiling_bps());
                         let effective_uid = if r.display_uid != 0 {
-                            *slot.display_uid.lock().unwrap_or_else(|e| e.into_inner()) =
-                                r.display_uid;
-                            if r.display_uid != cur_uid {
-                                env.display_resize
-                                    .register_watcher(session_id, sid, r.display_uid);
-                            }
+                            *slot.pending_uid.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(r.display_uid);
                             r.display_uid
                         } else if r.display != slot.current.2 {
-                            // Legacy index-addressed display switch: clear the previous display's
-                            // UID so `Rebuilder` resolves `r.display` rather than staying pinned
-                            // to the old UID.
-                            *slot.display_uid.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                            // Legacy index-addressed display switch: carry `Some(0)` into
+                            // `Rebuilder` so `display_uid` keeps the previously committed
+                            // watcher binding until the new pipeline commits.
+                            *slot.pending_uid.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
                             0
                         } else {
                             cur_uid
@@ -1494,6 +1602,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                                 let _ = ctl_tx.send(ControlBody::Config(cfg.clone()));
                                 let view_arc = Arc::new(std::sync::Mutex::new(asked));
                                 let uid_arc = Arc::new(std::sync::Mutex::new(cfg.display_uid));
+                                let pending_uid_arc = Arc::new(std::sync::Mutex::new(None));
                                 let policy_arc = Arc::new(std::sync::Mutex::new((false, 0u8)));
                                 let log_mode =
                                     Arc::new(std::sync::Mutex::new((cfg.w, cfg.h, cfg.fps)));
@@ -1505,16 +1614,22 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                                         stream: sid,
                                         fps: cfg.fps,
                                         mode,
-                                        rate: rate_cfg,
+                                        rate: RateConfig {
+                                            max_bps: asked.ceiling_bps(),
+                                            ..rate_cfg
+                                        },
                                     },
                                     HostOptions {
                                         rebuilder: Some(Box::new(Rebuilder {
+                                            session_id,
                                             stream_id: sid,
                                             builder: builder.clone(),
+                                            display_resize: env.display_resize.clone(),
                                             mode,
                                             fps: fps_req,
                                             display: cfg.display,
                                             display_uid: uid_arc.clone(),
+                                            pending_uid: pending_uid_arc.clone(),
                                             degrade_rung: 0,
                                             force_software: false,
                                             effective_policy: policy_arc.clone(),
@@ -1551,6 +1666,37 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                                     map.values().copied().sum::<u64>()
                                 };
                                 transport.set_wanted_bps(total_wanted);
+                                let mut slot_deferred = None;
+                                let mut slot_last_rebuild = Instant::now();
+                                let mut slot_pending_resize = None;
+                                if r.match_display {
+                                    match maybe_resize_display(
+                                        &env,
+                                        session_id,
+                                        perms.input,
+                                        &r,
+                                        cfg.display_uid,
+                                        false,
+                                        0,
+                                        &ctl_tx,
+                                    )
+                                    .await
+                                    {
+                                        ResizeOutcome::Resized => {
+                                            slot_deferred =
+                                                Some((mode, fps_req, cfg.display, cfg.display_uid));
+                                            slot_last_rebuild =
+                                                Instant::now() - MIN_REBUILD_INTERVAL;
+                                        }
+                                        ResizeOutcome::Cooldown => {
+                                            slot_pending_resize = Some((
+                                                r.clone(),
+                                                Instant::now() + Duration::from_secs(2),
+                                            ));
+                                        }
+                                        ResizeOutcome::NoChange => {}
+                                    }
+                                }
                                 streams.insert(
                                     sid,
                                     StreamSlotState {
@@ -1558,11 +1704,13 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                                         current: (mode, fps_req, cfg.display, cfg.display_uid),
                                         view: view_arc,
                                         display_uid: uid_arc,
+                                        pending_uid: pending_uid_arc,
                                         effective_policy: policy_arc,
                                         match_display: r.match_display,
+                                        pending_match_resize: slot_pending_resize,
                                         built_key: asked.size_key(),
-                                        deferred: None,
-                                        last_rebuild: Instant::now(),
+                                        deferred: slot_deferred,
+                                        last_rebuild: slot_last_rebuild,
                                         _log: log_task,
                                     },
                                 );
@@ -1635,8 +1783,14 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                 if total_wanted > 0 {
                     transport.set_wanted_bps(total_wanted);
                 }
+                let max_bps = streams
+                    .values()
+                    .map(|s| s.view.lock().unwrap_or_else(|e| e.into_inner()).ceiling_bps())
+                    .max()
+                    .unwrap_or(MAX_RATE_BPS);
+                transport.set_max_bps(max_bps);
                 let should_restore = env.display_resize.unregister_watcher(session_id, failed_sid);
-                maybe_restore_displays(&env, should_restore).await;
+                maybe_restore_displays(&env, should_restore, None).await;
                 let _ = ctl_tx.send(ControlBody::DisplaysChanged(DisplaysChanged {
                     displays: crate::agent::describe_displays_with_guard(
                         &*env.platform,
@@ -1656,6 +1810,50 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                     tokio::time::sleep_until(due.into()).await;
                 }
             }, if next_deferred_due.is_some() => {
+                let now = Instant::now();
+                let due_resizes: Vec<(u8, StreamRequest, u64, bool, u8)> = streams
+                    .iter_mut()
+                    .filter_map(|(&sid, slot)| {
+                        if let Some((_, due)) = slot.pending_match_resize
+                            && now >= due
+                            && let Some((req, _)) = slot.pending_match_resize.take()
+                        {
+                            let cur_uid = *slot.display_uid.lock().unwrap_or_else(|e| e.into_inner());
+                            let (fsw, rung) =
+                                *slot.effective_policy.lock().unwrap_or_else(|e| e.into_inner());
+                            return Some((sid, req, cur_uid, fsw, rung));
+                        }
+                        None
+                    })
+                    .collect();
+                for (sid, req, cur_uid, fsw, rung) in due_resizes {
+                    match maybe_resize_display(
+                        &env,
+                        session_id,
+                        perms.input,
+                        &req,
+                        cur_uid,
+                        fsw,
+                        rung,
+                        &ctl_tx,
+                    )
+                    .await
+                    {
+                        ResizeOutcome::Resized => {
+                            if let Some(slot) = streams.get_mut(&sid) {
+                                slot.deferred = Some(slot.current);
+                                slot.last_rebuild = Instant::now() - MIN_REBUILD_INTERVAL;
+                            }
+                        }
+                        ResizeOutcome::Cooldown => {
+                            if let Some(slot) = streams.get_mut(&sid) {
+                                slot.pending_match_resize =
+                                    Some((req, Instant::now() + Duration::from_secs(2)));
+                            }
+                        }
+                        ResizeOutcome::NoChange => {}
+                    }
+                }
                 let now = Instant::now();
                 for slot in streams.values_mut() {
                     if slot.deferred.is_some() && now >= slot.last_rebuild + MIN_REBUILD_INTERVAL
@@ -1722,7 +1920,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
 
     // Restore any virtual displays mutated by this session once no watchers remain.
     let should_restore = env.display_resize.unregister_session(session_id);
-    maybe_restore_displays(&env, should_restore).await;
+    maybe_restore_displays(&env, should_restore, None).await;
 
     // No transfer outlives its session; partial files are deleted by their tasks.
     *files.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2133,12 +2331,15 @@ mod tests {
         let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
         let (fail_tx, _fail_rx) = mpsc::unbounded_channel();
         let mut rebuilder = Rebuilder {
+            session_id: 1,
             stream_id: 0,
             builder: builder.clone(),
+            display_resize: Arc::new(crate::agent::DisplayResizeGuard::new(Default::default())),
             mode: Mode::Office,
             fps: 60,
             display: 0,
             display_uid: Arc::new(Mutex::new(1001)),
+            pending_uid: Arc::new(Mutex::new(None)),
             degrade_rung: 0,
             force_software: false,
             effective_policy: Arc::new(Mutex::new((false, 0))),
