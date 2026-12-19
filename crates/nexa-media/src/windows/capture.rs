@@ -49,8 +49,8 @@ use super::{
     power::DisplayAwake,
 };
 use crate::{
-    CaptureConfig, CaptureEvent, CapturedFrame, Capturer, CpuFrame, CursorSource, DisplayMode,
-    MediaError, NativeImage, Result,
+    CaptureConfig, CaptureEvent, CapturedFrame, Capturer, CpuFrame, CursorSample, CursorSource,
+    DisplayMode, MediaError, NativeImage, Rect, Result, advance_capture_grid,
     convert::bgra_to_nv12_into,
     fanout::{Fanout, Feed, Source, Update},
 };
@@ -302,6 +302,7 @@ impl Duplication {
 impl Source for Duplication {
     type Picture = Desktop;
     type Info = Device;
+    const DEMAND_DRIVEN: bool = true;
 
     fn info(&self) -> Device {
         Device {
@@ -337,8 +338,10 @@ impl Source for Duplication {
             Some(r) if info.LastPresentTime != 0 || !self.has_picture => self
                 .keep(r, acquired_at)
                 .map_or_else(Update::Failed, Update::Picture),
-            // Only the pointer moved: the picture is the last one.
-            _ => Update::Pointer,
+            // Only the pointer moved or changed shape: the picture is the last one.
+            _ if info.LastMouseUpdateTime != 0 => Update::Pointer,
+            // Neither desktop pixels nor mouse updated.
+            _ => Update::Idle,
         };
         // SAFETY: the frame acquired above.
         let _ = unsafe { self.dup.ReleaseFrame() };
@@ -368,6 +371,12 @@ pub struct DxgiCapturer {
     got_desktop: bool,
     /// The last frame's pixels, tight BGRA rows: re-sent with the cursor when only it moved.
     pixels: Vec<u8>,
+    /// Reusable backup of the clean desktop pixels under the cursor rect (<= 256×256×4)
+    /// so cursor blending runs in-place without cloning the full desktop buffer per frame.
+    cursor_backup: Vec<u8>,
+    /// Last blended cursor identity `(clipped_rect, image_arc_ptr, visible)` for deduping
+    /// pointer-only updates when the cursor moved on another monitor or did not change.
+    last_cursor: Option<(Option<Rect>, usize, bool)>,
     /// Reusable NV12 buffers so steady-state frames avoid per-frame 3 MB heap allocations
     /// and OS page-fault zeroing.
     cpu_pool: [Option<Arc<CpuFrame>>; 3],
@@ -426,6 +435,8 @@ impl DxgiCapturer {
             gpu,
             got_desktop: false,
             pixels: Vec::new(),
+            cursor_backup: Vec::new(),
+            last_cursor: None,
             cpu_pool: [None, None, None],
             cpu_slot: 0,
             direct_cpu: None,
@@ -567,10 +578,13 @@ impl DxgiCapturer {
     }
 
     /// The last pixels, with the cursor if asked, as the stream's frame.
-    fn frame(&mut self, captured_at: Instant) -> CaptureEvent {
-        let sample = (self.show_cursor && self.gpu.is_some()).then(|| self.cursor.sample());
+    fn frame(
+        &mut self,
+        captured_at: Instant,
+        cursor_sample: Option<&CursorSample>,
+    ) -> Result<CaptureEvent> {
         if let Some(gpu) = self.gpu.as_mut() {
-            return match gpu.convert(sample.as_ref(), self.origin) {
+            return Ok(match gpu.convert(cursor_sample, self.origin) {
                 Ok(f) => CaptureEvent::Frame(CapturedFrame {
                     image: NativeImage::Texture(f),
                     captured_at,
@@ -581,31 +595,95 @@ impl DxgiCapturer {
                     GPU_FAILED.store(true, Relaxed);
                     CaptureEvent::AccessLost
                 }
-            };
+            });
         }
-        if let Some(frame) = self.direct_cpu.take() {
-            return CaptureEvent::Frame(CapturedFrame {
+        if !self.show_cursor {
+            let frame = self.direct_cpu.take().ok_or_else(|| {
+                MediaError::Other("missing direct CPU frame on !show_cursor path".into())
+            })?;
+            return Ok(CaptureEvent::Frame(CapturedFrame {
                 image: NativeImage::Cpu(frame),
                 captured_at,
                 dirty: Vec::new(),
-            });
+            }));
         }
         let (w, h) = self.source;
-        let frame = if self.show_cursor {
-            let mut composed = self.pixels.clone();
-            draw_cursor(&mut composed, w, h, self.origin, &self.cursor.sample());
-            self.convert_into_pool(&composed, w, h, w as usize * 4)
-        } else {
-            let pixels = std::mem::take(&mut self.pixels);
-            let f = self.convert_into_pool(&pixels, w, h, w as usize * 4);
-            self.pixels = pixels;
-            f
-        };
-        CaptureEvent::Frame(CapturedFrame {
+        let sample = cursor_sample;
+        let patch = sample.and_then(|s| win_cursor_rect(w, h, self.origin, s));
+        let mut pixels = std::mem::take(&mut self.pixels);
+        if let (Some(rect), Some(s)) = (patch, sample) {
+            save_rect(&pixels, w, rect, &mut self.cursor_backup);
+            draw_cursor(&mut pixels, w, h, self.origin, s);
+        }
+        let frame = self.convert_into_pool(&pixels, w, h, w as usize * 4);
+        if let Some(rect) = patch {
+            restore_rect(&mut pixels, w, rect, &self.cursor_backup);
+        }
+        self.pixels = pixels;
+        Ok(CaptureEvent::Frame(CapturedFrame {
             image: NativeImage::Cpu(frame),
             captured_at,
             dirty: Vec::new(),
+        }))
+    }
+}
+
+fn win_cursor_rect(w: u32, h: u32, origin: (i32, i32), sample: &CursorSample) -> Option<Rect> {
+    let (Some(image), Some((x, y)), true) = (&sample.image, sample.position, sample.visible) else {
+        return None;
+    };
+    let left = x as i32 - origin.0 - image.hot_x as i32;
+    let top = y as i32 - origin.1 - image.hot_y as i32;
+    let x0 = left.clamp(0, w as i32) as u32;
+    let y0 = top.clamp(0, h as i32) as u32;
+    let x1 = left.saturating_add(image.width as i32).clamp(0, w as i32) as u32;
+    let y1 = top.saturating_add(image.height as i32).clamp(0, h as i32) as u32;
+    if x1 > x0 && y1 > y0 {
+        Some(Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
         })
+    } else {
+        None
+    }
+}
+
+fn cursor_state_key(
+    w: u32,
+    h: u32,
+    origin: (i32, i32),
+    sample: &CursorSample,
+) -> (Option<Rect>, usize, bool) {
+    let rect = win_cursor_rect(w, h, origin, sample);
+    let ptr = sample
+        .image
+        .as_ref()
+        .map_or(0, |img| Arc::as_ptr(img) as usize);
+    (rect, ptr, sample.visible)
+}
+
+fn save_rect(pixels: &[u8], w: u32, rect: Rect, backup: &mut Vec<u8>) {
+    let row_bytes = rect.w as usize * 4;
+    backup.resize(row_bytes * rect.h as usize, 0);
+    let stride = w as usize * 4;
+    for r in 0..rect.h as usize {
+        let src_off = (rect.y as usize + r) * stride + rect.x as usize * 4;
+        let dst_off = r * row_bytes;
+        backup[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&pixels[src_off..src_off + row_bytes]);
+    }
+}
+
+fn restore_rect(pixels: &mut [u8], w: u32, rect: Rect, backup: &[u8]) {
+    let row_bytes = rect.w as usize * 4;
+    let stride = w as usize * 4;
+    for r in 0..rect.h as usize {
+        let dst_off = (rect.y as usize + r) * stride + rect.x as usize * 4;
+        let src_off = r * row_bytes;
+        pixels[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&backup[src_off..src_off + row_bytes]);
     }
 }
 
@@ -664,16 +742,24 @@ impl Capturer for DxgiCapturer {
         }
         let desktop = match self.feed.next(timeout, self.show_cursor) {
             Update::Picture(d) => d,
-            // Nothing new on screen, or only the pointer moved: a cursor drawn in still
-            // needs a frame. (Streams that do not draw it are not woken for the pointer.)
-            Update::Idle | Update::Pointer => {
-                return Ok(if self.show_cursor && self.have_frame {
-                    let now = Instant::now();
-                    self.next_at = now + self.interval;
-                    self.frame(now)
-                } else {
-                    CaptureEvent::Idle
-                });
+            // Nothing new on screen: always return Idle so host idle-refresh schedules
+            // run normally instead of spinning full frames on a static screen.
+            Update::Idle => return Ok(CaptureEvent::Idle),
+            // Only the pointer moved or changed shape: re-send the last desktop with the
+            // new cursor only when this display's visible cursor actually changed.
+            Update::Pointer => {
+                if !self.show_cursor || !self.have_frame {
+                    return Ok(CaptureEvent::Idle);
+                }
+                let sample = self.cursor.sample();
+                let key = cursor_state_key(self.source.0, self.source.1, self.origin, &sample);
+                if Some(key) == self.last_cursor {
+                    return Ok(CaptureEvent::Idle);
+                }
+                self.last_cursor = Some(key);
+                let wake = Instant::now();
+                self.next_at = advance_capture_grid(self.next_at, wake, self.interval);
+                return self.frame(wake, Some(&sample));
             }
             Update::Lost => return Ok(CaptureEvent::AccessLost),
             Update::Failed(e) => return Err(e),
@@ -687,21 +773,21 @@ impl Capturer for DxgiCapturer {
         }
         self.have_frame = true;
         if self.source != before {
+            self.last_cursor = None;
             return Ok(CaptureEvent::ModeChanged(DisplayMode {
                 width: self.source.0,
                 height: self.source.1,
                 refresh_hz: 0,
             }));
         }
-        // Advance on a fixed `interval` grid instead of `wake + interval` so sleep or
-        // poll jitter does not drift past a 60 Hz VSync and cap throughput around 48 fps.
-        // Re-anchor to `wake` after an idle gap longer than one frame interval.
-        self.next_at = if wake > self.next_at + self.interval {
-            wake + self.interval
-        } else {
-            self.next_at + self.interval
-        };
-        Ok(self.frame(captured_at))
+        let sample = self.show_cursor.then(|| self.cursor.sample());
+        self.last_cursor = sample
+            .as_ref()
+            .map(|s| cursor_state_key(self.source.0, self.source.1, self.origin, s));
+        // Advance on a fixed `interval` grid with 1-frame idle burst credit so a click's
+        // hover/focus update and its immediate content repaint both pass without sleeping.
+        self.next_at = advance_capture_grid(self.next_at, wake, self.interval);
+        self.frame(captured_at, sample.as_ref())
     }
 
     fn set_fps(&mut self, fps: u32) {

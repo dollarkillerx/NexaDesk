@@ -452,6 +452,7 @@ fn run_render(
 ) {
     let mut failures = 0u64;
     while !conn_stop.load(Relaxed) && !slot_stop.load(Relaxed) {
+        presenter.wait_ready(Duration::from_millis(50));
         if let Some(f) = mailbox.take(Duration::from_millis(50)) {
             let call = Instant::now();
             match presenter.present(&f) {
