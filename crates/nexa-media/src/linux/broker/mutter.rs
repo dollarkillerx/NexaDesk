@@ -52,6 +52,10 @@ struct SessionInner {
     clipboard_enabled: bool,
     /// Keyed by display connector (e.g. "Meta-1", "DP-1", or "__virtual__").
     streams: HashMap<String, ActiveStream>,
+    /// Virtual connectors that already existed before this session called `RecordVirtual`.
+    pre_virtual_connectors: Vec<String>,
+    /// Positively identified `Meta-*` connector created by this session's `RecordVirtual`.
+    owned_virtual_connector: Option<String>,
 }
 
 enum MutterCmd {
@@ -65,7 +69,9 @@ enum MutterCmd {
         scale_x100: u32,
         reply: mpsc::Sender<Result<(u32, u32, f64)>>,
     },
-    ApplyVirtualScale {
+    CommitVirtualGeometry {
+        width: u32,
+        height: u32,
         scale_x100: u32,
         reply: mpsc::Sender<Result<f64>>,
     },
@@ -193,10 +199,12 @@ impl SessionBroker for LinuxDesktopSession {
             .map_err(|_| MediaError::Other("mutter-dbus thread dropped reply".into()))?
     }
 
-    fn apply_virtual_scale(&self, scale_x100: u32) -> Result<f64> {
+    fn commit_virtual_geometry(&self, width: u32, height: u32, scale_x100: u32) -> Result<f64> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
-            .send(MutterCmd::ApplyVirtualScale {
+            .send(MutterCmd::CommitVirtualGeometry {
+                width,
+                height,
                 scale_x100,
                 reply: reply_tx,
             })
@@ -280,25 +288,29 @@ fn run_mutter_actor(use_virtual: bool, rx: mpsc::Receiver<MutterCmd>) {
                     } else {
                         1.0
                     };
-                    virtual_size = (w, h);
-                    virtual_scale = s;
-                    if let Some(sess) = state.as_mut()
-                        && let Some(active) = sess.streams.get_mut("__virtual__")
-                    {
-                        active.target.width = w;
-                        active.target.height = h;
-                    }
                     Ok((w, h, s))
                 };
                 let _ = reply.send(res);
             }
-            MutterCmd::ApplyVirtualScale { scale_x100, reply } => {
+            MutterCmd::CommitVirtualGeometry {
+                width,
+                height,
+                scale_x100,
+                reply,
+            } => {
                 let res = if !use_virtual {
                     Ok(1.0)
                 } else {
                     match ensure_session(&mut state) {
                         Ok(sess) => {
-                            let applied = apply_temporary_virtual_scale(&sess.conn, scale_x100)
+                            let w = width.clamp(640, 3840) & !1;
+                            let h = height.clamp(480, 2160) & !1;
+                            virtual_size = (w, h);
+                            if let Some(active) = sess.streams.get_mut("__virtual__") {
+                                active.target.width = w;
+                                active.target.height = h;
+                            }
+                            let applied = apply_temporary_virtual_scale(sess, scale_x100)
                                 .unwrap_or(1.0);
                             virtual_scale = applied;
                             Ok(applied)
@@ -317,7 +329,7 @@ fn run_mutter_actor(use_virtual: bool, rx: mpsc::Receiver<MutterCmd>) {
                             active.target.width = 1920;
                             active.target.height = 1080;
                         }
-                        let _ = apply_temporary_virtual_scale(&sess.conn, 100);
+                        let _ = apply_temporary_virtual_scale(sess, 100);
                     }
                 }
                 let _ = reply.send(Ok(virtual_size));
@@ -425,6 +437,8 @@ fn ensure_session(guard: &mut Option<SessionInner>) -> Result<&mut SessionInner>
             started: false,
             clipboard_enabled,
             streams: HashMap::new(),
+            pre_virtual_connectors: Vec::new(),
+            owned_virtual_connector: None,
         });
     }
     Ok(guard.as_mut().unwrap())
@@ -496,6 +510,11 @@ fn actor_ensure_stream(
     let mut props: HashMap<&str, Value<'_>> = HashMap::new();
     props.insert("cursor-mode", Value::from(CURSOR_MODE_METADATA));
     props.insert("is-recording", Value::from(false));
+
+    if key == "__virtual__" {
+        sess.pre_virtual_connectors = query_virtual_connectors(&sess.conn);
+        sess.owned_virtual_connector = None;
+    }
 
     let stream_path: OwnedObjectPath = if key == "__virtual__" {
         sc_sess
@@ -801,34 +820,48 @@ fn is_virtual_monitor_entry(connector: &str, product: &str) -> bool {
     product == "MetaVirtualMonitor" || connector.starts_with("Meta-")
 }
 
-/// Selects the newest Mutter virtual monitor connector (`RecordVirtual` creates the
-/// highest `Meta-<N>` index; falls back to the last virtual monitor entry).
-pub(crate) fn pick_virtual_connector(monitors: &[(String, String)]) -> Option<String> {
+fn query_virtual_connectors(conn: &Connection) -> Vec<String> {
+    let Ok(proxy) = Proxy::new(conn, BUS_DISPLAY, PATH_DISPLAY, BUS_DISPLAY) else {
+        return Vec::new();
+    };
+    let Ok((_serial, monitors, _logicals, _props)): std::result::Result<DisplayState, _> =
+        proxy.call("GetCurrentState", &())
+    else {
+        return Vec::new();
+    };
     monitors
+        .into_iter()
+        .filter_map(|((c, _, p, _), _, _)| is_virtual_monitor_entry(&c, &p).then_some(c))
+        .collect()
+}
+
+/// Identifies the virtual connector created by this session's `RecordVirtual` call by
+/// comparing current virtual monitors against those that already existed beforehand.
+/// Returns `None` if zero or multiple ambiguous new connectors exist so unrelated
+/// monitors are never mutated.
+pub(crate) fn identify_owned_virtual_connector(
+    monitors: &[(String, String)],
+    pre_existing: &[String],
+) -> Option<String> {
+    let mut newly_added: Vec<String> = monitors
         .iter()
-        .enumerate()
-        .filter(|(_, (c, p))| is_virtual_monitor_entry(c, p))
-        .max_by_key(|(idx, (c, _))| {
-            let num = c
-                .strip_prefix("Meta-")
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0);
-            (num, *idx)
-        })
-        .map(|(_, (c, _))| c.clone())
+        .filter(|(c, p)| is_virtual_monitor_entry(c, p) && !pre_existing.iter().any(|old| old == c))
+        .map(|(c, _)| c.clone())
+        .collect();
+    if newly_added.len() == 1 {
+        return newly_added.pop();
+    }
+    None
 }
 
 /// Applies a **temporary** (`method = 1`, non-persistent) Mutter DisplayConfig scale
-/// update on the newest `MetaVirtualMonitor` logical monitor so HiDPI Retina viewers
-/// get crisp native scaling without writing `monitors.xml`.
-///
-/// On pure headless GNOME sessions where every monitor is a `MetaVirtualMonitor` and
-/// `RecordVirtual` added a second virtual display (`Meta-1`) alongside a static boot
-/// monitor (`Meta-0`), this also temporarily promotes `Meta-1` to sole primary at
-/// `(0, 0)` so GNOME migrates existing windows onto the dynamically resizable display.
-/// Physical monitors are never disabled.
-fn apply_temporary_virtual_scale(conn: &Connection, scale_x100: u32) -> Result<f64> {
-    let proxy = Proxy::new(conn, BUS_DISPLAY, PATH_DISPLAY, BUS_DISPLAY)
+/// update strictly on the positively identified `MetaVirtualMonitor` logical monitor
+/// owned by this session, preserving every other monitor and layout untouched.
+fn apply_temporary_virtual_scale(sess: &mut SessionInner, scale_x100: u32) -> Result<f64> {
+    if scale_x100 < 100 {
+        return Ok(1.0);
+    }
+    let proxy = Proxy::new(&sess.conn, BUS_DISPLAY, PATH_DISPLAY, BUS_DISPLAY)
         .map_err(|e| MediaError::Other(format!("DisplayConfig proxy: {e}")))?;
     let (serial, monitors, logicals, _props): DisplayState = proxy
         .call("GetCurrentState", &())
@@ -854,10 +887,17 @@ fn apply_temporary_virtual_scale(conn: &Connection, scale_x100: u32) -> Result<f
         .iter()
         .map(|((c, _, p, _), _, _)| (c.clone(), p.clone()))
         .collect();
-    let all_virtual =
-        !mon_pairs.is_empty() && mon_pairs.iter().all(|(c, p)| is_virtual_monitor_entry(c, p));
-    let Some(target_connector) = pick_virtual_connector(&mon_pairs) else {
-        return Ok(1.0);
+    let target_connector = match sess.owned_virtual_connector.clone() {
+        Some(c) if cur_mode.contains_key(&c) => c,
+        _ => {
+            let Some(found) =
+                identify_owned_virtual_connector(&mon_pairs, &sess.pre_virtual_connectors)
+            else {
+                return Ok(1.0);
+            };
+            sess.owned_virtual_connector = Some(found.clone());
+            found
+        }
     };
 
     let current_target_scale = logicals
@@ -873,47 +913,24 @@ fn apply_temporary_virtual_scale(conn: &Connection, scale_x100: u32) -> Result<f
     type ApplyLogical<'a> = (i32, i32, f64, u32, bool, Vec<ApplyMonitor<'a>>);
     let mut cfg_logicals: Vec<ApplyLogical<'_>> = Vec::with_capacity(logicals.len());
 
-    if all_virtual && monitors.len() >= 2 {
-        // Pure headless GNOME with a boot static Meta-0 + our RecordVirtual Meta-1:
-        // promote Meta-1 to sole primary at (0, 0) non-persistently so existing windows
-        // move onto the resizable monitor and pointer coordinates stay (0, 0)-aligned.
-        let Some((mode_id, supported, _)) = cur_mode.get(&target_connector) else {
-            return Ok(1.0);
-        };
-        let new_scale = if scale_x100 >= 100 {
-            pick_supported_scale(supported, scale_x100)
-        } else {
-            pick_supported_scale(supported, (current_target_scale * 100.0).round() as u32)
-        };
-        applied_scale = new_scale;
-        cfg_logicals.push((
-            0,
-            0,
-            new_scale,
-            0,
-            true,
-            vec![(target_connector.as_str(), mode_id.as_str(), HashMap::new())],
-        ));
-    } else {
-        for (x, y, scale, transform, primary, members, _lprops) in &logicals {
-            let mut new_scale = *scale;
-            let mut cfg_members: Vec<ApplyMonitor<'_>> = Vec::with_capacity(members.len());
-            for (connector, _, _, _) in members {
-                if let Some((mode_id, supported, _)) = cur_mode.get(connector) {
-                    if connector == &target_connector && scale_x100 >= 100 {
-                        new_scale = pick_supported_scale(supported, scale_x100);
-                        applied_scale = new_scale;
-                    }
-                    cfg_members.push((connector.as_str(), mode_id.as_str(), HashMap::new()));
+    for (x, y, scale, transform, primary, members, _lprops) in &logicals {
+        let mut new_scale = *scale;
+        let mut cfg_members: Vec<ApplyMonitor<'_>> = Vec::with_capacity(members.len());
+        for (connector, _, _, _) in members {
+            if let Some((mode_id, supported, _)) = cur_mode.get(connector) {
+                if connector == &target_connector {
+                    new_scale = pick_supported_scale(supported, scale_x100);
+                    applied_scale = new_scale;
                 }
-            }
-            if !cfg_members.is_empty() {
-                cfg_logicals.push((*x, *y, new_scale, *transform, *primary, cfg_members));
+                cfg_members.push((connector.as_str(), mode_id.as_str(), HashMap::new()));
             }
         }
+        if !cfg_members.is_empty() {
+            cfg_logicals.push((*x, *y, new_scale, *transform, *primary, cfg_members));
+        }
     }
-    if cfg_logicals.is_empty() {
-        return Ok(1.0);
+    if cfg_logicals.is_empty() || (applied_scale - current_target_scale).abs() < 0.01 {
+        return Ok(applied_scale);
     }
 
     // method = 1 is MUTTER_APPLY_MONITORS_CONFIG_METHOD_TEMPORARY (non-persistent).
@@ -932,19 +949,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pick_virtual_connector_prefers_highest_meta_index() {
+    fn identify_owned_virtual_connector_matches_only_unique_new_virtual_monitor() {
         let mons = vec![
+            ("Meta-0".to_owned(), "MetaVirtualMonitor".to_owned()),
             ("Meta-1".to_owned(), "MetaVirtualMonitor".to_owned()),
-            ("Meta-0".to_owned(), "MetaVirtualMonitor".to_owned()),
         ];
-        assert_eq!(pick_virtual_connector(&mons).as_deref(), Some("Meta-1"));
-        let mixed = vec![
-            ("DP-1".to_owned(), "DELL P2425D".to_owned()),
-            ("Meta-0".to_owned(), "MetaVirtualMonitor".to_owned()),
-        ];
-        assert_eq!(pick_virtual_connector(&mixed).as_deref(), Some("Meta-0"));
+        assert_eq!(
+            identify_owned_virtual_connector(&mons, &["Meta-0".to_owned()]).as_deref(),
+            Some("Meta-1")
+        );
+        // Ambiguous: two new virtual connectors -> refuses to guess.
+        assert_eq!(identify_owned_virtual_connector(&mons, &[]), None);
+        // Physical monitors are never matched.
         let physical = vec![("HDMI-1".to_owned(), "LG".to_owned())];
-        assert_eq!(pick_virtual_connector(&physical), None);
+        assert_eq!(identify_owned_virtual_connector(&physical, &[]), None);
     }
 
     #[test]

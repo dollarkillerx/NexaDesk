@@ -152,7 +152,8 @@ pub trait Platform: Send + Sync + 'static {
     /// Resizes a virtual display (within encoder edge caps `(max_w, max_h)` and optional
     /// pixel-area ceiling `max_pixels`, where `0` means uncapped) to match a viewer's
     /// `(req_w, req_h, scale_x100)`. `can_touch(uid)` MUST return `true` for every display
-    /// whose mode or virtual-desktop origin the reflow will modify.
+    /// whose mode or virtual-desktop origin the reflow will modify. Returns all display
+    /// UIDs mutated (including reflowed neighbors; empty when no OS change was needed).
     #[allow(clippy::too_many_arguments)]
     fn resize_display(
         &self,
@@ -167,12 +168,17 @@ pub trait Platform: Send + Sync + 'static {
         _allow_dpi_sync: bool,
         _journal: Option<&DisplayRestoreJournal>,
         _can_touch: &dyn Fn(u64) -> bool,
-    ) -> Result<bool, String> {
+    ) -> Result<Vec<u64>, String> {
         Err("dynamic display resize is not supported on this host".into())
     }
     /// Restores any displays mutated via [`Platform::resize_display`] back to their
-    /// original pre-session geometry (replaying `journal` if present).
-    fn restore_displays(&self, _journal: Option<&DisplayRestoreJournal>) -> Result<(), String> {
+    /// original pre-session geometry (replaying `journal` if present). When
+    /// `require_resizable` is true, only allowlisted virtual displays are mutated.
+    fn restore_displays(
+        &self,
+        _journal: Option<&DisplayRestoreJournal>,
+        _require_resizable: bool,
+    ) -> Result<(), String> {
         Ok(())
     }
 }
