@@ -147,6 +147,25 @@ public sealed partial class LanDeviceViewModel(ConnectViewModel owner, LanDevice
     }
 }
 
+/// <summary>One dismissible error card on the Connect page.</summary>
+public sealed partial class ConnectNoticeViewModel(
+    ConnectViewModel owner,
+    string key,
+    ErrorText content,
+    string? address = null,
+    string? hostKey = null) : ObservableObject
+{
+    internal string Key { get; } = key;
+    internal string? Address { get; } = address;
+    internal string? HostKey { get; } = hostKey;
+    public ErrorText Content { get; } = content;
+    public string Title => Content.Title;
+    public string Detail => Content.Detail;
+
+    [RelayCommand]
+    private void Dismiss() => owner.DismissError(this);
+}
+
 /// <summary>"连接到设备": address, one-time code, recent devices, and the attempt in flight.</summary>
 public sealed partial class ConnectViewModel : ObservableObject
 {
@@ -229,15 +248,76 @@ public sealed partial class ConnectViewModel : ObservableObject
 
     [ObservableProperty] private string _progressText = "";
 
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasError))]
-    private ErrorText? _error;
+    /// <summary>Maximum inline error cards kept on the Connect page (newest first).</summary>
+    public const int MaxErrors = 3;
+
+    public ObservableCollection<ConnectNoticeViewModel> Errors { get; } = [];
+    public ErrorText? Error => Errors.FirstOrDefault()?.Content;
 
     [ObservableProperty] private string _thisDeviceFingerprint = "—";
     [ObservableProperty] private string? _identityError;
 
-    public bool HasError => Error != null;
+    public bool HasError => Errors.Count > 0;
+    public bool HasMultipleErrors => Errors.Count > 1;
     public bool HasRecent => Recent.Count > 0;
+
+    void NotifyErrorsChanged()
+    {
+        OnPropertyChanged(nameof(Error));
+        OnPropertyChanged(nameof(HasError));
+        OnPropertyChanged(nameof(HasMultipleErrors));
+    }
+
+    static bool SameTarget(string? a, string? b) =>
+        !string.IsNullOrEmpty(a) && !string.IsNullOrEmpty(b)
+        && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    void AddError(string key, ErrorText content, string? address = null, string? hostKey = null)
+    {
+        for (var i = Errors.Count - 1; i >= 0; i--)
+        {
+            var e = Errors[i];
+            if (string.Equals(e.Key, key, StringComparison.OrdinalIgnoreCase)
+                || SameTarget(e.HostKey, hostKey)
+                || SameTarget(e.Address, address))
+            {
+                Errors.RemoveAt(i);
+            }
+        }
+        Errors.Insert(0, new ConnectNoticeViewModel(this, key, content, address, hostKey));
+        while (Errors.Count > MaxErrors) Errors.RemoveAt(Errors.Count - 1);
+        NotifyErrorsChanged();
+    }
+
+    internal void ClearErrorsFor(string? address = null, string? hostKey = null, bool clearForm = true)
+    {
+        var removed = false;
+        for (var i = Errors.Count - 1; i >= 0; i--)
+        {
+            var e = Errors[i];
+            if ((clearForm && e.Key == "connect")
+                || SameTarget(e.HostKey, hostKey)
+                || SameTarget(e.Address, address))
+            {
+                Errors.RemoveAt(i);
+                removed = true;
+            }
+        }
+        if (removed) NotifyErrorsChanged();
+    }
+
+    internal void DismissError(ConnectNoticeViewModel item)
+    {
+        if (Errors.Remove(item)) NotifyErrorsChanged();
+    }
+
+    [RelayCommand]
+    private void DismissAllErrors()
+    {
+        if (Errors.Count == 0) return;
+        Errors.Clear();
+        NotifyErrorsChanged();
+    }
 
     public string? AddressHint =>
         Address.Length > 0 && Texts.NormalizeTarget(Address) == null
@@ -388,7 +468,7 @@ public sealed partial class ConnectViewModel : ObservableObject
     internal void ConnectLan(string address, ConnectAuth signIn)
     {
         if (IsConnecting) return;
-        Error = null;
+        ClearErrorsFor(address: Shown(address));
         Start(address, signIn);
     }
 
@@ -419,7 +499,9 @@ public sealed partial class ConnectViewModel : ObservableObject
         }
         Address = Texts.NormalizeDeviceId(device.Device.Address) is { } id ? Texts.GroupDeviceId(id) : device.Device.Address;
         Code = "";
-        Error = new ErrorText(L.Get("Connect.CodeNeeded"), L.Format("Connect.NotPairedDetail", device.Name));
+        AddError($"target:{Shown(device.Device.Address)}",
+            new ErrorText(L.Get("Connect.CodeNeeded"), L.Format("Connect.NotPairedDetail", device.Name)),
+            address: Shown(device.Device.Address), hostKey: device.HostKey);
         FocusCodeRequested?.Invoke();
     }
 
@@ -477,7 +559,7 @@ public sealed partial class ConnectViewModel : ObservableObject
     {
         Address = address;
         Code = "";
-        Error = null;
+        ClearErrorsFor(address: Shown(address));
         FocusCodeRequested?.Invoke();
     }
 
@@ -491,12 +573,13 @@ public sealed partial class ConnectViewModel : ObservableObject
 
     void Start(string address, ConnectAuth auth)
     {
-        Error = null;
+        var shown = Shown(address);
+        ClearErrorsFor(address: shown);
         var isId = Texts.NormalizeDeviceId(address) != null;
         var server = _signalServer();
         if (isId && server.Length == 0)
         {
-            Error = new ErrorText(L.Get("Connect.IdNeedsServerTitle"), IdNeedsServer);
+            AddError("connect", new ErrorText(L.Get("Connect.IdNeedsServerTitle"), IdNeedsServer), address: shown);
             return;
         }
         var tag = _nextTag++;
@@ -508,12 +591,12 @@ public sealed partial class ConnectViewModel : ObservableObject
         }
         catch (NexaException e)
         {
-            Error = new ErrorText(L.Get("Connect.CannotStart"), e.Message);
+            AddError($"target:{shown}", new ErrorText(L.Get("Connect.CannotStart"), e.Message), address: shown);
             return;
         }
         _pending = (tag, session, address);
         IsConnecting = true;
-        ProgressText = isId ? Texts.Stage(ConnectStage.Resolving, Shown(address)) : L.Format("Connect.Connecting", address);
+        ProgressText = isId ? Texts.Stage(ConnectStage.Resolving, shown) : L.Format("Connect.Connecting", address);
     }
 
     [RelayCommand]
@@ -581,6 +664,7 @@ public sealed partial class ConnectViewModel : ObservableObject
                 IsConnecting = false;
                 ProgressText = "";
                 Code = "";
+                ClearErrorsFor(address: Shown(p.Address), hostKey: c.HostKey);
                 Remember(p.Address, c);
                 var vm = new SessionViewModel(p.Session, c, Shown(p.Address), _now, _viewerPrefs);
                 vm.Ended += OnSessionEnded;
@@ -599,10 +683,17 @@ public sealed partial class ConnectViewModel : ObservableObject
                     ForgetKept(stale);
                     Address = Shown(stale.Address);
                     Code = "";
-                    Error = new ErrorText(L.Get("Connect.SavedPasswordStale"), L.Format("Connect.SavedPasswordStaleDetail", stale.Label.Length > 0 ? stale.Label : stale.Name));
+                    AddError($"target:{Shown(stale.Address)}",
+                        new ErrorText(L.Get("Connect.SavedPasswordStale"),
+                            L.Format("Connect.SavedPasswordStaleDetail", stale.Label.Length > 0 ? stale.Label : stale.Name)),
+                        address: Shown(stale.Address), hostKey: stale.HostKey);
                     FocusCodeRequested?.Invoke();
                 }
-                else if (d.Reason != DisconnectReason.ClosedLocally) Error = Failure(d.Reason, p.Address, d.Message);
+                else if (d.Reason != DisconnectReason.ClosedLocally)
+                {
+                    var shown = Shown(p.Address);
+                    AddError($"target:{shown}", Failure(d.Reason, p.Address, d.Message), address: shown);
+                }
                 // A self-hosted server's certificate: offer to trust it (then connect again).
                 if (d.Reason == DisconnectReason.SignalServer && ServerTrustFlow.IsCertificateProblem(d.Message))
                     SignalCertificateProblem?.Invoke(_signalServer());
@@ -635,7 +726,10 @@ public sealed partial class ConnectViewModel : ObservableObject
         _sessions.Remove(vm.Session.Tag);
         if (reason == DisconnectReason.ClosedLocally) return;
         var e = Texts.Disconnect(reason);
-        Error = new ErrorText(L.Format("Connect.SessionEnded", vm.HostName, e.Title), e.Detail);
+        var key = !string.IsNullOrEmpty(vm.HostKey) ? $"host:{vm.HostKey}" : $"target:{vm.Address}";
+        AddError(key,
+            new ErrorText(L.Format("Connect.SessionEnded", vm.HostName, e.Title), e.Detail),
+            address: vm.Address, hostKey: vm.HostKey);
     }
 
     void ForgetKept(RecentDevice device)

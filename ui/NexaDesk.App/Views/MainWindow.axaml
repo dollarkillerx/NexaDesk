@@ -87,10 +87,38 @@
               <Button Name="CancelButton" Classes="small" Content="{l:T Connect.Cancel}" Command="{Binding CancelCommand}" IsVisible="{Binding IsConnecting}" />
             </StackPanel>
 
-            <Border Name="ConnectError" Classes="error" IsVisible="{Binding HasError}" Margin="0,6,0,0">
-              <StackPanel Spacing="3">
-                <TextBlock Classes="errorTitle" Text="{Binding Error.Title, FallbackValue=''}" />
-                <TextBlock Classes="errorText" Text="{Binding Error.Detail, FallbackValue=''}" />
+            <Border Name="ConnectError" IsVisible="{Binding HasError}" Margin="0,6,0,0">
+              <StackPanel Spacing="6">
+                <DockPanel IsVisible="{Binding HasMultipleErrors}">
+                  <Button Name="DismissAllErrorsButton" DockPanel.Dock="Right" Classes="small ghost"
+                          MinHeight="24" Padding="8,0" FontSize="12"
+                          Content="{l:T Connect.DismissAllErrors}" Command="{Binding DismissAllErrorsCommand}" />
+                </DockPanel>
+                <ItemsControl Name="ConnectErrorList" ItemsSource="{Binding Errors}">
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                      <StackPanel Spacing="6" />
+                    </ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:ConnectNoticeViewModel">
+                      <Border Classes="error" Padding="14,10,10,10">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                          <StackPanel Spacing="3" VerticalAlignment="Center">
+                            <TextBlock Classes="errorTitle" Text="{Binding Title}" />
+                            <TextBlock Classes="errorText" Text="{Binding Detail}" />
+                          </StackPanel>
+                          <Button Grid.Column="1" Classes="dismiss" VerticalAlignment="Top"
+                                  Command="{Binding DismissCommand}"
+                                  ToolTip.Tip="{l:T Connect.DismissError}"
+                                  AutomationProperties.Name="{l:T Connect.DismissError}">
+                            <v:LucideIcon Classes="icon" Data="{StaticResource IconClose}" />
+                          </Button>
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
               </StackPanel>
             </Border>
             <Border Classes="error" IsVisible="{Binding IdentityError, Converter={x:Static ObjectConverters.IsNotNull}}">
@@ -423,11 +451,19 @@
                 </StackPanel>
               </Border>
             </StackPanel>
-            <Border Name="HostError" Classes="error" IsVisible="{Binding HasError}">
-              <StackPanel Spacing="6">
-                <TextBlock Classes="errorText" Text="{Binding Error}" />
-                <Button Classes="small" Content="{l:T Host.PermissionGuide}" Command="{Binding ShowPermissionGuideCommand}" />
-              </StackPanel>
+            <Border Name="HostError" Classes="error" Padding="14,10,10,10" IsVisible="{Binding HasError}">
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <StackPanel Spacing="6">
+                  <TextBlock Classes="errorText" Text="{Binding Error}" />
+                  <Button Classes="small" HorizontalAlignment="Left" Content="{l:T Host.PermissionGuide}" Command="{Binding ShowPermissionGuideCommand}" />
+                </StackPanel>
+                <Button Grid.Column="1" Classes="dismiss" VerticalAlignment="Top"
+                        Command="{Binding DismissErrorCommand}"
+                        ToolTip.Tip="{l:T Connect.DismissError}"
+                        AutomationProperties.Name="{l:T Connect.DismissError}">
+                  <v:LucideIcon Classes="icon" Data="{StaticResource IconClose}" />
+                </Button>
+              </Grid>
             </Border>
             <TextBlock Classes="muted" Text="{Binding Notice}" IsVisible="{Binding Notice, Converter={x:Static ObjectConverters.IsNotNull}}" />
             <!-- Tailscale: how people outside the LAN get here, with no server of ours -->

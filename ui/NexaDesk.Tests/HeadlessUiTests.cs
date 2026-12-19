@@ -105,6 +105,9 @@ public class HeadlessUiTests
         Pump();
         Assert.True(Find<Border>(main, "ConnectError").IsVisible);
         Assert.Equal("10.0.0.2:47800", _client.Requests[0].Address);
+        var dismiss = Find<Border>(main, "ConnectError").GetVisualDescendants().OfType<Button>().Single(b => b.Classes.Contains("dismiss"));
+        Click(main, dismiss);
+        Assert.False(Find<Border>(main, "ConnectError").IsVisible);
         main.Close();
     }
 
