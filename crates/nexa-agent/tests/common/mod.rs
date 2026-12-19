@@ -7,7 +7,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
     },
     thread,
     time::{Duration, Instant},
@@ -349,6 +349,10 @@ pub struct FakePlatformState {
     pub input_unavailable: AtomicBool,
     pub fire_mode_change: AtomicBool,
     pub pixels: Mutex<(u32, u32)>,
+    /// The main display's id, as the OS gives one; 0 leaves it to the agent to make one up.
+    pub uid: AtomicU64,
+    /// How many displays there are; each after the first has the next id.
+    pub display_count: AtomicU32,
 }
 
 impl Default for FakePlatformState {
@@ -365,6 +369,8 @@ impl Default for FakePlatformState {
             input_unavailable: AtomicBool::new(false),
             fire_mode_change: AtomicBool::new(false),
             pixels: Mutex::new((1920, 1080)),
+            uid: AtomicU64::new(0),
+            display_count: AtomicU32::new(1),
         }
     }
 }
@@ -512,7 +518,7 @@ impl Platform for FakePlatform {
     fn screen(&self) -> Result<ScreenInfo, String> {
         Ok(ScreenInfo {
             display_id: 1,
-            uid: 0,
+            uid: self.state.uid.load(SeqCst),
             origin_points: (0.0, 0.0),
             size_points: (960.0, 540.0),
             size_pixels: *lock(&self.state.pixels),
@@ -521,6 +527,20 @@ impl Platform for FakePlatform {
             resizable: false,
             scale_x100: 200,
         })
+    }
+    fn displays(&self) -> Result<Vec<ScreenInfo>, String> {
+        let main = self.screen()?;
+        Ok((0..self.state.display_count.load(SeqCst))
+            .map(|i| ScreenInfo {
+                display_id: main.display_id + i,
+                uid: if main.uid == 0 {
+                    0
+                } else {
+                    main.uid + u64::from(i)
+                },
+                ..main.clone()
+            })
+            .collect())
     }
     fn capturer(&self, _: CaptureConfig) -> nexa_media::Result<Box<dyn Capturer>> {
         if self.state.shared_capture.load(SeqCst) {
