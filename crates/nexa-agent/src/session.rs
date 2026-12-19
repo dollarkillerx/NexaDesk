@@ -33,8 +33,8 @@ use nexa_session::{
     input::{InjectThread, PointMap, pump_input_stream},
     negotiate::{self, Chosen},
     proto::{
-        CloseReason, ControlBody, ControlMsg, DisplaysChanged, Goodbye, LINES_NATIVE, StreamClosed,
-        StreamQuality, StreamRequest, close,
+        CloseReason, ControlBody, ControlMsg, DisplaysChanged, Goodbye, LINES_AUTO, LINES_NATIVE,
+        StreamClosed, StreamQuality, StreamRequest, close,
     },
     transfer::{self, CONFIRM_TIMEOUT, TransferConfig, Transfers},
 };
@@ -300,9 +300,16 @@ const SMALLEST_WINDOW: (u32, u32) = (640, 360);
 
 impl View {
     fn of(r: &StreamRequest) -> Self {
+        // When the viewer asked to match the host virtual display to its window, stream
+        // the matched display at native pixels unless an explicit line cap was set.
+        let lines = if r.match_display && r.lines == LINES_AUTO {
+            LINES_NATIVE
+        } else {
+            r.lines
+        };
         Self {
             quality: StreamQuality::try_from(r.quality).unwrap_or(StreamQuality::Auto),
-            lines: r.lines,
+            lines,
             window: (r.window_w, r.window_h),
         }
     }
@@ -525,6 +532,8 @@ struct Rebuilder {
     force_software: bool,
     /// Quality and size: set by the session as the viewer asks, read at each rebuild.
     view: Arc<std::sync::Mutex<View>>,
+    /// Active `(w, h, fps)` for periodic `log_stream` lines, updated on every rebuild.
+    logged_mode: Arc<std::sync::Mutex<(u32, u32, u32)>>,
     /// The streamed display's platform id, for audio capture.
     display_id: Arc<AtomicU32>,
     control: mpsc::UnboundedSender<ControlBody>,
@@ -593,6 +602,8 @@ impl StreamRebuilder for Rebuilder {
                 let (mode, fps, size) = (self.mode, p.config.fps, (p.config.w, p.config.h));
                 self.display = p.config.display;
                 *self.display_uid.lock().unwrap_or_else(|e| e.into_inner()) = p.config.display_uid;
+                *self.logged_mode.lock().unwrap_or_else(|e| e.into_inner()) =
+                    (p.config.w, p.config.h, p.config.fps);
                 self.display_id.store(p.display_id, Relaxed);
                 let _ = self.control.send(ControlBody::Config(p.config));
                 Ok(Rebuilt {
@@ -682,7 +693,7 @@ async fn log_stream(
     transport: Arc<HostTransport>,
     stream: HostStreamHandle,
     session: u64,
-    (w, h, fps): (u32, u32, u32),
+    mode: Arc<std::sync::Mutex<(u32, u32, u32)>>,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     let s = stream.stats.clone();
@@ -723,6 +734,7 @@ async fn log_stream(
         let link = rate.link_bps.map_or("unknown".to_owned(), |l| {
             format!("{:.1} Mbit/s", l as f64 / 1e6)
         });
+        let (w, h, fps) = *mode.lock().unwrap_or_else(|e| e.into_inner());
         eprintln!(
             "nexa-agent: session {session} stream#{sid} {w}x{h}@{fps}: {:.1} frames/s, {:.1} skipped/s, encode {encode_ms:.1} ms, sent {sent:.2} Mbit/s, target {:.2} Mbit/s, encoder {:.2} Mbit/s, link {link}, queue {:.0} ms, loss {:.1}%, {} radio stalls, {} repairs, {} key frames asked, round trip {} ms, {} late frames, typing {}",
             frames as f64 / secs,
@@ -1129,22 +1141,25 @@ async fn maybe_resize_display(
     }
 }
 
-async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) {
+async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> bool {
     if !should_restore {
-        return;
+        return false;
     }
     let env_c = env.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         if let Err(e) = env_c
             .platform
             .restore_displays(env_c.display_resize.journal.as_ref())
         {
             eprintln!("nexa-agent: display restore failed: {e}");
+            false
         } else {
             env_c.display_resize.clear_mutated();
+            true
         }
     })
-    .await;
+    .await
+    .unwrap_or(false)
 }
 
     struct StreamSlotState {
@@ -1152,6 +1167,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) {
         current: (Mode, u32, u32, u64),
         view: Arc<std::sync::Mutex<View>>,
         display_uid: Arc<std::sync::Mutex<u64>>,
+        match_display: bool,
         built_key: (u32, u32),
         deferred: Option<(Mode, u32, u32, u64)>,
         last_rebuild: Instant,
@@ -1160,6 +1176,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) {
 
     let initial_view_arc = Arc::new(std::sync::Mutex::new(initial_view));
     let initial_uid_arc = Arc::new(std::sync::Mutex::new(config.display_uid));
+    let initial_log_mode = Arc::new(std::sync::Mutex::new((config.w, config.h, config.fps)));
     let handle0 = transport.add_stream(
         pipeline.capturer,
         pipeline.encoder,
@@ -1180,6 +1197,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) {
                 degrade_rung: 0,
                 force_software: false,
                 view: initial_view_arc.clone(),
+                logged_mode: initial_log_mode.clone(),
                 display_id: display_id.clone(),
                 control: ctl_tx.clone(),
                 failed: failed_tx.clone(),
@@ -1194,7 +1212,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) {
         transport.clone(),
         handle0.clone(),
         session_id,
-        (config.w, config.h, config.fps),
+        initial_log_mode,
     ))));
     let mut streams: HashMap<u8, StreamSlotState> = HashMap::new();
     env.display_resize
@@ -1206,6 +1224,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) {
             current: (initial_mode, request.fps, display, config.display_uid),
             view: initial_view_arc,
             display_uid: initial_uid_arc,
+            match_display: request.match_display,
             built_key: initial_view.size_key(),
             deferred: None,
             last_rebuild: Instant::now(),
@@ -1314,23 +1333,54 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) {
                             continue;
                         }
                         let cur_uid = *slot.display_uid.lock().unwrap_or_else(|e| e.into_inner());
-                        let os_resized = maybe_resize_display(
-                            &env,
-                            session_id,
-                            perms.input,
-                            &r,
-                            cur_uid,
-                            &ctl_tx,
-                        )
-                        .await;
+                        let was_matching = slot.match_display;
+                        slot.match_display = r.match_display;
+                        let any_other_matching = streams
+                            .iter()
+                            .any(|(&other_sid, s)| other_sid != sid && s.match_display);
+                        let os_resized = if r.match_display {
+                            maybe_resize_display(
+                                &env,
+                                session_id,
+                                perms.input,
+                                &r,
+                                cur_uid,
+                                &ctl_tx,
+                            )
+                            .await
+                        } else if was_matching
+                            && !any_other_matching
+                            && env
+                                .display_resize
+                                .can_restore_for_session(session_id, perms.input)
+                        {
+                            let restored = maybe_restore_displays(&env, true).await;
+                            if restored {
+                                let displays = crate::agent::describe_displays_with_guard(
+                                    &*env.platform,
+                                    Some(&env.display_resize),
+                                );
+                                let _ = ctl_tx
+                                    .send(ControlBody::DisplaysChanged(DisplaysChanged { displays }));
+                            }
+                            restored
+                        } else {
+                            false
+                        };
                         let slot = streams.get_mut(&sid).expect("slot still present");
                         *slot.view.lock().unwrap_or_else(|e| e.into_inner()) = asked;
-                        *slot.display_uid.lock().unwrap_or_else(|e| e.into_inner()) = r.display_uid;
-                        if r.display_uid != 0 && r.display_uid != cur_uid {
-                            env.display_resize
-                                .register_watcher(session_id, sid, r.display_uid);
-                        }
-                        let next = (mode, r.fps, r.display, r.display_uid);
+                        let effective_uid = if r.display_uid != 0 {
+                            *slot.display_uid.lock().unwrap_or_else(|e| e.into_inner()) =
+                                r.display_uid;
+                            if r.display_uid != cur_uid {
+                                env.display_resize
+                                    .register_watcher(session_id, sid, r.display_uid);
+                            }
+                            r.display_uid
+                        } else {
+                            cur_uid
+                        };
+                        let next = (mode, r.fps, r.display, effective_uid);
                         let resize = asked.size_key() != slot.built_key || os_resized;
                         slot.deferred = (next != slot.current || resize).then_some(next);
                         if os_resized {
@@ -1359,6 +1409,8 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) {
                                 let _ = ctl_tx.send(ControlBody::Config(cfg.clone()));
                                 let view_arc = Arc::new(std::sync::Mutex::new(asked));
                                 let uid_arc = Arc::new(std::sync::Mutex::new(cfg.display_uid));
+                                let log_mode =
+                                    Arc::new(std::sync::Mutex::new((cfg.w, cfg.h, cfg.fps)));
                                 let slot_disp_id = Arc::new(AtomicU32::new(p.display_id));
                                 let h = transport.add_stream(
                                     p.capturer,
@@ -1380,6 +1432,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) {
                                             degrade_rung: 0,
                                             force_software: false,
                                             view: view_arc.clone(),
+                                            logged_mode: log_mode.clone(),
                                             display_id: slot_disp_id,
                                             control: ctl_tx.clone(),
                                             failed: failed_tx.clone(),
@@ -1394,7 +1447,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) {
                                     transport.clone(),
                                     h.clone(),
                                     session_id,
-                                    (cfg.w, cfg.h, cfg.fps),
+                                    log_mode,
                                 ))));
                                 env.display_resize
                                     .register_watcher(session_id, sid, cfg.display_uid);
@@ -1405,6 +1458,7 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) {
                                         current: (mode, fps_req, cfg.display, cfg.display_uid),
                                         view: view_arc,
                                         display_uid: uid_arc,
+                                        match_display: r.match_display,
                                         built_key: asked.size_key(),
                                         deferred: None,
                                         last_rebuild: Instant::now(),
@@ -1790,6 +1844,13 @@ mod tests {
             view(StreamQuality::Auto, 0, (300, 200)).bound(),
             SMALLEST_WINDOW
         );
+        // Follow window (match_display=true) streams matched pixels without window-clamping.
+        let mut req = StreamRequest::default();
+        req.match_display = true;
+        req.lines = LINES_AUTO;
+        req.window_w = 1440;
+        req.window_h = 900;
+        assert_eq!(View::of(&req).bound(), ANY);
         // Clear is the host's own pixels, Weak at most 720 lines, whatever the window.
         assert_eq!(view(StreamQuality::Clear, 0, window).bound(), ANY);
         assert_eq!(
@@ -1967,6 +2028,7 @@ mod tests {
             degrade_rung: 0,
             force_software: false,
             view: Arc::new(Mutex::new(view(StreamQuality::Clear, 0, (0, 0)))),
+            logged_mode: Arc::new(Mutex::new((3840, 2160, 60))),
             display_id: Arc::new(AtomicU32::new(1)),
             control: ctl_tx,
             failed: fail_tx,
@@ -2067,6 +2129,12 @@ mod tests {
         guard.note_mutated(vdd.uid, t0);
         assert!(!guard.cooldown_ready(vdd.uid, t0 + Duration::from_secs(1)));
         assert!(guard.cooldown_ready(vdd.uid, t0 + Duration::from_secs(2)));
+        assert!(guard.can_restore_for_session(1, true));
+        assert!(!guard.can_restore_for_session(1, false));
+        guard.register_watcher(2, 0, vdd.uid);
+        assert!(!guard.can_restore_for_session(1, true));
+        guard.unregister_session(2);
+        assert!(guard.can_restore_for_session(1, true));
         assert!(guard.unregister_session(1));
     }
 }

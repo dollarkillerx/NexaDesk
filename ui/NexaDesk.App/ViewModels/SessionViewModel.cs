@@ -155,18 +155,8 @@ public sealed partial class SessionViewModel : ObservableObject
     /// session has input permission (view-only sessions can never mutate host display state).</summary>
     public bool CanMatchDisplay => CanControl && (SelectedDisplay?.Resizable ?? false);
 
-    [ObservableProperty] private bool _matchDisplay;
-
-    partial void OnMatchDisplayChanged(bool value)
-    {
-        if (IsEnded) return;
-        if (value && !CanMatchDisplay)
-        {
-            MatchDisplay = false;
-            return;
-        }
-        Session.Send(new SessionCommand.SetMatchDisplay(value, 0));
-    }
+    /// <summary>True when dynamic host virtual-display matching ("Follow window") is selected.</summary>
+    public bool MatchDisplay => SelectedResolution?.Key == "follow";
 
     /// <summary>The latency overlay over the video (toolbar → HUD).</summary>
     [ObservableProperty] private bool _isHudVisible;
@@ -188,21 +178,43 @@ public sealed partial class SessionViewModel : ObservableObject
         Transfers = new TransferListViewModel(new SessionTransfers(session));
         _clipboardText = Perms.Clipboard ? L.Get("Session.ClipboardSync") : L.Get("Session.ClipboardDenied");
         MaxStreams = Math.Max(1u, connected.MaxStreams);
+        var followChoice = new StreamChoice("follow", L.Get("Session.Resolution.FollowWindow"));
+        var autoChoice = new StreamChoice("auto", L.Get("Session.Resolution.Auto"));
+        var nativeChoice = new StreamChoice("native", L.Get("Session.Resolution.Native"));
+        var p1080Choice = new StreamChoice("1080", "1080p");
+        var p720Choice = new StreamChoice("720", "720p");
+        _resolutionsFixed = [autoChoice, nativeChoice, p1080Choice, p720Choice];
+        _resolutionsWithFollow = [followChoice, autoChoice, nativeChoice, p1080Choice, p720Choice];
         _displays = (connected.Displays ?? []).Select(DisplayChoice.Of).ToList();
-        _displayFromHost = true;
-        SelectedDisplay = _displays.FirstOrDefault();
-        _displayFromHost = false;
+        _selectedDisplay = _displays.FirstOrDefault();
+        _lastCanMatchDisplay = CanMatchDisplay;
         // The last session's choices; the host starts on Auto, so only others are said.
         var saved = _prefs.Load();
+        _preferredResolutionKey = saved.Resolution;
         _selectedQuality = Qualities.FirstOrDefault(q => q.Key == saved.Quality) ?? Qualities[0];
-        _selectedResolution = Resolutions.FirstOrDefault(r => r.Key == saved.Resolution) ?? Resolutions[0];
+        _selectedResolution = Resolutions.FirstOrDefault(r => r.Key == _preferredResolutionKey) ?? autoChoice;
         if (_selectedQuality != Qualities[0]) Session.Send(new SessionCommand.SetQuality(QualityOf(_selectedQuality.Key)));
-        if (_selectedResolution != Resolutions[0]) Session.Send(new SessionCommand.SetResolution(LinesOf(_selectedResolution.Key)));
+        if (_selectedResolution.Key == "follow")
+        {
+            Session.Send(new SessionCommand.SetResolution(SessionCommand.SetResolution.Native));
+            Session.Send(new SessionCommand.SetMatchDisplay(true, 0));
+            _matchDisplaySent = true;
+        }
+        else if (_selectedResolution.Key != "auto")
+        {
+            Session.Send(new SessionCommand.SetResolution(LinesOf(_selectedResolution.Key)));
+        }
     }
 
     // ----- picture: quality and resolution ---------------------------------------------
 
     readonly IViewerPrefs _prefs;
+    readonly IReadOnlyList<StreamChoice> _resolutionsFixed;
+    readonly IReadOnlyList<StreamChoice> _resolutionsWithFollow;
+    bool _lastCanMatchDisplay;
+    bool _resolutionSyncing;
+    bool _matchDisplaySent;
+    string _preferredResolutionKey;
 
     public IReadOnlyList<StreamChoice> Qualities { get; } =
     [
@@ -212,16 +224,12 @@ public sealed partial class SessionViewModel : ObservableObject
         new("weak", L.Get("Session.Quality.Weak")),
     ];
 
-    public IReadOnlyList<StreamChoice> Resolutions { get; } =
-    [
-        new("auto", L.Get("Session.Resolution.Auto")),
-        new("native", L.Get("Session.Resolution.Native")),
-        new("1080", "1080p"),
-        new("720", "720p"),
-    ];
+    public IReadOnlyList<StreamChoice> Resolutions => CanMatchDisplay ? _resolutionsWithFollow : _resolutionsFixed;
 
     [ObservableProperty] private StreamChoice _selectedQuality;
-    [ObservableProperty] private StreamChoice _selectedResolution;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(MatchDisplay))]
+    private StreamChoice _selectedResolution;
 
     public static StreamQuality QualityOf(string key) => key switch
     {
@@ -233,7 +241,7 @@ public sealed partial class SessionViewModel : ObservableObject
 
     public static uint LinesOf(string key) => key switch
     {
-        "native" => SessionCommand.SetResolution.Native,
+        "follow" or "native" => SessionCommand.SetResolution.Native,
         "1080" => 1080,
         "720" => 720,
         _ => SessionCommand.SetResolution.FitView,
@@ -248,9 +256,73 @@ public sealed partial class SessionViewModel : ObservableObject
 
     partial void OnSelectedResolutionChanged(StreamChoice value)
     {
-        if (IsEnded || value == null) return;
-        Session.Send(new SessionCommand.SetResolution(LinesOf(value.Key)));
+        if (IsEnded || _resolutionSyncing || value == null) return;
+        if (value.Key == "follow" && !CanMatchDisplay)
+        {
+            _resolutionSyncing = true;
+            SelectedResolution = _resolutionsFixed[0];
+            _resolutionSyncing = false;
+            return;
+        }
+        _preferredResolutionKey = value.Key;
         _prefs.Save(_prefs.Load() with { Resolution = value.Key });
+        if (value.Key == "follow")
+        {
+            Session.Send(new SessionCommand.SetResolution(SessionCommand.SetResolution.Native));
+            Session.Send(new SessionCommand.SetMatchDisplay(true, 0));
+            _matchDisplaySent = true;
+        }
+        else
+        {
+            if (_matchDisplaySent)
+            {
+                Session.Send(new SessionCommand.SetMatchDisplay(false, 0));
+                _matchDisplaySent = false;
+            }
+            Session.Send(new SessionCommand.SetResolution(LinesOf(value.Key)));
+        }
+    }
+
+    void SyncResolutionsForDisplay()
+    {
+        var canMatch = CanMatchDisplay;
+        if (canMatch == _lastCanMatchDisplay) return;
+        _lastCanMatchDisplay = canMatch;
+        _resolutionSyncing = true;
+        try
+        {
+            OnPropertyChanged(nameof(Resolutions));
+            if (!canMatch && SelectedResolution?.Key == "follow")
+            {
+                SelectedResolution = _resolutionsFixed[0];
+                if (!IsEnded && _matchDisplaySent)
+                {
+                    Session.Send(new SessionCommand.SetMatchDisplay(false, 0));
+                    Session.Send(new SessionCommand.SetResolution(SessionCommand.SetResolution.FitView));
+                    _matchDisplaySent = false;
+                }
+            }
+            else if (canMatch && _preferredResolutionKey == "follow" && SelectedResolution?.Key != "follow")
+            {
+                SelectedResolution = _resolutionsWithFollow[0];
+                if (!IsEnded)
+                {
+                    Session.Send(new SessionCommand.SetResolution(SessionCommand.SetResolution.Native));
+                    Session.Send(new SessionCommand.SetMatchDisplay(true, 0));
+                    _matchDisplaySent = true;
+                }
+            }
+            else
+            {
+                // Re-assert SelectedResolution after ItemsSource swaps so ComboBox keeps the choice.
+                OnPropertyChanged(nameof(SelectedResolution));
+            }
+        }
+        finally
+        {
+            _resolutionSyncing = false;
+        }
+        OnPropertyChanged(nameof(MatchDisplay));
     }
 
     public string AudioText => !Perms.Audio ? L.Get("Session.AudioNotShared") : IsMuted ? L.Get("Session.AudioMuted") : L.Get("Session.AudioPlaying");
@@ -269,8 +341,7 @@ public sealed partial class SessionViewModel : ObservableObject
 
     partial void OnSelectedDisplayChanged(DisplayChoice? value)
     {
-        if (MatchDisplay && (value == null || !value.Resizable))
-            MatchDisplay = false;
+        SyncResolutionsForDisplay();
         if (_displayFromHost || IsEnded || value == null) return;
         Session.Send(new SessionCommand.SelectDisplay(value.Id, 0, value.Uid));
     }
@@ -457,6 +528,7 @@ public sealed partial class SessionViewModel : ObservableObject
                 Diagnostics.OnStream(s);
                 break;
             case DisplaysChangedEvent d:
+                if (d.Displays.Count == 0) break;
                 var prevUid = SelectedDisplay?.Uid ?? 0;
                 var prevId = SelectedDisplay?.Id ?? 0;
                 Displays = d.Displays.Select(DisplayChoice.Of).ToList();

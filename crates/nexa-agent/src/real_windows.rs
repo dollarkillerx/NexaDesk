@@ -420,6 +420,10 @@ impl Platform for RealPlatform {
         follow_input_desktop(true);
         nexa_media::windows::display_mode::replay_restore_entries(&entries)?;
         let _ = j.clear();
+        eprintln!(
+            "nexa-agent: restored {} Windows virtual display(s) to pre-session mode",
+            entries.len()
+        );
         Ok(())
     }
 }
