@@ -306,7 +306,8 @@ public class SessionFeatureTests
             () => Samples.T0,
             prefs);
         Assert.True(vm.CanMatchDisplay);
-        Assert.Equal("follow", vm.Resolutions[0].Key);
+        Assert.Equal("auto", vm.Resolutions[0].Key);
+        Assert.Equal("follow", vm.Resolutions[^1].Key);
         Assert.Equal("auto", vm.SelectedResolution.Key);
 
         // Selecting "Follow window" sends Native + SetMatchDisplay(true) and persists "follow".

@@ -184,7 +184,7 @@ public sealed partial class SessionViewModel : ObservableObject
         var p1080Choice = new StreamChoice("1080", "1080p");
         var p720Choice = new StreamChoice("720", "720p");
         _resolutionsFixed = [autoChoice, nativeChoice, p1080Choice, p720Choice];
-        _resolutionsWithFollow = [followChoice, autoChoice, nativeChoice, p1080Choice, p720Choice];
+        _resolutionsWithFollow = [autoChoice, nativeChoice, p1080Choice, p720Choice, followChoice];
         _displays = (connected.Displays ?? []).Select(DisplayChoice.Of).ToList();
         _selectedDisplay = _displays.FirstOrDefault();
         _lastCanMatchDisplay = CanMatchDisplay;
@@ -304,7 +304,7 @@ public sealed partial class SessionViewModel : ObservableObject
             }
             else if (canMatch && _preferredResolutionKey == "follow" && SelectedResolution?.Key != "follow")
             {
-                SelectedResolution = _resolutionsWithFollow[0];
+                SelectedResolution = _resolutionsWithFollow.First(r => r.Key == "follow");
                 if (!IsEnded)
                 {
                     Session.Send(new SessionCommand.SetResolution(SessionCommand.SetResolution.Native));

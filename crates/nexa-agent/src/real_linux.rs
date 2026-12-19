@@ -441,18 +441,31 @@ impl Platform for RealPlatform {
         scale_x100: u32,
         max_w: u32,
         max_h: u32,
+        max_pixels: u64,
         _allow_dpi_sync: bool,
         _journal: Option<&nexa_agent::DisplayRestoreJournal>,
         _can_touch: &dyn Fn(u64) -> bool,
     ) -> Result<bool, String> {
         use nexa_media::display_mode::{compute_target_pixels, is_significant_resize};
         let (target_w, target_h) =
-            compute_target_pixels(req_w, req_h, scale_x100, true, max_w, max_h);
+            compute_target_pixels(req_w, req_h, scale_x100, true, max_w, max_h, max_pixels);
+        // Scale HiDPI factor proportionally only on this OS-scale path when physical
+        // pixels were clamped down to fit the encoder's edge or area cap.
+        let eff_scale_x100 = if target_w < req_w && scale_x100 > 100 {
+            ((u64::from(scale_x100) * u64::from(target_w)) / u64::from(req_w.max(1)))
+                .clamp(100, u64::from(scale_x100)) as u32
+        } else {
+            scale_x100
+        };
         if let Ok(list) = self.broker.displays()
             && let Some(cur) = list.iter().find(|d| d.display_id == display_id)
         {
             let cur_scale_x100 = (cur.scale * 100.0).round() as u32;
-            let want_scale = if scale_x100 >= 100 { scale_x100 } else { 100 };
+            let want_scale = if eff_scale_x100 >= 100 {
+                eff_scale_x100
+            } else {
+                100
+            };
             if !is_significant_resize(cur.size_pixels.0, cur.size_pixels.1, target_w, target_h)
                 && cur_scale_x100.abs_diff(want_scale) < 15
             {
@@ -461,7 +474,7 @@ impl Platform for RealPlatform {
         }
         let (eff_w, eff_h, eff_scale) = self
             .capture
-            .resize_display(display_id, target_w, target_h, scale_x100)
+            .resize_display(display_id, target_w, target_h, eff_scale_x100)
             .map_err(|e| e.to_string())?;
         if self.broker.kind() == nexa_media::linux::BrokerKind::MutterDirect {
             let _ = self.connect_fresh_eis();

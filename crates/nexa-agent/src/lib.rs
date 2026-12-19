@@ -149,9 +149,10 @@ pub trait Platform: Send + Sync + 'static {
     fn keep_display_awake(&self) -> Option<Box<dyn Send>> {
         None
     }
-    /// Resizes a virtual display (within encoder caps `(max_w, max_h)`) to match a
-    /// viewer's `(req_w, req_h, scale_x100)`. `can_touch(uid)` MUST return `true` for
-    /// every display whose mode or virtual-desktop origin the reflow will modify.
+    /// Resizes a virtual display (within encoder edge caps `(max_w, max_h)` and optional
+    /// pixel-area ceiling `max_pixels`, where `0` means uncapped) to match a viewer's
+    /// `(req_w, req_h, scale_x100)`. `can_touch(uid)` MUST return `true` for every display
+    /// whose mode or virtual-desktop origin the reflow will modify.
     #[allow(clippy::too_many_arguments)]
     fn resize_display(
         &self,
@@ -162,6 +163,7 @@ pub trait Platform: Send + Sync + 'static {
         _scale_x100: u32,
         _max_w: u32,
         _max_h: u32,
+        _max_pixels: u64,
         _allow_dpi_sync: bool,
         _journal: Option<&DisplayRestoreJournal>,
         _can_touch: &dyn Fn(u64) -> bool,

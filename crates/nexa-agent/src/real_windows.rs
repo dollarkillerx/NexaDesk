@@ -297,6 +297,7 @@ impl Platform for RealPlatform {
         scale_x100: u32,
         max_w: u32,
         max_h: u32,
+        max_pixels: u64,
         allow_dpi_sync: bool,
         journal: Option<&nexa_agent::DisplayRestoreJournal>,
         can_touch: &dyn Fn(u64) -> bool,
@@ -329,10 +330,17 @@ impl Platform for RealPlatform {
             .find(|(_, s)| s.uid == display_uid)
             .ok_or_else(|| "target display not found".to_owned())?;
 
-        let (want_w, want_h) =
-            compute_target_pixels(req_w, req_h, scale_x100, allow_dpi_sync, max_w, max_h);
+        let (want_w, want_h) = compute_target_pixels(
+            req_w,
+            req_h,
+            scale_x100,
+            allow_dpi_sync,
+            max_w,
+            max_h,
+            max_pixels,
+        );
         let available = enumerate_modes(&target_d.name);
-        let chosen = choose_best_mode(&available, want_w, want_h, max_w, max_h)
+        let chosen = choose_best_mode(&available, want_w, want_h, max_w, max_h, max_pixels)
             .ok_or_else(|| format!("no supported mode within {max_w}x{max_h} for {}", target_d.name))?;
 
         if !is_significant_resize(
