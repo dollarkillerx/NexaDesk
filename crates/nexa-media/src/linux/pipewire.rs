@@ -437,11 +437,25 @@ fn compute_dirty_rects(
     Some(rects)
 }
 
+/// Advances the fixed capture pacing grid after returning a real frame, allowing one
+/// frame of burst credit after an idle gap (`> 2 * interval`) so a click's initial
+/// small repaint and its immediate content frame both pass without sleeping while
+/// keeping sustained frame rate capped at `1 / interval`.
+fn advance_capture_grid(next_at: Instant, wake: Instant, interval: Duration) -> Instant {
+    if wake > next_at + interval * 2 {
+        wake
+    } else if wake > next_at + interval {
+        wake + interval
+    } else {
+        next_at + interval
+    }
+}
+
 impl Capturer for LinuxCapturer {
     fn next(&mut self, timeout: Duration) -> Result<CaptureEvent> {
         // Respect target FPS cap (e.g. 30 fps on 1440p or in-place EncodeBudget throttles)
-        // on a fixed grid while letting the first frame after an idle gap pass immediately
-        // with zero sleep (`Fanout` always keeps the newest picture).
+        // on a fixed grid while letting the first two frames after an idle gap pass without
+        // stalling (`Fanout` always keeps the newest picture).
         let now = Instant::now();
         if let Some(wait) = self
             .next_at
@@ -460,12 +474,6 @@ impl Capturer for LinuxCapturer {
                 None => return Ok(CaptureEvent::Idle),
             },
             Update::Picture(p) => p,
-        };
-        let wake = Instant::now();
-        self.next_at = if wake > self.next_at + self.interval {
-            wake + self.interval
-        } else {
-            self.next_at + self.interval
         };
         let sz = pic.surface.dimensions();
         if self.last_size != (0, 0) && sz != self.last_size {
@@ -519,6 +527,10 @@ impl Capturer for LinuxCapturer {
                 PictureSurface::Gpu(g) => NativeImage::Gpu(Arc::clone(g)),
             }
         };
+
+        // Advance the pacing grid only when a real frame is returned (never on
+        // hidden-cursor pointer updates that return `Idle`).
+        self.next_at = advance_capture_grid(self.next_at, Instant::now(), self.interval);
 
         Ok(CaptureEvent::Frame(CapturedFrame {
             image,
@@ -1643,5 +1655,50 @@ mod tests {
             std::mem::size_of::<libspa::sys::spa_meta_sync_timeline>() as i32,
         ))
         .is_some());
+    }
+
+    #[test]
+    fn capture_grid_grants_one_burst_credit_after_idle_and_caps_sustained_fps() {
+        let t0 = Instant::now();
+        let interval = Duration::from_secs_f64(1.0 / 30.0);
+
+        // After 1 s idle, frames at T and T+5 ms both pass with zero wait; the 3rd waits for the grid.
+        let idle_t = t0 + Duration::from_secs(1);
+        let next1 = advance_capture_grid(t0, idle_t, interval);
+        assert_eq!(next1, idle_t, "first frame after idle grants 1 burst credit");
+        let t_second = idle_t + Duration::from_millis(5);
+        assert!(t_second >= next1, "second frame at T+5 ms must not wait");
+        let next2 = advance_capture_grid(next1, t_second, interval);
+        assert!(
+            next2 >= t_second + interval - Duration::from_millis(5),
+            "third frame must wait for the 30 fps grid (next2={:?})",
+            next2.saturating_duration_since(t_second)
+        );
+
+        // Sustained 60 Hz source capped at 30 fps over 5 s delivers 30 +/- 1 fps.
+        let src_step = Duration::from_secs_f64(1.0 / 60.0);
+        let mut next_at = t0;
+        let mut sim_now = t0;
+        let end = t0 + Duration::from_secs(5);
+        let mut delivered = 0u32;
+        while sim_now < end {
+            if next_at > sim_now {
+                sim_now = next_at;
+            }
+            // Snap to next 60 Hz source frame at or after sim_now.
+            let steps = ((sim_now - t0).as_secs_f64() / src_step.as_secs_f64()).ceil() as u64;
+            let wake = t0 + src_step.mul_f64(steps as f64);
+            if wake >= end {
+                break;
+            }
+            delivered += 1;
+            next_at = advance_capture_grid(next_at, wake, interval);
+            sim_now = wake + Duration::from_micros(1);
+        }
+        let fps = f64::from(delivered) / 5.0;
+        assert!(
+            (29.0..=31.0).contains(&fps),
+            "sustained 60 Hz source capped at 30 fps delivered {fps:.2} fps"
+        );
     }
 }

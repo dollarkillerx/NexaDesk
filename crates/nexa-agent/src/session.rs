@@ -728,6 +728,8 @@ async fn log_stream(
             s.late_frames.load(Relaxed),
             s.typed.load(Relaxed),
             s.typed_us.load(Relaxed),
+            s.clicked.load(Relaxed),
+            s.clicked_us.load(Relaxed),
         )
     };
     let mut last = read();
@@ -755,7 +757,7 @@ async fn log_stream(
             live => live,
         };
         eprintln!(
-            "nexa-agent: session {session} stream#{sid} {w}x{h}@{fps}: {:.1} frames/s, {:.1} skipped/s, encode {encode_ms:.1} ms, sent {sent:.2} Mbit/s, target {:.2} Mbit/s, encoder {:.2} Mbit/s, link {link}, queue {:.0} ms, loss {:.1}%, {} radio stalls, {} repairs, {} key frames asked, round trip {} ms, {} late frames, typing {}",
+            "nexa-agent: session {session} stream#{sid} {w}x{h}@{fps}: {:.1} frames/s, {:.1} skipped/s, encode {encode_ms:.1} ms, sent {sent:.2} Mbit/s, target {:.2} Mbit/s, encoder {:.2} Mbit/s, link {link}, queue {:.0} ms, loss {:.1}%, {} radio stalls, {} repairs, {} key frames asked, round trip {} ms, {} late frames, typing {}, click {}",
             frames as f64 / secs,
             skipped as f64 / secs,
             rate.target_bps as f64 / 1e6,
@@ -776,6 +778,19 @@ async fn log_stream(
                     format!(
                         "{:.0} ms on average, {:.0} ms at most ({keys} keys)",
                         (now.8 - last.8) as f64 / keys as f64 / 1e3,
+                        max as f64 / 1e3
+                    )
+                }
+            },
+            {
+                let clicks = now.9 - last.9;
+                let max = s.clicked_max_us.swap(0, Relaxed);
+                if clicks == 0 {
+                    "none".to_owned()
+                } else {
+                    format!(
+                        "{:.0} ms avg, {:.0} ms max ({clicks})",
+                        (now.10 - last.10) as f64 / clicks as f64 / 1e3,
                         max as f64 / 1e3
                     )
                 }
@@ -1347,6 +1362,11 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                     }
                     if multi_stream && r.close_stream {
                         if streams.remove(&sid).is_some() {
+                            geometry.remove_stream(sid);
+                            // Join the stream capture/rebuild thread BEFORE removing from
+                            // `wanted_bps_map` so an in-flight rebuild cannot re-insert a ghost.
+                            let t = transport.clone();
+                            let _ = tokio::task::spawn_blocking(move || t.remove_stream(sid)).await;
                             let total_wanted = {
                                 let mut map = wanted_bps_map
                                     .lock()
@@ -1357,9 +1377,6 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                             if total_wanted > 0 {
                                 transport.set_wanted_bps(total_wanted);
                             }
-                            geometry.remove_stream(sid);
-                            let t = transport.clone();
-                            let _ = tokio::task::spawn_blocking(move || t.remove_stream(sid)).await;
                             let should_restore =
                                 env.display_resize.unregister_watcher(session_id, sid);
                             maybe_restore_displays(&env, should_restore).await;
@@ -1594,6 +1611,9 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
             },
             Some((failed_sid, err_reason)) = failed_rx.recv() => {
                 streams.remove(&failed_sid);
+                geometry.remove_stream(failed_sid);
+                let t = transport.clone();
+                let _ = tokio::task::spawn_blocking(move || t.remove_stream(failed_sid)).await;
                 let total_wanted = {
                     let mut map = wanted_bps_map
                         .lock()
@@ -1604,9 +1624,6 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                 if total_wanted > 0 {
                     transport.set_wanted_bps(total_wanted);
                 }
-                geometry.remove_stream(failed_sid);
-                let t = transport.clone();
-                let _ = tokio::task::spawn_blocking(move || t.remove_stream(failed_sid)).await;
                 let should_restore = env.display_resize.unregister_watcher(session_id, failed_sid);
                 maybe_restore_displays(&env, should_restore).await;
                 let _ = ctl_tx.send(ControlBody::DisplaysChanged(DisplaysChanged {
