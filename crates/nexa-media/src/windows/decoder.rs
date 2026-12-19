@@ -399,7 +399,7 @@ impl MfDecoder {
             .cpu_pool
             .iter_mut()
             .find_map(|slot| {
-                if slot.as_ref().is_some_and(|a| Arc::strong_count(a) == 1) {
+                if slot.as_mut().and_then(Arc::get_mut).is_some() {
                     slot.take()
                 } else {
                     None

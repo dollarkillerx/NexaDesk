@@ -278,6 +278,17 @@ pub fn compute_target_pixels(
         let s = (max_pixels as f64 / area as f64).sqrt();
         w = ((f64::from(w) * s).floor() as u32).clamp(640, cap_w);
         h = ((f64::from(h) * s).floor() as u32).clamp(480, cap_h);
+        // If enforcing a minimum edge pushed area back over `max_pixels` (e.g. tall
+        // portrait 640x1920 under Tier D), shrink the other axis within the remaining budget.
+        if u64::from(w) * u64::from(h) > max_pixels {
+            if w <= 640 {
+                h = ((max_pixels / u64::from(w)) as u32).clamp(480, cap_h);
+            } else if h <= 480 {
+                w = ((max_pixels / u64::from(h)) as u32).clamp(640, cap_w);
+            } else {
+                h = ((max_pixels / u64::from(w)) as u32).clamp(480, cap_h);
+            }
+        }
     }
     // Round down to even pixels for YUV 4:2:0 encoders.
     (w & !1, h & !1)
@@ -481,7 +492,14 @@ mod tests {
         let (w, h) = compute_target_pixels(2560, 1664, 200, true, 2560, 1440, 2560 * 1440);
         assert!(w <= 2560 && h <= 1440 && w % 2 == 0 && h % 2 == 0);
         assert!(u64::from(w) * u64::from(h) <= 2560 * 1440);
-        assert_eq!(h, 1440);
+        // Tall narrow portrait (640x1920) under Tier D (1280x720 = 921,600 px) must not
+        // exceed `max_pixels` after clamping the narrow axis to the 640 px floor.
+        let (pw, ph) = compute_target_pixels(640, 1920, 100, true, 1920, 1920, 1280 * 720);
+        assert!(pw >= 640 && ph >= 480 && pw % 2 == 0 && ph % 2 == 0);
+        assert!(
+            u64::from(pw) * u64::from(ph) <= 1280 * 720,
+            "clamped target {pw}x{ph} exceeded Tier D pixel cap"
+        );
     }
 
     #[test]

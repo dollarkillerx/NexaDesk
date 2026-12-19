@@ -430,15 +430,21 @@ impl HwEncoder {
                     Ok(()) => {}
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        if let Ok(t) = self.transform.GetOutputAvailableType(0, 0) {
-                            let _ = self.transform.SetOutputType(0, &t, 0);
-                        }
-                        if let Ok(info) = self.transform.GetOutputStreamInfo(0) {
-                            self.provides_samples = info.dwFlags
-                                & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
-                                != 0;
-                            self.out_size = info.cbSize.max(self.out_size);
-                        }
+                        let t = self
+                            .transform
+                            .GetOutputAvailableType(0, 0)
+                            .map_err(os("GetOutputAvailableType"))?;
+                        self.transform
+                            .SetOutputType(0, &t, 0)
+                            .map_err(os("SetOutputType"))?;
+                        let info = self
+                            .transform
+                            .GetOutputStreamInfo(0)
+                            .map_err(os("GetOutputStreamInfo"))?;
+                        self.provides_samples = info.dwFlags
+                            & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+                            != 0;
+                        self.out_size = info.cbSize.max(self.out_size);
                         self.read_header();
                         if self.events.is_some() {
                             // The frame itself comes with the next HaveOutput.

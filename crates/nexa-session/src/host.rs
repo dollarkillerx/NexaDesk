@@ -977,6 +977,7 @@ fn run_encoder(
     let mut recovery = SenderRecovery::new();
     let mut next_id = 0u32;
     let mut last: Option<(NativeImage, Instant)> = None;
+    let mut unsent_content = false;
     let mut recovery_pending = false;
     let mut force_key = false;
     let mut damage_gap = false;
@@ -1104,6 +1105,7 @@ fn run_encoder(
             }
             // The old frame has the old size, and the new session starts clean.
             last = None;
+            unsent_content = false;
             recovery_pending = false;
             force_key = true;
             damage_gap = false;
@@ -1151,16 +1153,16 @@ fn run_encoder(
                 }
                 let refresh_due = refresh_step < IDLE_REFRESH_AFTER.len()
                     && last_content.elapsed() >= IDLE_REFRESH_AFTER[refresh_step];
-                let Some((image, captured_at)) =
-                    last.clone().filter(|_| recovery_pending || refresh_due)
-                else {
+                let retry_unsent = unsent_content && sink.has_room();
+                let should_send = retry_unsent || recovery_pending || (refresh_due && sink.has_room());
+                let Some((image, captured_at)) = last.clone().filter(|_| should_send) else {
                     continue;
                 };
-                if refresh_due {
+                if refresh_due && !retry_unsent && sink.has_room() {
                     refresh_step += 1;
                     stats.idle_refreshes.fetch_add(1, Relaxed);
                 }
-                repeat = true;
+                repeat = !retry_unsent;
                 CapturedFrame {
                     image,
                     captured_at,
@@ -1187,8 +1189,11 @@ fn run_encoder(
 
         if !sink.has_room() {
             // `capturer.next()` already advanced its sequence state, so the next frame's
-            // incremental `dirty` rects would omit this skipped frame's damage.
+            // incremental `dirty` rects would omit this skipped frame's damage. Mark
+            // `unsent_content` so even if backpressure outlasts all idle refreshes, the
+            // latest desktop frame is still delivered as soon as room returns.
             damage_gap = true;
+            unsent_content = true;
             stats.skipped_no_room.fetch_add(1, Relaxed);
             continue;
         }
@@ -1205,6 +1210,7 @@ fn run_encoder(
         match encoded {
             Ok(meta) => {
                 damage_gap = false;
+                unsent_content = false;
                 let mut f = 0;
                 if meta.key {
                     f |= flags::IDR;
@@ -1270,6 +1276,7 @@ fn run_encoder(
             // may not have ingested this frame's incremental damage.
             Err(MediaError::FrameDropped) => {
                 damage_gap = true;
+                unsent_content = false;
             }
             Err(MediaError::NeedsRebuild(msg)) => {
                 damage_gap = true;
@@ -2353,5 +2360,102 @@ mod tests {
             "frame after skipped_no_room must clear dirty rects to force full upload: {:?}",
             recorded[1]
         );
+    }
+
+    #[test]
+    fn backpressure_covering_final_frame_and_refresh_window_still_delivers_when_room_returns() {
+        struct SingleFrameCapturer(bool);
+        impl Capturer for SingleFrameCapturer {
+            fn next(&mut self, _: Duration) -> nexa_media::Result<CaptureEvent> {
+                if !self.0 {
+                    self.0 = true;
+                    return Ok(CaptureEvent::Frame(CapturedFrame {
+                        image: NativeImage::Cpu(Arc::new(nexa_media::CpuFrame {
+                            width: 16,
+                            height: 16,
+                            y: vec![0x42; 256],
+                            uv: vec![128; 128],
+                        })),
+                        captured_at: Instant::now(),
+                        dirty: vec![nexa_media::Rect {
+                            x: 0,
+                            y: 0,
+                            w: 8,
+                            h: 8,
+                        }],
+                    }));
+                }
+                thread::sleep(Duration::from_millis(10));
+                Ok(CaptureEvent::Idle)
+            }
+        }
+
+        struct GatedSink {
+            open: Arc<AtomicBool>,
+            pushed: Arc<Mutex<Vec<EncodedFrame>>>,
+        }
+        impl FrameSink for GatedSink {
+            fn has_room(&self) -> bool {
+                self.open.load(Relaxed)
+            }
+            fn push(&mut self, frame: EncodedFrame) {
+                self.pushed.lock().unwrap().push(frame);
+            }
+        }
+
+        let open = Arc::new(AtomicBool::new(false));
+        let pushed = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(HostStats::default());
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let pipeline = Pipeline {
+            stream: 0,
+            capturer: Box::new(SingleFrameCapturer(false)),
+            encoder: Box::new(Plain),
+            rebuilder: None,
+            rate: Arc::new(Mutex::new(RateController::new(
+                RateConfig {
+                    initial_bps: 12_000_000,
+                    min_bps: 300_000,
+                    max_bps: 100_000_000,
+                },
+                Mode::Office,
+                Instant::now(),
+            ))),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            fps: Arc::new(AtomicU32::new(30)),
+            pixels: Arc::new(AtomicU64::new(16 * 16)),
+            budget: None,
+        };
+        let sink = Box::new(GatedSink {
+            open: open.clone(),
+            pushed: pushed.clone(),
+        });
+        let (s, st) = (stop.clone(), stats.clone());
+        let thread = thread::spawn(move || {
+            run_encoder(
+                pipeline,
+                sink,
+                cmd_rx,
+                Instant::now(),
+                s,
+                Arc::new(AtomicBool::new(false)),
+                st,
+            )
+        });
+        // Hold backpressure past the full 1000 ms IDLE_REFRESH_AFTER window.
+        assert!(wait_for(|| stats.skipped_no_room.load(Relaxed) >= 1));
+        thread::sleep(Duration::from_millis(1150));
+        assert!(pushed.lock().unwrap().is_empty());
+
+        // Once sink room returns on a completely static screen, the unsent final frame
+        // must still be delivered rather than leaving the viewer stale forever.
+        open.store(true, Relaxed);
+        assert!(
+            wait_for(|| !pushed.lock().unwrap().is_empty()),
+            "unsent final frame was never delivered after backpressure cleared"
+        );
+        stop.store(true, Relaxed);
+        thread.join().unwrap();
     }
 }

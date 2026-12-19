@@ -429,14 +429,42 @@ fn frame_wait(fps: u32) -> Duration {
 /// go of the old ones first: DXGI desktop duplication allows one per display per
 /// process, so a capture made while the old one is alive fails (`DuplicateOutput`,
 /// E_INVALIDARG) and ends the session.
-fn stages(
+fn stages_for(
     host: &dyn WebHost,
     capture: CaptureConfig,
     encode: EncoderConfig,
+    force_software: bool,
 ) -> Result<Stages, String> {
     let capturer = host.capturer(capture).map_err(|e| e.to_string())?;
-    let encoder = host.encoder(encode).map_err(|e| e.to_string())?;
+    let encoder = host
+        .encoder_for(encode, force_software)
+        .map_err(|e| e.to_string())?;
     Ok((capturer, encoder))
+}
+
+fn clamp_configs_for_software(
+    host: &dyn WebHost,
+    capture: &mut CaptureConfig,
+    encode: &mut EncoderConfig,
+) {
+    if let Some(sw) = host.sw_profile() {
+        let (w, h) = nexa_session::negotiate::fit_area(
+            capture.width.max(640),
+            capture.height.max(360),
+            sw.max_pixels,
+            sw.max_edge,
+            capture.width.max(640),
+            capture.height.max(360),
+        );
+        let fps = capture.fps.clamp(1, sw.fps_for(w, h, 0));
+        capture.width = w;
+        capture.height = h;
+        capture.fps = fps;
+        encode.width = w;
+        encode.height = h;
+        encode.fps = fps;
+        encode.bitrate_bps = encode.bitrate_bps.min(sw.max_bitrate_bps);
+    }
 }
 
 impl Drop for MediaThread {
@@ -469,14 +497,16 @@ fn run(
     let take_preset = || ctl.preset.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut current = take_preset().ok_or("no stream settings")?;
     let mut bitrate = start_bps;
+    let mut force_software = false;
     let (mut capture, mut encode) = configs(&screen, current, bitrate, show_cursor, codec);
-    let (mut capturer, mut encoder) = stages(&*host, capture, encode)?;
+    let (mut capturer, mut encoder) = stages_for(&*host, capture, encode, force_software)?;
     *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
         (capture.width, capture.height, capture.fps);
     let start = Instant::now();
     let mut frame_id: u32 = 0;
     let mut first = true;
     let mut damage_gap = false;
+    let mut unsent_content = false;
     let mut buf = Vec::new();
     // The last picture, repeated on the app's schedule once the screen goes quiet
     // (`IDLE_REFRESH_AFTER`). The Windows hardware encoder can hold a frame back until the
@@ -512,10 +542,14 @@ fn run(
         {
             current = next;
             (capture, encode) = configs(&screen, current, bitrate, show_cursor, codec);
-            // The old stages go first (see `stages`), the old picture with them.
+            if force_software {
+                clamp_configs_for_software(&*host, &mut capture, &mut encode);
+            }
+            // The old stages go first (see `stages_for`), the old picture with them.
             last = None;
+            unsent_content = false;
             drop((capturer, encoder));
-            (capturer, encoder) = stages(&*host, capture, encode)?;
+            (capturer, encoder) = stages_for(&*host, capture, encode, force_software)?;
             *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
                 (capture.width, capture.height, capture.fps);
             if let Some(tx) = &refine {
@@ -539,14 +573,18 @@ fn run(
                     None
                 }
                 Some((index, d)) => {
-                    let (next_capture, next_encode) =
+                    let (mut next_capture, mut next_encode) =
                         configs(&d.screen, current, bitrate, show_cursor, codec);
-                    // The old stages go first (see `stages`): one capture at a time.
+                    if force_software {
+                        clamp_configs_for_software(&*host, &mut next_capture, &mut next_encode);
+                    }
+                    // The old stages go first (see `stages_for`): one capture at a time.
                     last = None;
+                    unsent_content = false;
                     drop((capturer, encoder));
                     first = true;
                     damage_gap = false;
-                    match stages(&*host, next_capture, next_encode) {
+                    match stages_for(&*host, next_capture, next_encode, force_software) {
                         Ok(s) => {
                             (capturer, encoder) = s;
                             (capture, encode) = (next_capture, next_encode);
@@ -558,7 +596,7 @@ fn run(
                         // As the native session does: stay on what worked. If even that
                         // will not start again, the page is told before the picture ends,
                         // rather than left waiting on a frozen frame.
-                        Err(_) => match stages(&*host, capture, encode) {
+                        Err(_) => match stages_for(&*host, capture, encode, force_software) {
                             Ok(s) => {
                                 (capturer, encoder) = s;
                                 Some("failed")
@@ -638,17 +676,19 @@ fn run(
                 }
                 let due = refresh_step < IDLE_REFRESH_AFTER.len()
                     && last_content.elapsed() >= IDLE_REFRESH_AFTER[refresh_step];
+                let retry_unsent = unsent_content && out.capacity() > 0;
                 // A picture that failed is tried again at once, still screen or not: the
                 // browser has not got it, and an encoder that never recovers must reach
                 // `MAX_ENCODE_FAILURES` and end the session.
                 let retry = failures > 0;
-                let Some(image) = last.clone().filter(|_| due || retry) else {
+                let should_send = retry_unsent || retry || (due && out.capacity() > 0);
+                let Some(image) = last.clone().filter(|_| should_send) else {
                     continue;
                 };
-                if due {
+                if due && !retry_unsent && out.capacity() > 0 {
                     refresh_step += 1;
                 }
-                repeat = true;
+                repeat = !retry_unsent;
                 // Now, not when it was captured: the browser takes a frame with the
                 // previous one's timestamp for the same frame.
                 CapturedFrame {
@@ -671,11 +711,15 @@ fn run(
                     screen = d.screen;
                     shown.set(idx, screen);
                     (capture, encode) = configs(&screen, current, bitrate, show_cursor, codec);
+                    if force_software {
+                        clamp_configs_for_software(&*host, &mut capture, &mut encode);
+                    }
                     note = Some(display::note(idx, &screen, &displays, None));
                 }
                 last = None;
+                unsent_content = false;
                 drop((capturer, encoder));
-                (capturer, encoder) = stages(&*host, capture, encode)?;
+                (capturer, encoder) = stages_for(&*host, capture, encode, force_software)?;
                 *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
                     (capture.width, capture.height, capture.fps);
                 if let Some(tx) = &refine {
@@ -697,6 +741,7 @@ fn run(
             // Mark `damage_gap` so the next frame clears `dirty` for the encoder (after
             // `refiner.on_new_frame` has already observed the raw capture damage).
             damage_gap = true;
+            unsent_content = true;
             stats.skipped += 1;
             continue;
         }
@@ -718,6 +763,7 @@ fn run(
         match encoded {
             Ok(_) => {
                 damage_gap = false;
+                unsent_content = false;
                 first = false;
                 failures = 0;
                 stats.frames += 1;
@@ -762,6 +808,31 @@ fn run(
             // usual, but any skipped incremental damage requires a full upload next.
             Err(MediaError::FrameDropped) => {
                 damage_gap = true;
+                unsent_content = false;
+            }
+            // The encoder explicitly requested a software fallback rebuild (e.g. Windows
+            // hardware H.264 MFT init/runtime failure). Recreate stages on the software
+            // tier cleanly instead of retrying the dead hardware encoder until disconnect.
+            Err(MediaError::NeedsRebuild(_)) => {
+                force_software = true;
+                (capture, encode) = configs(&screen, current, bitrate, show_cursor, codec);
+                clamp_configs_for_software(&*host, &mut capture, &mut encode);
+                last = None;
+                unsent_content = false;
+                damage_gap = false;
+                first = true;
+                failures = 0;
+                drop((capturer, encoder));
+                (capturer, encoder) = stages_for(&*host, capture, encode, true)?;
+                *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
+                    (capture.width, capture.height, capture.fps);
+                if let Some(tx) = &refine {
+                    let msg = refiner.reset(capture.width, capture.height);
+                    if ctl.refine_active.load(Relaxed) {
+                        let _ = tx.try_send(msg);
+                    }
+                }
+                continue;
             }
             // A frame that failed, as the app's sessions treat it: the next one is a key
             // frame, and the Windows encoder goes on in software. The session ends only

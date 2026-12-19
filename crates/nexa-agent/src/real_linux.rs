@@ -447,8 +447,24 @@ impl Platform for RealPlatform {
         _can_touch: &dyn Fn(u64) -> bool,
     ) -> Result<bool, String> {
         use nexa_media::display_mode::{compute_target_pixels, is_significant_resize};
-        let (target_w, target_h) =
-            compute_target_pixels(req_w, req_h, scale_x100, true, max_w, max_h, max_pixels);
+        // Mutter virtual monitors clamp to 3840x2160; apply that realizable bound BEFORE
+        // aspect/DPI computation so portrait or ultrawide targets keep exact aspect ratio
+        // and subsequent resize checks compare against the same realizable geometry.
+        let (eff_max_w, eff_max_h) =
+            if self.broker.kind() == nexa_media::linux::BrokerKind::MutterDirect {
+                (max_w.min(3840), max_h.min(2160))
+            } else {
+                (max_w, max_h)
+            };
+        let (target_w, target_h) = compute_target_pixels(
+            req_w,
+            req_h,
+            scale_x100,
+            true,
+            eff_max_w,
+            eff_max_h,
+            max_pixels,
+        );
         // Scale HiDPI factor proportionally only on this OS-scale path when physical
         // pixels were clamped down to fit the encoder's edge or area cap.
         let eff_scale_x100 = if target_w < req_w && scale_x100 > 100 {
