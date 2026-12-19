@@ -434,7 +434,7 @@ impl Platform for RealPlatform {
 
     fn resize_display(
         &self,
-        _display_uid: u64,
+        display_uid: u64,
         display_id: u32,
         req_w: u32,
         req_h: u32,
@@ -445,7 +445,7 @@ impl Platform for RealPlatform {
         _allow_dpi_sync: bool,
         _journal: Option<&nexa_agent::DisplayRestoreJournal>,
         _can_touch: &dyn Fn(u64) -> bool,
-    ) -> Result<bool, String> {
+    ) -> Result<Vec<u64>, String> {
         use nexa_media::display_mode::{compute_target_pixels, is_significant_resize};
         // Mutter virtual monitors clamp to 3840x2160; apply that realizable bound BEFORE
         // aspect/DPI computation so portrait or ultrawide targets keep exact aspect ratio
@@ -485,7 +485,7 @@ impl Platform for RealPlatform {
             if !is_significant_resize(cur.size_pixels.0, cur.size_pixels.1, target_w, target_h)
                 && cur_scale_x100.abs_diff(want_scale) < 15
             {
-                return Ok(false);
+                return Ok(Vec::new());
             }
         }
         let (eff_w, eff_h, eff_scale) = self
@@ -498,14 +498,19 @@ impl Platform for RealPlatform {
         eprintln!(
             "nexa-agent: resized Linux virtual display #{display_id} to {eff_w}x{eff_h} @ {eff_scale:.2}x"
         );
-        Ok(true)
+        Ok(vec![display_uid])
     }
 
     fn restore_displays(
         &self,
         _journal: Option<&nexa_agent::DisplayRestoreJournal>,
+        _require_resizable: bool,
     ) -> Result<(), String> {
-        self.capture.restore_displays().map_err(|e| e.to_string())
+        self.capture.restore_displays().map_err(|e| e.to_string())?;
+        if self.broker.kind() == nexa_media::linux::BrokerKind::MutterDirect {
+            let _ = self.connect_fresh_eis();
+        }
+        Ok(())
     }
 }
 

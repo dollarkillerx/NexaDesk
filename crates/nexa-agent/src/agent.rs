@@ -74,6 +74,9 @@ impl Default for DisplayResizeConfig {
 pub(crate) struct DisplayResizeGuard {
     pub(crate) config: DisplayResizeConfig,
     pub(crate) journal: Option<nexa_media::display_mode::DisplayRestoreJournal>,
+    /// Host-wide transaction lock serializing ownership checks, journal I/O, OS display
+    /// resize, and OS display restore across concurrent sessions.
+    tx: Mutex<()>,
     state: Mutex<DisplayResizeState>,
     browser_active: Mutex<Option<Arc<dyn Fn() -> usize + Send + Sync>>>,
 }
@@ -99,9 +102,26 @@ impl DisplayResizeGuard {
         Self {
             config,
             journal,
+            tx: Mutex::new(()),
             state: Mutex::new(DisplayResizeState::default()),
             browser_active: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn lock_tx(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn browser_count(&self) -> usize {
+        self.browser_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |f| f())
+    }
+
+    pub(crate) fn require_resizable_on_restore(&self) -> bool {
+        self.config.policy == nexa_media::display_mode::DisplayResizePolicy::Virtual
     }
 
     pub(crate) fn set_browser_counter(&self, counter: Arc<dyn Fn() -> usize + Send + Sync>) {
@@ -138,25 +158,39 @@ impl DisplayResizeGuard {
             .insert((session_id, stream_id));
     }
 
-    /// Unregisters `(session_id, stream_id)` and returns `true` if any mutated display
-    /// now has zero active watchers (meaning the host should restore pre-session modes).
+    /// Unregisters `(session_id, stream_id)` and returns `true` if mutated displays now
+    /// have zero active native or browser watchers and should be restored.
     pub(crate) fn unregister_watcher(&self, session_id: u64, stream_id: u8) -> bool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for set in st.watchers.values_mut() {
             set.remove(&(session_id, stream_id));
         }
         st.watchers.retain(|_, set| !set.is_empty());
-        !st.mutated.is_empty() && st.mutated.iter().all(|uid| !st.watchers.contains_key(uid))
+        let idle = !st.mutated.is_empty() && st.mutated.iter().all(|uid| !st.watchers.contains_key(uid));
+        drop(st);
+        idle && self.browser_count() == 0
     }
 
     /// Unregisters every stream belonging to `session_id`; returns `true` if mutated
-    /// displays should now be restored.
+    /// displays now have zero active native or browser watchers and should be restored.
     pub(crate) fn unregister_session(&self, session_id: u64) -> bool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for set in st.watchers.values_mut() {
             set.retain(|&(sid, _)| sid != session_id);
         }
         st.watchers.retain(|_, set| !set.is_empty());
+        let idle = !st.mutated.is_empty() && st.mutated.iter().all(|uid| !st.watchers.contains_key(uid));
+        drop(st);
+        idle && self.browser_count() == 0
+    }
+
+    /// Returns `true` when mutated displays currently have zero native and zero browser
+    /// watchers.
+    pub(crate) fn can_restore_idle(&self) -> bool {
+        if self.browser_count() > 0 {
+            return false;
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         !st.mutated.is_empty() && st.mutated.iter().all(|uid| !st.watchers.contains_key(uid))
     }
 
@@ -172,13 +206,7 @@ impl DisplayResizeGuard {
         if !perms_input || !self.is_display_resizable(disp) {
             return false;
         }
-        let browsers = self
-            .browser_active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map_or(0, |f| f());
-        if browsers > 0 {
+        if self.browser_count() > 0 {
             return false;
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -197,10 +225,38 @@ impl DisplayResizeGuard {
             .is_none_or(|t| now.saturating_duration_since(*t) >= MIN_OS_RESIZE_INTERVAL)
     }
 
+    #[cfg(test)]
     pub(crate) fn note_mutated(&self, display_uid: u64, now: Instant) {
+        self.note_mutated_all(&[display_uid], now);
+    }
+
+    pub(crate) fn note_mutated_all(&self, display_uids: &[u64], now: Instant) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.last_resize.insert(display_uid, now);
-        st.mutated.insert(display_uid);
+        for &uid in display_uids {
+            if uid != 0 {
+                st.last_resize.insert(uid, now);
+                st.mutated.insert(uid);
+            }
+        }
+    }
+
+    /// Revalidates idle ownership under the host-wide transaction lock and restores
+    /// mutated displays if no native or browser watcher remains.
+    pub(crate) fn restore_if_idle(&self, platform: &Arc<dyn Platform>) -> bool {
+        let _tx = self.lock_tx();
+        if !self.can_restore_idle() {
+            return false;
+        }
+        match platform.restore_displays(self.journal.as_ref(), self.require_resizable_on_restore()) {
+            Ok(()) => {
+                self.clear_mutated();
+                true
+            }
+            Err(e) => {
+                eprintln!("nexa-agent: display restore failed: {e}");
+                false
+            }
+        }
     }
 
     pub(crate) fn clear_mutated(&self) {
@@ -304,7 +360,7 @@ struct ActiveSession {
 }
 
 pub(crate) struct Shared {
-    env: Arc<SessionEnv>,
+    pub(crate) env: Arc<SessionEnv>,
     pub(crate) host: HostConfig,
     pub(crate) server_config: quinn::ServerConfig,
     pub(crate) signal_status: Mutex<SignalStatus>,
@@ -726,12 +782,20 @@ impl Agent {
                 .take(),
         );
         if self.shared.env.display_resize.has_mutated() {
-            let _ = self
+            let _tx = self.shared.env.display_resize.lock_tx();
+            let require_resizable = self.shared.env.display_resize.require_resizable_on_restore();
+            if self
                 .shared
                 .env
                 .platform
-                .restore_displays(self.shared.env.display_resize.journal.as_ref());
-            self.shared.env.display_resize.clear_mutated();
+                .restore_displays(
+                    self.shared.env.display_resize.journal.as_ref(),
+                    require_resizable,
+                )
+                .is_ok()
+            {
+                self.shared.env.display_resize.clear_mutated();
+            }
         }
     }
 
@@ -798,13 +862,25 @@ pub async fn start(
         caps.max_streams = nexa_wire::control::DEFAULT_MAX_STREAMS;
     }
     let display_resize = Arc::new(DisplayResizeGuard::new(config.display_resize));
-    if let Some(ref journal) = display_resize.journal
-        && !journal.load().is_empty()
+    if display_resize.config.policy != nexa_media::display_mode::DisplayResizePolicy::Never
+        && let Some(ref journal) = display_resize.journal
     {
-        if let Err(e) = platform.restore_displays(Some(journal)) {
-            eprintln!("nexa-agent: display-restore replay deferred: {e}");
-        } else {
-            eprintln!("nexa-agent: restored display mode from crash-recovery journal");
+        let _tx = display_resize.lock_tx();
+        match nexa_user::as_user(|| journal.load_checked()) {
+            Ok(entries) if !entries.is_empty() => {
+                if let Err(e) = platform.restore_displays(
+                    Some(journal),
+                    display_resize.require_resizable_on_restore(),
+                ) {
+                    eprintln!("nexa-agent: display-restore replay deferred: {e}");
+                } else {
+                    eprintln!("nexa-agent: restored display mode from crash-recovery journal");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("nexa-agent: display-restore journal unreadable (retained): {e}");
+            }
         }
     }
     let env = Arc::new(SessionEnv {

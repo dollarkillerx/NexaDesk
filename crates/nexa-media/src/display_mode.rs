@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +67,10 @@ pub struct DisplayRect {
 pub struct DisplayRestoreEntry {
     pub display_uid: u64,
     pub device_name: String,
+    #[serde(default)]
+    pub monitor_path: String,
+    #[serde(default)]
+    pub adapter_path: String,
     pub adapter_luid_hi: i32,
     pub adapter_luid_lo: u32,
     pub target_id: u32,
@@ -103,13 +108,22 @@ impl DisplayRestoreJournal {
         &self.path
     }
 
-    pub fn load(&self) -> Vec<DisplayRestoreEntry> {
-        let Ok(bytes) = fs::read(&self.path) else {
-            return Vec::new();
+    /// Loads saved entries, returning `Ok(vec![])` only when the journal file does not
+    /// exist and propagating I/O or JSON parse errors so corrupt recovery data is never
+    /// silently overwritten.
+    pub fn load_checked(&self) -> std::io::Result<Vec<DisplayRestoreEntry>> {
+        let bytes = match fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
         };
         serde_json::from_slice::<JournalFile>(&bytes)
             .map(|j| j.entries)
-            .unwrap_or_default()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    pub fn load(&self) -> Vec<DisplayRestoreEntry> {
+        self.load_checked().unwrap_or_default()
     }
 
     /// Records the original snapshot for each display if not already recorded.
@@ -119,7 +133,7 @@ impl DisplayRestoreJournal {
         if originals.is_empty() {
             return Ok(());
         }
-        let mut entries = self.load();
+        let mut entries = self.load_checked()?;
         let mut changed = false;
         for entry in originals {
             if !entries.iter().any(|e| e.display_uid == entry.display_uid) {
@@ -140,7 +154,7 @@ impl DisplayRestoreJournal {
         }
         let set: HashSet<u64> = restored_uids.iter().copied().collect();
         let entries: Vec<_> = self
-            .load()
+            .load_checked()?
             .into_iter()
             .filter(|e| !set.contains(&e.display_uid))
             .collect();
@@ -160,6 +174,7 @@ impl DisplayRestoreJournal {
     }
 
     fn write_atomic(&self, entries: &[DisplayRestoreEntry]) -> std::io::Result<()> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -168,18 +183,34 @@ impl DisplayRestoreJournal {
             entries: entries.to_vec(),
         })
         .map_err(std::io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
+        let pid = std::process::id();
+        let seq = TMP_SEQ.fetch_add(1, Relaxed);
+        let tmp_name = format!("display-restore.{pid}.{seq}.tmp");
+        let tmp = self
+            .path
+            .parent()
+            .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
-            let mut f = fs::File::create(&tmp)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-            }
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = opts.open(&tmp)?;
             f.write_all(&payload)?;
             f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        fs::rename(&tmp, &self.path)?;
+        if let Err(e) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(())
     }
 }
@@ -604,6 +635,8 @@ mod tests {
         let orig = DisplayRestoreEntry {
             display_uid: 0xAA,
             device_name: "DISPLAY2".into(),
+            monitor_path: r"\\?\DISPLAY#MTT1337#1".into(),
+            adapter_path: r"\\?\ROOT#DISPLAY#0000".into(),
             adapter_luid_hi: 0,
             adapter_luid_lo: 12345,
             target_id: 256,
@@ -622,13 +655,18 @@ mod tests {
             height: 1440,
             ..orig.clone()
         };
-        journal.record_originals(&[second]).unwrap();
-        assert_eq!(journal.load(), vec![orig]);
+        journal.record_originals(std::slice::from_ref(&second)).unwrap();
+        assert_eq!(journal.load_checked().unwrap(), vec![orig]);
 
         // Removing the UID deletes the file cleanly.
         journal.remove_uids(&[0xAA]).unwrap();
         assert!(!journal.path().exists());
-        assert!(journal.load().is_empty());
+        assert!(journal.load_checked().unwrap().is_empty());
+
+        // Corrupt journal must return an error rather than being silently overwritten.
+        fs::write(journal.path(), b"{not json").unwrap();
+        assert!(journal.load_checked().is_err());
+        assert!(journal.record_originals(&[second]).is_err());
     }
 
     #[test]

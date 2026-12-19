@@ -59,6 +59,10 @@ pub struct Display {
     pub adapter_luid: (i32, u32),
     /// Windows CCD `targetInfo.id` (0 when unavailable).
     pub target_id: u32,
+    /// Stable CCD monitor PnP device path (`DISPLAYCONFIG_TARGET_DEVICE_NAME.monitorDevicePath`).
+    pub monitor_path: String,
+    /// Stable CCD adapter PnP device path (`DISPLAYCONFIG_ADAPTER_NAME.adapterDevicePath`).
+    pub adapter_path: String,
     /// True when matched by the explicit virtual-display PnP/hardware allowlist (Plan H5).
     pub resizable: bool,
     /// Logical display scale factor × 100 (`100` = 100% DPI).
@@ -111,8 +115,10 @@ pub fn displays() -> Result<Vec<Display>, String> {
                 id: ((a << 8) | o) + 1,
                 adapter_luid,
                 target_id: meta.map_or(0, |m| m.target_id),
+                monitor_path: meta.map_or_else(String::new, |m| m.monitor_path.clone()),
+                adapter_path: meta.map_or_else(String::new, |m| m.adapter_path.clone()),
                 resizable: meta.is_some_and(|m| m.resizable),
-                scale_x100: 100,
+                scale_x100: dpi_scale_of(&r),
                 rect: (
                     r.left,
                     r.top,
@@ -130,6 +136,27 @@ pub fn displays() -> Result<Vec<Display>, String> {
     }
     found.sort_by_key(|d| !d.primary);
     Ok(found)
+}
+
+fn dpi_scale_of(rect: &windows::Win32::Foundation::RECT) -> u32 {
+    use windows::Win32::{
+        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromRect},
+        UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+    };
+    // SAFETY: plain read-only monitor handle & DPI query.
+    let hmon = unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_invalid() {
+        return 100;
+    }
+    let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+    // SAFETY: valid HMONITOR and out pointers.
+    if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+        && dpi_x >= 96
+    {
+        ((u64::from(dpi_x) * 100 + 48) / 96).clamp(100, 500) as u32
+    } else {
+        100
+    }
 }
 
 fn refresh_of(device: &[u16; 32]) -> u32 {
@@ -189,14 +216,6 @@ pub fn start_sw_probe_async() {
 /// `bgra_to_nv12_into` + `MfEncoder` benchmark once on demand.
 pub fn sw_profile() -> crate::sw_probe::SwEncodeProfile {
     sw_coordinator().get_or_probe_sync(|| {
-        crate::sw_probe::run_bottom_up_probe(encoder::bench_rung_mf)
-    })
-}
-
-/// Triggers an asynchronous bounded re-probe at most once if the initial startup probe
-/// landed on Tier C/D and sustained idle headroom is later observed.
-pub fn maybe_reprobe_sw_async() -> bool {
-    sw_coordinator().maybe_reprobe_async(|| {
         crate::sw_probe::run_bottom_up_probe(encoder::bench_rung_mf)
     })
 }

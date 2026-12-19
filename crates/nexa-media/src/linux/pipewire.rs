@@ -181,7 +181,7 @@ pub(crate) struct CapturedPicture {
 
 enum PwControl {
     Quit,
-    Resize(u32, u32),
+    Resize(u32, u32, mpsc::SyncSender<Result<(u32, u32)>>),
 }
 
 struct PwSource {
@@ -374,17 +374,9 @@ impl LinuxCaptureHub {
                     .or_insert_with(|| Arc::new(Mutex::new(None))),
             )
         };
-        let is_virtual = target.connector == "__virtual__";
         let feed = PW_FANOUT.subscribe(config.display, || {
             PwSource::open(target.clone(), source_cursor, ctrl_slot)
         })?;
-        if is_virtual {
-            // Once PipeWire negotiates the RecordVirtual format, give Mutter a brief moment
-            // to register the new Meta-N virtual monitor and promote it to sole primary on
-            // headless GNOME sessions (no-op if any physical monitor is attached).
-            thread::sleep(Duration::from_millis(120));
-            let _ = self.broker.apply_virtual_scale(0);
-        }
         let init_size = (feed.info().width, feed.info().height);
         let interval = Duration::from_secs_f64(1.0 / f64::from(config.fps.max(1)));
         Ok(Box::new(LinuxCapturer {
@@ -400,8 +392,9 @@ impl LinuxCaptureHub {
         }))
     }
 
-    /// Resizes a Mutter virtual monitor live by renegotiating PipeWire `SPA_FORMAT_VIDEO_size`
-    /// and applying a temporary (`method = 1`, non-persistent) HiDPI scale via DisplayConfig.
+    /// Resizes a Mutter virtual monitor live by renegotiating PipeWire `SPA_FORMAT_VIDEO_size`,
+    /// waiting for PipeWire format confirmation, and only then committing the observed
+    /// geometry and applying a temporary (`method = 1`, non-persistent) HiDPI scale.
     pub fn resize_display(
         &self,
         display_id: u32,
@@ -417,13 +410,25 @@ impl LinuxCaptureHub {
             map.get(&display_id)
                 .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
         };
-        if let Some(tx) = sender {
-            let _ = tx.send(PwControl::Resize(eff_w, eff_h));
-            // Give PipeWire/Mutter a short window to create the new virtual mode before
-            // applying the temporary DisplayConfig scale.
-            thread::sleep(Duration::from_millis(120));
-        }
-        let applied_scale = self.broker.apply_virtual_scale(scale_x100).unwrap_or(1.0);
+        let tx = sender.ok_or_else(|| {
+            MediaError::Other(format!(
+                "no active PipeWire control channel for display #{display_id}"
+            ))
+        })?;
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<Result<(u32, u32)>>(1);
+        tx.send(PwControl::Resize(eff_w, eff_h, ack_tx))
+            .map_err(|_| MediaError::Other("PipeWire control channel closed".into()))?;
+        let (obs_w, obs_h) = ack_rx
+            .recv_timeout(Duration::from_millis(1500))
+            .map_err(|_| {
+                MediaError::Other(format!(
+                    "timed out waiting for PipeWire format renegotiation to {eff_w}x{eff_h}"
+                ))
+            })??;
+        let applied_scale = self
+            .broker
+            .commit_virtual_geometry(obs_w, obs_h, scale_x100)
+            .unwrap_or(1.0);
         if let Some(hub) = self
             .display_cursors
             .lock()
@@ -439,20 +444,44 @@ impl LinuxCaptureHub {
                 .map_or((0.0, 0.0), |d| d.origin_points);
             hub.set_transform(origin, applied_scale);
         }
-        Ok((eff_w, eff_h, applied_scale))
+        Ok((obs_w, obs_h, applied_scale))
     }
 
     /// Restores any dynamically resized virtual monitor back to its default geometry.
     pub fn restore_displays(&self) -> Result<()> {
-        self.broker.restore_displays()?;
-        let senders: Vec<_> = {
+        let senders: Vec<(u32, pipewire::channel::Sender<PwControl>)> = {
             let map = self.controls.lock().unwrap_or_else(|e| e.into_inner());
-            map.values()
-                .filter_map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            map.iter()
+                .filter_map(|(&id, slot)| {
+                    slot.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .map(|tx| (id, tx))
+                })
                 .collect()
         };
-        for tx in senders {
-            let _ = tx.send(PwControl::Resize(1920, 1080));
+        for (_, tx) in senders {
+            let (ack_tx, ack_rx) = mpsc::sync_channel::<Result<(u32, u32)>>(1);
+            if tx.send(PwControl::Resize(1920, 1080, ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(Duration::from_millis(1500));
+            }
+        }
+        self.broker.restore_displays()?;
+        let hubs: Vec<(u32, CursorHub)> = self
+            .display_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(&id, hub)| (id, hub.clone()))
+            .collect();
+        for (id, hub) in hubs {
+            let origin = self
+                .broker
+                .displays()
+                .ok()
+                .and_then(|list| list.into_iter().find(|d| d.display_id == id))
+                .map_or((0.0, 0.0), |d| d.origin_points);
+            hub.set_transform(origin, 1.0);
         }
         Ok(())
     }
@@ -875,6 +904,11 @@ fn run_video_loop(
     let frame_pool = FramePool::default();
     let fmt_state = Arc::new(Mutex::new(NegotiatedFormat::default()));
     let fmt_param = Arc::clone(&fmt_state);
+    let fmt_ctrl = Arc::clone(&fmt_state);
+    type PendingResize = Mutex<Option<(u32, u32, mpsc::SyncSender<Result<(u32, u32)>>)>>;
+    let pending_resize: Arc<PendingResize> = Arc::new(Mutex::new(None));
+    let pending_resize_param = Arc::clone(&pending_resize);
+    let pending_resize_ctrl = Arc::clone(&pending_resize);
     let tx_state = tx.clone();
 
     // Decide once at stream startup whether in-callback EGL-CUDA DMA-BUF zero-copy is eligible.
@@ -1015,6 +1049,14 @@ fn run_video_loop(
                     .collect();
                 if !pods.is_empty() {
                     let _ = stream.update_params(&mut pods);
+                }
+                if size.width > 0 && size.height > 0 {
+                    let mut pending = pending_resize_param
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some((_, _, ack)) = pending.take() {
+                        let _ = ack.try_send(Ok((size.width, size.height)));
+                    }
                 }
             }
         })
@@ -1409,7 +1451,15 @@ fn run_video_loop(
                 ml.quit();
             }
         }
-        PwControl::Resize(w, h) => {
+        PwControl::Resize(w, h, ack) => {
+            let cur = {
+                let g = fmt_ctrl.lock().unwrap_or_else(|e| e.into_inner());
+                (g.width, g.height)
+            };
+            if cur == (w, h) {
+                let _ = ack.try_send(Ok(cur));
+                return;
+            }
             let memfd_pod = build_video_format_pod(None, None, Some((w, h)));
             let dmabuf_pod = if !dmabuf_ctrl.load(Relaxed) && !mods_ctrl.is_empty() {
                 Some(build_video_format_pod(Some(&mods_ctrl), None, Some((w, h))))
@@ -1425,8 +1475,27 @@ fn run_video_loop(
             if let Some(p) = libspa::pod::Pod::from_bytes(&memfd_pod) {
                 pods.push(p);
             }
-            if !pods.is_empty() {
-                let _ = stream_ctrl.update_params(&mut pods);
+            if pods.is_empty() {
+                let _ = ack.try_send(Err(MediaError::Other(
+                    "failed to encode PipeWire format pod".into(),
+                )));
+                return;
+            }
+            {
+                let mut pending = pending_resize_ctrl
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *pending = Some((w, h, ack));
+            }
+            if let Err(e) = stream_ctrl.update_params(&mut pods)
+                && let Some((_, _, ack)) = pending_resize_ctrl
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+            {
+                let _ = ack.try_send(Err(MediaError::Other(format!(
+                    "PipeWire update_params({w}x{h}) failed: {e}"
+                ))));
             }
         }
     });

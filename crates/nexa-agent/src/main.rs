@@ -314,6 +314,7 @@ const USAGE: &str = "usage: nexa-agent --listen <ip:port> [--name <device name>]
                  [--downloads <dir>] [--no-lan-discovery] [--web <ip:port>] [--web-udp-range <start>-<end>]\n\
                  [--allow-agents] [--virtual-monitor] [--allow-public-bind]\n\
                  [--sw-max-resolution <WxH[@FPS]|720p|1080p|1440p|4k>]\n\
+                 [--allow-display-resize virtual|all|never] [--resizable-display <name>] [--allow-dpi-sync]\n\
   --listen    UDP address to listen on; use a LAN or Tailscale address, or 127.0.0.1\n\
   --name      name shown to viewers (default: this host's name)\n\
   --data-dir  where pairings.json, host-password and agent.sock live\n\
@@ -340,6 +341,11 @@ const USAGE: &str = "usage: nexa-agent --listen <ip:port> [--name <device name>]
   --allow-public-bind  permit --consent unattended to bind a wildcard (0.0.0.0/[::]) or public IP\n\
   --sw-max-resolution  override the probed software-encoder ceiling (e.g. 1440p, 2560x1440@30, 4k;\n\
                        also configurable via NEXA_SW_MAX_RES)\n\
+  --allow-display-resize  policy for Follow window OS resolution matching: virtual (default),\n\
+                          all, or never\n\
+  --resizable-display  extra display name explicitly allowed for Follow window (repeatable)\n\
+  --allow-dpi-sync     target physical viewer pixels on HiDPI displays instead of logical 1:1\n\
+                       (on Linux Mutter applies temporary OS scale; Windows keeps current OS DPI)\n\
 \n\
        nexa-agent set-password [--data-dir <dir>]    read a fixed password from stdin and keep it\n\
        nexa-agent clear-password [--data-dir <dir>]  forget the fixed password\n\

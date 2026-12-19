@@ -139,8 +139,9 @@ pub trait SessionBroker: Send + Sync {
     fn ensure_stream(&self, display_id: u32) -> Result<StreamTarget>;
     fn connect_eis(&self) -> Result<OwnedFd>;
     fn clipboard_channel(&self) -> Result<ClipboardChannel>;
-    /// Updates the broker's desired virtual-monitor geometry and (where supported)
-    /// logical scale (`scale_x100`, e.g. `200` = 2.0×). Returns applied `(w, h, scale)`.
+    /// Validates and clamps a requested virtual-monitor geometry and logical scale
+    /// (`scale_x100`, e.g. `200` = 2.0×) without committing broker state before PipeWire
+    /// renegotiation succeeds. Returns the clamped `(w, h, scale)`.
     fn resize_display(
         &self,
         _display_id: u32,
@@ -152,9 +153,10 @@ pub trait SessionBroker: Send + Sync {
             "dynamic virtual-display resize is not supported by this broker",
         ))
     }
-    /// Applies a temporary HiDPI scale (`method = 1`, non-persistent) after PipeWire
-    /// finishes renegotiating the virtual monitor resolution.
-    fn apply_virtual_scale(&self, _scale_x100: u32) -> Result<f64> {
+    /// Commits the observed PipeWire-negotiated virtual monitor geometry `(width, height)`
+    /// and applies a temporary HiDPI scale (`method = 1`, non-persistent) only on the
+    /// positively identified virtual connector owned by this session.
+    fn commit_virtual_geometry(&self, _width: u32, _height: u32, _scale_x100: u32) -> Result<f64> {
         Ok(1.0)
     }
     /// Restores any dynamically resized virtual display back to its default geometry.
