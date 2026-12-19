@@ -8,8 +8,16 @@
 
 use std::{
     path::Path,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
+
+/// Set to `true` only when this process's live startup probe confirmed no hardware
+/// encoder works. Prevents a stale disk cache from permanently locking out NVENC/VA-API
+/// after a transient startup failure.
+static LIVE_SOFTWARE_ONLY: AtomicBool = AtomicBool::new(false);
 
 use nexa_wire::control::{Caps, Chroma, Codec};
 use serde::{Deserialize, Serialize};
@@ -320,6 +328,7 @@ fn probe_live_uncached() -> EncoderReport {
     }
 
     // 3. BSD-2-Clause OpenH264 CPU software fallback (probed adaptive tier + LTR)
+    LIVE_SOFTWARE_ONLY.store(true, Relaxed);
     let sw_profile = openh264::sw_profile();
     let sw_caps = openh264::probe_caps();
     let hw_summary = skipped
@@ -412,6 +421,15 @@ fn store_cached_report(cache_dir: &Path, key: &CapsKey, report: &EncoderReport) 
     if report.caps.encode.is_empty() {
         return;
     }
+    // Never persist a software-fallback probe to disk when a DRM render node exists
+    // (unless explicitly forced via `NEXA_LINUX_ENCODER=openh264`): a transient driver or
+    // VA-API startup failure must not permanently disable hardware encoding across restarts.
+    if report.primary == EncoderKind::OpenH264
+        && report.render_node_pci.is_some()
+        && encoder_override() != Some(EncoderKind::OpenH264)
+    {
+        return;
+    }
     if caps_cache::store(&cache_dir.join(caps_cache::FILE_NAME), key, &report.caps).is_err() {
         return;
     }
@@ -487,10 +505,10 @@ pub fn create_encoder(config: EncoderConfig) -> Result<Box<dyn Encoder>> {
         return Ok(Box::new(VaapiEncoder::new(config)?));
     }
 
-    // If startup probing already confirmed this host has no usable hardware encoder, go
+    // If THIS process's live probe already confirmed no hardware encoder works, go
     // straight to OpenH264 instead of re-probing NVENC/VA-API on every stream rebuild.
     if forced.is_none()
-        && probe_report().primary == EncoderKind::OpenH264
+        && LIVE_SOFTWARE_ONLY.load(Relaxed)
         && config.codec == Codec::H264
         && config.chroma == Chroma::Yuv420
     {

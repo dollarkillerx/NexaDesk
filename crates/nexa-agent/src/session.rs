@@ -453,9 +453,9 @@ impl Builder {
                 max_h.min(bound_h),
             )
         };
-        let host_max_fps = sw_profile
-            .as_ref()
-            .map_or(self.host.max_fps, |p| self.host.max_fps.min(p.max_fps));
+        let host_max_fps = sw_profile.as_ref().map_or(self.host.max_fps, |p| {
+            self.host.max_fps.min(p.fps_for(w, h, degrade_rung))
+        });
         let fps = negotiate::choose_fps(
             fps,
             mode,
@@ -534,6 +534,10 @@ struct Rebuilder {
     view: Arc<std::sync::Mutex<View>>,
     /// Active `(w, h, fps)` for periodic `log_stream` lines, updated on every rebuild.
     logged_mode: Arc<std::sync::Mutex<(u32, u32, u32)>>,
+    /// Per-stream desired bitrate map + transport handle so rebuilds (e.g. dynamic
+    /// virtual-display resize 720p -> 1440p) update `RateController::set_wanted_bps`.
+    wanted_bps: Arc<std::sync::Mutex<HashMap<u8, u64>>>,
+    transport: Option<Arc<HostTransport>>,
     /// The streamed display's platform id, for audio capture.
     display_id: Arc<AtomicU32>,
     control: mpsc::UnboundedSender<ControlBody>,
@@ -604,6 +608,17 @@ impl StreamRebuilder for Rebuilder {
                 *self.display_uid.lock().unwrap_or_else(|e| e.into_inner()) = p.config.display_uid;
                 *self.logged_mode.lock().unwrap_or_else(|e| e.into_inner()) =
                     (p.config.w, p.config.h, p.config.fps);
+                let total_wanted = {
+                    let mut map = self.wanted_bps.lock().unwrap_or_else(|e| e.into_inner());
+                    map.insert(
+                        self.stream_id,
+                        u64::from(bitrate_for(p.config.w, p.config.h, p.config.fps)),
+                    );
+                    map.values().copied().sum::<u64>()
+                };
+                if let Some(transport) = &self.transport {
+                    transport.set_wanted_bps(total_wanted);
+                }
                 self.display_id.store(p.display_id, Relaxed);
                 let _ = self.control.send(ControlBody::Config(p.config));
                 Ok(Rebuilt {
@@ -734,7 +749,11 @@ async fn log_stream(
         let link = rate.link_bps.map_or("unknown".to_owned(), |l| {
             format!("{:.1} Mbit/s", l as f64 / 1e6)
         });
-        let (w, h, fps) = *mode.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h, cfg_fps) = *mode.lock().unwrap_or_else(|e| e.into_inner());
+        let fps = match s.effective_fps.load(Relaxed) {
+            0 => cfg_fps,
+            live => live,
+        };
         eprintln!(
             "nexa-agent: session {session} stream#{sid} {w}x{h}@{fps}: {:.1} frames/s, {:.1} skipped/s, encode {encode_ms:.1} ms, sent {sent:.2} Mbit/s, target {:.2} Mbit/s, encoder {:.2} Mbit/s, link {link}, queue {:.0} ms, loss {:.1}%, {} radio stalls, {} repairs, {} key frames asked, round trip {} ms, {} late frames, typing {}",
             frames as f64 / secs,
@@ -1093,6 +1112,7 @@ async fn maybe_resize_display(
             .max()
             .unwrap_or(2160)
             .max(480);
+        let mut eff_scale_x100 = scale_x100;
         if !env_c.platform.hardware_encoder_active()
             && let Some(sw) = env_c.platform.sw_profile()
         {
@@ -1107,6 +1127,13 @@ async fn maybe_resize_display(
                 max_w,
                 max_h,
             );
+            if fit_w < req_w && eff_scale_x100 > 100 {
+                // Scale HiDPI factor proportionally so logical desktop dimensions do not
+                // shrink excessively when physical pixels are clamped to a lower SW tier.
+                eff_scale_x100 = ((u64::from(eff_scale_x100) * u64::from(fit_w))
+                    / u64::from(req_w.max(1)))
+                .clamp(100, u64::from(eff_scale_x100)) as u32;
+            }
             max_w = max_w.min(fit_w.max(640));
             max_h = max_h.min(fit_h.max(480));
         }
@@ -1120,7 +1147,7 @@ async fn maybe_resize_display(
             target.display_id,
             req_w,
             req_h,
-            scale_x100,
+            eff_scale_x100,
             max_w,
             max_h,
             env_c.display_resize.config.allow_dpi_sync,
@@ -1188,6 +1215,10 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
     let initial_view_arc = Arc::new(std::sync::Mutex::new(initial_view));
     let initial_uid_arc = Arc::new(std::sync::Mutex::new(config.display_uid));
     let initial_log_mode = Arc::new(std::sync::Mutex::new((config.w, config.h, config.fps)));
+    let wanted_bps_map = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        initial_stream_id,
+        u64::from(bitrate_for(config.w, config.h, config.fps)),
+    )])));
     let handle0 = transport.add_stream(
         pipeline.capturer,
         pipeline.encoder,
@@ -1209,6 +1240,8 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                 force_software: false,
                 view: initial_view_arc.clone(),
                 logged_mode: initial_log_mode.clone(),
+                wanted_bps: wanted_bps_map.clone(),
+                transport: Some(transport.clone()),
                 display_id: display_id.clone(),
                 control: ctl_tx.clone(),
                 failed: failed_tx.clone(),
@@ -1314,6 +1347,16 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                     }
                     if multi_stream && r.close_stream {
                         if streams.remove(&sid).is_some() {
+                            let total_wanted = {
+                                let mut map = wanted_bps_map
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                map.remove(&sid);
+                                map.values().copied().sum::<u64>()
+                            };
+                            if total_wanted > 0 {
+                                transport.set_wanted_bps(total_wanted);
+                            }
                             geometry.remove_stream(sid);
                             let t = transport.clone();
                             let _ = tokio::task::spawn_blocking(move || t.remove_stream(sid)).await;
@@ -1388,6 +1431,12 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                                     .register_watcher(session_id, sid, r.display_uid);
                             }
                             r.display_uid
+                        } else if r.display != slot.current.2 {
+                            // Legacy index-addressed display switch: clear the previous display's
+                            // UID so `Rebuilder` resolves `r.display` rather than staying pinned
+                            // to the old UID.
+                            *slot.display_uid.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                            0
                         } else {
                             cur_uid
                         };
@@ -1444,6 +1493,8 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                                             force_software: false,
                                             view: view_arc.clone(),
                                             logged_mode: log_mode.clone(),
+                                            wanted_bps: wanted_bps_map.clone(),
+                                            transport: Some(transport.clone()),
                                             display_id: slot_disp_id,
                                             control: ctl_tx.clone(),
                                             failed: failed_tx.clone(),
@@ -1462,6 +1513,17 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
                                 ))));
                                 env.display_resize
                                     .register_watcher(session_id, sid, cfg.display_uid);
+                                let total_wanted = {
+                                    let mut map = wanted_bps_map
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    map.insert(
+                                        sid,
+                                        u64::from(bitrate_for(cfg.w, cfg.h, cfg.fps)),
+                                    );
+                                    map.values().copied().sum::<u64>()
+                                };
+                                transport.set_wanted_bps(total_wanted);
                                 streams.insert(
                                     sid,
                                     StreamSlotState {
@@ -1532,6 +1594,16 @@ async fn maybe_restore_displays(env: &Arc<SessionEnv>, should_restore: bool) -> 
             },
             Some((failed_sid, err_reason)) = failed_rx.recv() => {
                 streams.remove(&failed_sid);
+                let total_wanted = {
+                    let mut map = wanted_bps_map
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    map.remove(&failed_sid);
+                    map.values().copied().sum::<u64>()
+                };
+                if total_wanted > 0 {
+                    transport.set_wanted_bps(total_wanted);
+                }
                 geometry.remove_stream(failed_sid);
                 let t = transport.clone();
                 let _ = tokio::task::spawn_blocking(move || t.remove_stream(failed_sid)).await;
@@ -1983,6 +2055,7 @@ mod tests {
                     probed: true,
                     probed_rungs: Vec::new(),
                     override_applied: None,
+                    override_fps: None,
                 })
             }
             fn input_available(&self) -> bool {
@@ -2040,6 +2113,8 @@ mod tests {
             force_software: false,
             view: Arc::new(Mutex::new(view(StreamQuality::Clear, 0, (0, 0)))),
             logged_mode: Arc::new(Mutex::new((3840, 2160, 60))),
+            wanted_bps: Arc::new(Mutex::new(HashMap::new())),
+            transport: None,
             display_id: Arc::new(AtomicU32::new(1)),
             control: ctl_tx,
             failed: fail_tx,

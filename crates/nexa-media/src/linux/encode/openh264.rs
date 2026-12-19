@@ -52,42 +52,50 @@ pub struct OpenH264Encoder {
     last_acked: Option<FrameId>,
     started_at: Instant,
     last_ts_ms: Option<u64>,
+    initialized: bool,
+    pending_fps: Option<u32>,
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
     v_buf: Vec<u8>,
 }
 
-fn thread_count_for(width: u32, height: u32) -> u16 {
-    let max_threads = if u64::from(width) * u64::from(height) > 1920 * 1080 {
-        8
-    } else {
-        4
-    };
+/// OpenH264's internal `MAX_THREADS_NUM` is 4; requesting more creates no extra slices.
+fn thread_count_for(_width: u32, _height: u32) -> u16 {
     std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, max_threads) as u16)
+        .map(|n| n.get().clamp(1, 4) as u16)
         .unwrap_or(2)
 }
 
-/// Chooses an explicit non-zero OpenH264 QP range based on bitrate density.
+/// Chooses an explicit non-zero OpenH264 QP range.
 ///
 /// Crucial: `openh264`'s `EncoderConfig::new()` defaults to `QpRange::new(0, 51)`.
 /// Inside OpenH264 C++ (`encoder_ext.cpp`), `iMinQp <= 0` with `SCREEN_CONTENT_REAL_TIME`
-/// silently overrides the range to `[MIN_SCREEN_QP=26, MAX_SCREEN_QP=35]`, and the first
-/// IDR starts at QP 28 — leaving static desktop text severely blurred even on 20 Mbit/s links.
-/// Passing an explicit `min_qp >= 12` (`GOM_MIN_QP_MODE`) bypasses that clamp and caps the
-/// first IDR QP at `max_qp` so text and thin UI strokes stay razor-sharp.
+/// silently overrides the range to `[MIN_SCREEN_QP=26, MAX_SCREEN_QP=35]`, leaving static
+/// desktop text blurred even on fast links. Passing an explicit `min_qp >= 12` bypasses
+/// that clamp so low-motion and 100 ms `IDLE_REFRESH` frames sharpen down to QP 12–18,
+/// while keeping `max_qp` wide (`34–36`) lets OpenH264 rate control keep sudden large
+/// click-triggered redraws and IDRs compact instead of exploding to 400 KB–2 MB.
 pub(crate) fn qp_bounds_for(bitrate_bps: u32, width: u32, height: u32) -> (u8, u8) {
     let mp = (f64::from(width.max(16)) * f64::from(height.max(16))) / 1_000_000.0;
     let mbps_per_mp = (f64::from(bitrate_bps) / 1_000_000.0) / mp;
-    if mbps_per_mp >= 3.0 {
-        (12, 20)
-    } else if mbps_per_mp >= 1.8 {
-        (12, 24)
-    } else if mbps_per_mp >= 1.0 {
-        (14, 29)
+    if mbps_per_mp >= 1.0 {
+        (12, 34)
     } else {
-        (16, 36)
+        (14, 36)
     }
+}
+
+/// OpenH264 C API option IDs & struct layout from `codec_api.h` (`openh264-sys2`).
+const ENCODER_OPTION_FRAME_RATE: i32 = 4;
+const ENCODER_OPTION_BITRATE: i32 = 5;
+const ENCODER_OPTION_MAX_BITRATE: i32 = 6;
+const SPATIAL_LAYER_0: i32 = 0;
+const SPATIAL_LAYER_ALL: i32 = 4;
+
+#[repr(C)]
+struct OpenH264BitrateInfo {
+    layer: i32,
+    bitrate: i32,
 }
 
 /// Maximum slice byte size used to unlock OpenH264's multi-threaded partition mode.
@@ -149,7 +157,7 @@ impl OpenH264Encoder {
                 height = OPENH264_HARD_MAX_MINOR;
             }
         }
-        let fps = config.fps.clamp(1, profile.max_fps.max(1));
+        let fps = config.fps.clamp(1, profile.fps_for(width, height, 0));
         Self::new_with_limits(
             EncoderConfig {
                 width,
@@ -193,10 +201,81 @@ impl OpenH264Encoder {
             last_acked: None,
             started_at: Instant::now(),
             last_ts_ms: None,
+            initialized: false,
+            pending_fps: None,
             y_buf: vec![16; y_len],
             u_buf: vec![128; uv_len],
             v_buf: vec![128; uv_len],
         })
+    }
+
+    /// Applies updated bitrate / frame rate to an already-initialized OpenH264 instance
+    /// in place via `SetOption` without reinitializing or forcing a disruptive IDR.
+    fn apply_dynamic_params(&mut self, new_bps: Option<u32>, new_fps: Option<u32>) {
+        if !self.initialized {
+            let target_bps = new_bps.unwrap_or(self.bitrate_bps);
+            let target_fps = new_fps.unwrap_or(self.effective_fps);
+            if let Ok(rebuilt) = build_inner(
+                self.width,
+                self.height,
+                target_fps,
+                target_bps,
+                self.max_bitrate_bps,
+            ) {
+                self.inner = rebuilt;
+                self.bitrate_bps = target_bps;
+                self.effective_fps = target_fps;
+            }
+            return;
+        }
+
+        // SAFETY: `self.initialized` is true, so `self.inner`'s underlying `ISVCEncoder`
+        // has completed `InitializeExt`; option IDs and `OpenH264BitrateInfo` match
+        // `openh264-sys2` `ENCODER_OPTION_*` / `SBitrateInfo` ABI.
+        unsafe {
+            let raw = self.inner.raw_api();
+            if let Some(fps) = new_fps {
+                let mut f = fps.clamp(1, 120) as f32;
+                if raw.set_option(
+                    ENCODER_OPTION_FRAME_RATE,
+                    (&mut f as *mut f32).cast(),
+                ) == 0
+                {
+                    self.effective_fps = fps.clamp(1, 120);
+                }
+            }
+            if let Some(bps) = new_bps {
+                let clamped = bps.clamp(200_000, self.max_bitrate_bps).min(i32::MAX as u32) as i32;
+                // Update max bitrate BEFORE target bitrate so OpenH264 accepts upward steps.
+                for layer in [SPATIAL_LAYER_0, SPATIAL_LAYER_ALL] {
+                    let mut max_info = OpenH264BitrateInfo {
+                        layer,
+                        bitrate: clamped,
+                    };
+                    let _ = raw.set_option(
+                        ENCODER_OPTION_MAX_BITRATE,
+                        (&mut max_info as *mut OpenH264BitrateInfo).cast(),
+                    );
+                }
+                let mut ok = true;
+                for layer in [SPATIAL_LAYER_0, SPATIAL_LAYER_ALL] {
+                    let mut info = OpenH264BitrateInfo {
+                        layer,
+                        bitrate: clamped,
+                    };
+                    if raw.set_option(
+                        ENCODER_OPTION_BITRATE,
+                        (&mut info as *mut OpenH264BitrateInfo).cast(),
+                    ) != 0
+                    {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    self.bitrate_bps = clamped as u32;
+                }
+            }
+        }
     }
 
     fn fill_i420_from_bgra(&mut self, src: &BgraFrame) -> Result<()> {
@@ -287,22 +366,10 @@ impl Encoder for OpenH264Encoder {
         opts: EncodeOpts,
         out: &mut Vec<u8>,
     ) -> Result<EncodedMeta> {
-        if let Some(new_bps) = self.pending_bitrate_bps.take() {
-            // Reinitialize encoder only on meaningful bitrate shifts (>= 25%).
-            if (i64::from(new_bps) - i64::from(self.bitrate_bps)).abs() * 4
-                >= i64::from(self.bitrate_bps)
-                && let Ok(rebuilt) = build_inner(
-                    self.width,
-                    self.height,
-                    self.effective_fps,
-                    new_bps,
-                    self.max_bitrate_bps,
-                )
-            {
-                self.inner = rebuilt;
-                self.bitrate_bps = new_bps;
-                self.force_idr = true;
-            }
+        let pending_bps = self.pending_bitrate_bps.take();
+        let pending_fps = self.pending_fps.take();
+        if pending_bps.is_some() || pending_fps.is_some() {
+            self.apply_dynamic_params(pending_bps, pending_fps);
         }
 
         match &frame.image {
@@ -339,6 +406,7 @@ impl Encoder for OpenH264Encoder {
             .inner
             .encode_at(&slices, Timestamp::from_millis(ts_ms))
             .map_err(|e| MediaError::Other(format!("OpenH264 encode: {e}")))?;
+        self.initialized = true;
 
         let is_key = matches!(bs.frame_type(), FrameType::IDR | FrameType::I);
         out.clear();
@@ -357,17 +425,17 @@ impl Encoder for OpenH264Encoder {
     }
 
     fn set_bitrate(&mut self, bps: u32) -> Result<()> {
-        self.pending_bitrate_bps = Some(bps.clamp(200_000, self.max_bitrate_bps));
+        let clamped = bps.clamp(200_000, self.max_bitrate_bps);
+        if clamped != self.bitrate_bps {
+            self.pending_bitrate_bps = Some(clamped);
+        }
         Ok(())
     }
 
     fn set_fps(&mut self, fps: u32) {
         let clamped = fps.clamp(1, self.fps.max(1));
         if clamped != self.effective_fps {
-            self.effective_fps = clamped;
-            // Re-apply bitrate at the new effective frame rate when the shift is substantial
-            // so OpenH264 CBR allocates full bits-per-frame at the throttled FPS.
-            self.pending_bitrate_bps = Some(self.bitrate_bps);
+            self.pending_fps = Some(clamped);
         }
     }
 
@@ -425,19 +493,22 @@ fn bench_rung_openh264(w: u32, h: u32, frame_a: &[u8], frame_b: &[u8]) -> Option
         return None;
     }
 
-    // 2 timed P-frames with shifted UI motion.
-    let mut p_ms = [0.0f64; 2];
-    for (i, f) in [&fb, &fa].iter().enumerate() {
+    // 5 timed P-frames with shifted UI motion; take the true median so borderline timings
+    // (e.g. ~8.9 ms near the 9.0 ms 60 fps threshold) stay stable across restarts.
+    let mut p_ms = [0.0f64; 5];
+    for (i, slot) in p_ms.iter_mut().enumerate() {
+        let f = if i % 2 == 0 { &fb } else { &fa };
         let t0 = Instant::now();
         enc.encode(f, (i + 1) as u32, EncodeOpts { force_key: false }, &mut out)
             .ok()?;
-        p_ms[i] = t0.elapsed().as_secs_f64() * 1000.0;
+        *slot = t0.elapsed().as_secs_f64() * 1000.0;
     }
-    let median_p_ms = p_ms[0].min(p_ms[1]) * 0.5 + p_ms[0].max(p_ms[1]) * 0.5;
+    p_ms.sort_by(f64::total_cmp);
+    let median_p_ms = p_ms[2];
 
     // 1 timed IDR.
     let t0 = Instant::now();
-    enc.encode(&fb, 3, EncodeOpts { force_key: true }, &mut out).ok()?;
+    enc.encode(&fb, 6, EncodeOpts { force_key: true }, &mut out).ok()?;
     let idr_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     Some(RungTiming { idr_ms, median_p_ms })
@@ -476,7 +547,7 @@ pub fn probe_caps() -> Caps {
         decode: Vec::new(),
         rfi: false,
         ltr,
-        max_fps: profile.max_fps,
+        max_fps: profile.caps_max_fps(),
         max_streams: 0,
     }
 }
@@ -584,15 +655,45 @@ mod tests {
         assert_eq!(caps.encode[0].max_w, profile.max_edge.min(OPENH264_HARD_MAX_EDGE));
         assert_eq!(caps.encode[0].max_h, profile.max_edge.min(OPENH264_HARD_MAX_EDGE));
         assert!(caps.ltr);
-        assert_eq!(caps.max_fps, profile.max_fps);
+        assert_eq!(caps.max_fps, profile.caps_max_fps());
     }
 
     #[test]
     fn openh264_qp_range_avoids_min_screen_qp_blur_clamp() {
-        // High-bitrate desktop links must stay well below OpenH264's MIN_SCREEN_QP (26).
-        assert_eq!(qp_bounds_for(8_000_000, 1462, 974), (12, 20));
-        assert_eq!(qp_bounds_for(4_500_000, 1920, 1080), (12, 24));
-        assert_eq!(qp_bounds_for(1_000_000, 1920, 1080), (16, 36));
+        // Explicit min_qp <= 14 bypasses OpenH264's MIN_SCREEN_QP (26) blur clamp while
+        // wide max_qp (34-36) lets RC bound large click-redraw / IDR frame sizes.
+        assert_eq!(qp_bounds_for(8_000_000, 1462, 974), (12, 34));
+        assert_eq!(qp_bounds_for(11_060_000, 2560, 1440), (12, 34));
+        assert_eq!(qp_bounds_for(1_000_000, 1920, 1080), (14, 36));
+    }
+
+    #[test]
+    fn openh264_dynamic_bitrate_and_fps_update_in_place_without_idr() {
+        let cfg = EncoderConfig {
+            codec: Codec::H264,
+            chroma: Chroma::Yuv420,
+            mode: nexa_wire::control::Mode::Office,
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_bps: 4_000_000,
+        };
+        let mut enc = OpenH264Encoder::new_with_limits(cfg, 20_000_000).expect("init");
+        let mut out = Vec::new();
+        let m0 = enc
+            .encode(&test_frame(640, 360, 0x20), 1, EncodeOpts { force_key: true }, &mut out)
+            .expect("idr");
+        assert!(m0.key);
+
+        // Large upward bitrate shift (+150%) and FPS change must apply in place with no IDR.
+        enc.set_bitrate(10_000_000).unwrap();
+        enc.set_fps(20);
+        let m1 = enc
+            .encode(&test_frame(640, 360, 0x24), 2, EncodeOpts { force_key: false }, &mut out)
+            .expect("p-frame after bitrate/fps update");
+        assert!(!m1.key, "in-place bitrate/fps update must not trigger a disruptive IDR");
+        assert_eq!(enc.bitrate_bps, 10_000_000);
+        assert_eq!(enc.effective_fps, 20);
     }
 
     #[test]

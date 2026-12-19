@@ -209,7 +209,7 @@ pub fn caps() -> Caps {
         (4096, 2304, 120)
     } else {
         let p = sw_profile();
-        (p.max_edge, p.max_edge, p.max_fps)
+        (p.max_edge, p.max_edge, p.caps_max_fps())
     };
     Caps {
         encode: vec![h264(max_w, max_h)],

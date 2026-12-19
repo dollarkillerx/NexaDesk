@@ -68,6 +68,8 @@ pub struct HostStats {
     pub bytes_sent: AtomicU64,
     /// The bitrate last given to the encoder.
     pub encoder_bps: AtomicU64,
+    /// Active effective frame rate (updated both on rebuild and in-place budget throttles).
+    pub effective_fps: AtomicU32,
     pub skipped_no_room: AtomicU64,
     pub idle_refreshes: AtomicU64,
     pub packets: AtomicU64,
@@ -394,6 +396,7 @@ impl HostTransport {
         let init = thread_init.or(self.thread_init);
         let stream_stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(HostStats::default());
+        stats.effective_fps.store(params.fps.max(1), Relaxed);
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let depth = Arc::new(AtomicUsize::new(0));
         let fps = Arc::new(AtomicU32::new(params.fps.max(1)));
@@ -437,10 +440,12 @@ impl HostTransport {
             stats: stats.clone(),
         });
         let pipeline = Pipeline {
+            stream: params.stream,
             capturer,
             encoder,
             rebuilder,
             rate: self.rate.clone(),
+            streams: self.streams.clone(),
             fps,
             pixels,
             budget: budget_guard,
@@ -608,6 +613,15 @@ impl HostTransport {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_max_bps(max_bps);
+    }
+
+    /// Updates the connection's desired aggregate bitrate when resolution, frame rate,
+    /// or stream count changes.
+    pub fn set_wanted_bps(&self, wanted_bps: u64) {
+        self.rate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_wanted_bps(wanted_bps, Instant::now());
     }
 
     /// Shuts down audio, all active streams, and the connection transport threads.
@@ -917,10 +931,12 @@ fn frame_interval(fps: u32) -> Duration {
 }
 
 struct Pipeline {
+    stream: u8,
     capturer: Box<dyn Capturer>,
     encoder: Box<dyn Encoder>,
     rebuilder: Option<Box<dyn StreamRebuilder>>,
     rate: Arc<Mutex<RateController>>,
+    streams: Arc<Mutex<HashMap<u8, StreamTxState>>>,
     fps: Arc<AtomicU32>,
     pixels: Arc<AtomicU64>,
     budget: Option<StreamBudgetGuard>,
@@ -938,10 +954,12 @@ fn run_encoder(
     // Scheduled as media work (MMCSS on Windows): frames go on time.
     nexa_media::media_thread();
     let Pipeline {
+        stream: stream_id,
         mut capturer,
         mut encoder,
         mut rebuilder,
         rate,
+        streams,
         fps,
         pixels,
         budget,
@@ -1030,6 +1048,7 @@ fn run_encoder(
             current_degrade_rung = new.degrade_rung;
             interval = frame_interval(effective_fps);
             fps.store(effective_fps, Relaxed);
+            stats.effective_fps.store(effective_fps, Relaxed);
             pixels.store(
                 u64::from(new.size.0.max(640)) * u64::from(new.size.1.max(360)),
                 Relaxed,
@@ -1044,7 +1063,32 @@ fn run_encoder(
                     current_degrade_rung,
                 );
             }
-            rate.lock().unwrap().set_mode(new.mode);
+            let now = Instant::now();
+            let alloc = {
+                let mut r = rate.lock().unwrap();
+                r.set_mode(new.mode);
+                r.allocation(now)
+            };
+            // Reset this stream's encoder throttle and apply its current share right away
+            // so the rebuilt encoder and logged `encoder_bps` never diverge from the rate controller.
+            let initial_bps = {
+                let mut map = streams.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(st) = map.get_mut(&stream_id) {
+                    st.throttle.reset();
+                }
+                let share = stream_video_share(&map, stream_id, alloc.video_bps, now);
+                if let Some(st) = map.get_mut(&stream_id) {
+                    st.throttle.update(share, now);
+                }
+                share
+            };
+            stats.encoder_bps.store(initial_bps, Relaxed);
+            if encoder
+                .set_bitrate(initial_bps.min(u64::from(u32::MAX)) as u32)
+                .is_err()
+            {
+                stats.encoder_errors.fetch_add(1, Relaxed);
+            }
             // The old frame has the old size, and the new session starts clean.
             last = None;
             recovery_pending = false;
@@ -1183,6 +1227,7 @@ fn run_encoder(
                         capturer.set_fps(effective_fps);
                         encoder.set_fps(effective_fps);
                         fps.store(effective_fps, Relaxed);
+                        stats.effective_fps.store(effective_fps, Relaxed);
                     }
                     if directive.target_degrade_rung != current_degrade_rung
                         && rebuilder.is_some()
@@ -1212,6 +1257,43 @@ fn run_encoder(
             }
         }
     }
+}
+
+/// Computes a single stream's current share of `total_video_bps` using the same
+/// pixel-area, recent-activity, and input-focus weights as [`distribute_video_bps`].
+fn stream_video_share(
+    streams: &HashMap<u8, StreamTxState>,
+    stream_id: u8,
+    total_video_bps: u64,
+    now: Instant,
+) -> u64 {
+    let n = streams.len();
+    if n <= 1 {
+        return total_video_bps;
+    }
+    let floor = (total_video_bps / n as u64).min(300_000);
+    let pool = total_video_bps.saturating_sub(floor * n as u64);
+    let mut sum_w = 0.0f64;
+    let mut my_w = 0.0f64;
+    for (&id, st) in streams.iter() {
+        let base_w = st.pixels.load(Relaxed).max(640 * 360) as f64;
+        let active = now.saturating_duration_since(st.last_active_at) <= Duration::from_secs(2);
+        let activity_mult = if active { 1.0 } else { 0.15 };
+        let focus_mult = if st
+            .last_input_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(5))
+        {
+            1.5
+        } else {
+            1.0
+        };
+        let w = base_w * activity_mult * focus_mult;
+        if id == stream_id {
+            my_w = w;
+        }
+        sum_w += w;
+    }
+    floor + ((pool as f64) * (my_w / sum_w.max(1.0))) as u64
 }
 
 /// Allocates the connection-wide `video_bps` budget across all active streams on the
@@ -1569,6 +1651,7 @@ mod tests {
         let tries = Arc::new(AtomicU32::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let pipeline = Pipeline {
+            stream: 0,
             capturer: Box::new(Screen { lost: true }),
             encoder: Box::new(Plain),
             rebuilder: Some(Box::new(Rebuilds {
@@ -1585,6 +1668,7 @@ mod tests {
                 Mode::Game,
                 Instant::now(),
             ))),
+            streams: Arc::new(Mutex::new(HashMap::new())),
             fps: Arc::new(AtomicU32::new(60)),
             pixels: Arc::new(AtomicU64::new(1920 * 1080)),
             budget: None,
@@ -1720,6 +1804,7 @@ mod tests {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let pipeline = Pipeline {
+            stream: 0,
             capturer: Box::new(FiveThenStill(0)),
             encoder: Box::new(Late {
                 n: 0,
@@ -1735,6 +1820,7 @@ mod tests {
                 Mode::Game,
                 Instant::now(),
             ))),
+            streams: Arc::new(Mutex::new(HashMap::new())),
             fps: Arc::new(AtomicU32::new(60)),
             pixels: Arc::new(AtomicU64::new(1920 * 1080)),
             budget: None,
@@ -1776,6 +1862,7 @@ mod tests {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let pipeline = Pipeline {
+            stream: 0,
             capturer: Box::new(FiveThenStill(0)),
             encoder: Box::new(Plain),
             rebuilder: None,
@@ -1788,6 +1875,7 @@ mod tests {
                 Mode::Game,
                 Instant::now(),
             ))),
+            streams: Arc::new(Mutex::new(HashMap::new())),
             fps: Arc::new(AtomicU32::new(60)),
             pixels: Arc::new(AtomicU64::new(1920 * 1080)),
             budget: None,
@@ -1896,6 +1984,7 @@ mod tests {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let pipeline = Pipeline {
+            stream: 0,
             capturer: Box::new(Screen { lost: false }),
             encoder: Box::new(FailOnceEncoder),
             rebuilder: Some(Box::new(CaptureReason(reasons.clone()))),
@@ -1908,6 +1997,7 @@ mod tests {
                 Mode::Office,
                 Instant::now(),
             ))),
+            streams: Arc::new(Mutex::new(HashMap::new())),
             fps: Arc::new(AtomicU32::new(60)),
             pixels: Arc::new(AtomicU64::new(1920 * 1080)),
             budget: None,

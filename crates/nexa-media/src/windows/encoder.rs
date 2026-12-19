@@ -543,13 +543,17 @@ pub(super) fn bench_rung_mf(w: u32, h: u32, frame_a: &[u8], frame_b: &[u8]) -> O
     // 1 warmup IDR.
     encode_step(&mut enc, frame_a, &mut nv12, &mut out, 0, true)?;
 
-    // 2 timed P-frames with shifted UI motion.
-    let p0 = encode_step(&mut enc, frame_b, &mut nv12, &mut out, 1, false)?;
-    let p1 = encode_step(&mut enc, frame_a, &mut nv12, &mut out, 2, false)?;
-    let median_p_ms = (p0 + p1) * 0.5;
+    // 5 timed P-frames with shifted UI motion; take the true median for stable tiering.
+    let mut p_ms = [0.0f64; 5];
+    for (i, slot) in p_ms.iter_mut().enumerate() {
+        let f = if i % 2 == 0 { frame_b } else { frame_a };
+        *slot = encode_step(&mut enc, f, &mut nv12, &mut out, (i + 1) as u32, false)?;
+    }
+    p_ms.sort_by(f64::total_cmp);
+    let median_p_ms = p_ms[2];
 
     // 1 timed IDR.
-    let idr_ms = encode_step(&mut enc, frame_b, &mut nv12, &mut out, 3, true)?;
+    let idr_ms = encode_step(&mut enc, frame_b, &mut nv12, &mut out, 6, true)?;
     Some(RungTiming { idr_ms, median_p_ms })
 }
 

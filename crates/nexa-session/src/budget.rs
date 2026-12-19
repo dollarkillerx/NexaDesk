@@ -32,7 +32,9 @@ use std::{
 /// 0.55 admission threshold used by `sw_probe`).
 const OVERLOAD_FRACTION: f64 = 0.80;
 /// Headroom fraction required before stepping FPS or resolution back up.
-const HEADROOM_FRACTION: f64 = 0.45;
+/// Sits cleanly between the 0.55 `sw_probe` admission ceiling and 0.80 overload trigger
+/// so a Tier B stream admitted near 18 ms (0.54 × 33.3 ms) can recover to 30 fps cleanly.
+const HEADROOM_FRACTION: f64 = 0.65;
 /// Sustained overload duration before Stage 1 FPS step-down.
 const OVERLOAD_HOLD: Duration = Duration::from_secs(3);
 /// Minimum active content frames during `OVERLOAD_HOLD` before stepping down.

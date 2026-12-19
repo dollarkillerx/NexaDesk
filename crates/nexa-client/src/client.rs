@@ -2650,7 +2650,7 @@ fn log_stats(tag: u64, last: &mut Option<(Instant, Stats)>, now: &Stats) {
     nexa_media::diag!(
         "session {tag} picture: received {:.1} frames/s, decoded {:.1}, shown {:.1}, lost {}, \
          decode errors {}, {:.2} Mbit/s, round trip {} ms; ms (median/p99): host+network {}, \
-         decode queue {}, decode {}, present queue {}, present {}, total {}",
+         receive {}, decode queue {}, decode {}, present queue {}, present {}, total {}",
         rate(now.complete, before.complete),
         rate(now.decoded, before.decoded),
         rate(now.presented, before.presented),
@@ -2659,6 +2659,7 @@ fn log_stats(tag: u64, last: &mut Option<(Instant, Stats)>, now: &Stats) {
         rate(now.rx_bytes, before.rx_bytes) * 8.0 / 1e6,
         now.rtt_us / 1000,
         ms(S::HostAndNetwork),
+        ms(S::Receive),
         ms(S::DecodeQueue),
         ms(S::Decode),
         ms(S::PresentQueue),
