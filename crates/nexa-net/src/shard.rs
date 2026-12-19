@@ -89,32 +89,60 @@ impl Packetizer {
             .min(usize::from(MAX_SHARDS));
         let m = (parity_count(k, fec) + extra).min(usize::from(MAX_SHARDS));
 
-        let mut originals: Vec<Vec<u8>> = Vec::with_capacity(k);
+        let mut originals: Vec<BytesMut> = Vec::with_capacity(k);
         for i in 0..k {
-            let mut s = vec![0u8; shard_len];
-            let start = i * shard_len;
-            let end = (start + shard_len).min(frame.len());
-            if start < end {
-                s[..end - start].copy_from_slice(&frame[start..end]);
-            }
-            originals.push(s);
-        }
-        let recovery = if m > 0 {
-            reed_solomon_simd::encode(k, m, &originals)
-                .map_err(|e| ShardError::Fec(e.to_string()))?
-        } else {
-            Vec::new()
-        };
-
-        let mut out = Vec::with_capacity(k + m);
-        for (idx, shard) in originals.iter().chain(recovery.iter()).enumerate() {
             let header = VideoShardHeader {
                 stream: info.stream,
                 flags: info.flags,
                 ref_epoch: info.ref_epoch,
                 tx_seq: self.next_seq,
                 frame_id: info.frame_id,
-                shard_index: idx as u16,
+                shard_index: i as u16,
+                k: k as u16,
+                m: m as u16,
+                shard_len: shard_len as u16,
+                frame_len: frame_len as u32,
+                capture_ts_us: info.capture_ts_us,
+            };
+            self.next_seq = self.next_seq.wrapping_add(1);
+            let mut p = BytesMut::with_capacity(VideoShardHeader::LEN + shard_len);
+            let mut hdr = [0u8; VideoShardHeader::LEN];
+            header.write(&mut hdr);
+            p.put_slice(&hdr);
+            let start = i * shard_len;
+            let end = (start + shard_len).min(frame.len());
+            if start < end {
+                p.put_slice(&frame[start..end]);
+            }
+            let written = end.saturating_sub(start);
+            if written < shard_len {
+                p.put_bytes(0, shard_len - written);
+            }
+            originals.push(p);
+        }
+        let recovery = if m > 0 {
+            reed_solomon_simd::encode(
+                k,
+                m,
+                originals.iter().map(|b| &b[VideoShardHeader::LEN..]),
+            )
+            .map_err(|e| ShardError::Fec(e.to_string()))?
+        } else {
+            Vec::new()
+        };
+
+        let mut out = Vec::with_capacity(k + m);
+        for p in originals {
+            out.push(p.freeze());
+        }
+        for (j, shard) in recovery.iter().enumerate() {
+            let header = VideoShardHeader {
+                stream: info.stream,
+                flags: info.flags,
+                ref_epoch: info.ref_epoch,
+                tx_seq: self.next_seq,
+                frame_id: info.frame_id,
+                shard_index: (k + j) as u16,
                 k: k as u16,
                 m: m as u16,
                 shard_len: shard_len as u16,
