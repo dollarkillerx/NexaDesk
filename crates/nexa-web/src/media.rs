@@ -497,9 +497,22 @@ fn run(
     let take_preset = || ctl.preset.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut current = take_preset().ok_or("no stream settings")?;
     let mut bitrate = start_bps;
-    let mut force_software = false;
+    let mut force_software = !host.hardware_encoder_active();
     let (mut capture, mut encode) = configs(&screen, current, bitrate, show_cursor, codec);
+    if force_software {
+        clamp_configs_for_software(&*host, &mut capture, &mut encode);
+    }
     let (mut capturer, mut encoder) = stages_for(&*host, capture, encode, force_software)?;
+    let budget = host.encode_budget();
+    let mut budget_guard = budget.as_ref().map(|b| {
+        b.register(
+            encoder.caps().hardware,
+            capture.width,
+            capture.height,
+            capture.fps,
+            0,
+        )
+    });
     *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
         (capture.width, capture.height, capture.fps);
     let start = Instant::now();
@@ -550,6 +563,15 @@ fn run(
             unsent_content = false;
             drop((capturer, encoder));
             (capturer, encoder) = stages_for(&*host, capture, encode, force_software)?;
+            budget_guard = budget.as_ref().map(|b| {
+                b.register(
+                    encoder.caps().hardware,
+                    capture.width,
+                    capture.height,
+                    capture.fps,
+                    0,
+                )
+            });
             *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
                 (capture.width, capture.height, capture.fps);
             if let Some(tx) = &refine {
@@ -588,6 +610,15 @@ fn run(
                         Ok(s) => {
                             (capturer, encoder) = s;
                             (capture, encode) = (next_capture, next_encode);
+                            budget_guard = budget.as_ref().map(|b| {
+                                b.register(
+                                    encoder.caps().hardware,
+                                    capture.width,
+                                    capture.height,
+                                    capture.fps,
+                                    0,
+                                )
+                            });
                             screen = d.screen;
                             // Input and the cursor follow from here on.
                             shown.set(index, screen);
@@ -720,6 +751,15 @@ fn run(
                 unsent_content = false;
                 drop((capturer, encoder));
                 (capturer, encoder) = stages_for(&*host, capture, encode, force_software)?;
+                budget_guard = budget.as_ref().map(|b| {
+                    b.register(
+                        encoder.caps().hardware,
+                        capture.width,
+                        capture.height,
+                        capture.fps,
+                        0,
+                    )
+                });
                 *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
                     (capture.width, capture.height, capture.fps);
                 if let Some(tx) = &refine {
@@ -759,9 +799,15 @@ fn run(
         buf.clear();
         let encoding = Instant::now();
         let encoded = encoder.encode(&frame, frame_id, opts, &mut buf);
-        stats.encode_time += encoding.elapsed();
+        let encode_elapsed = encoding.elapsed();
+        stats.encode_time += encode_elapsed;
         match encoded {
             Ok(_) => {
+                if !repeat
+                    && let Some(ref g) = budget_guard
+                {
+                    let _ = g.budget().report_frame(g.id(), encode_elapsed, Instant::now());
+                }
                 damage_gap = false;
                 unsent_content = false;
                 first = false;
@@ -824,6 +870,15 @@ fn run(
                 failures = 0;
                 drop((capturer, encoder));
                 (capturer, encoder) = stages_for(&*host, capture, encode, true)?;
+                budget_guard = budget.as_ref().map(|b| {
+                    b.register(
+                        encoder.caps().hardware,
+                        capture.width,
+                        capture.height,
+                        capture.fps,
+                        0,
+                    )
+                });
                 *ctl.sending.lock().unwrap_or_else(|e| e.into_inner()) =
                     (capture.width, capture.height, capture.fps);
                 if let Some(tx) = &refine {

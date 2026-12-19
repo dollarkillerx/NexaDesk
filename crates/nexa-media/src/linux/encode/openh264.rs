@@ -142,17 +142,23 @@ fn build_inner(
 
 impl OpenH264Encoder {
     /// Creates an encoder bounded by the probed [`sw_profile()`].
+    ///
+    /// Rejects dimensions outside the realizable OpenH264 bounds instead of silently
+    /// cropping or distorting aspect ratio, so the caller negotiates matching capture and
+    /// input geometry before building the pipeline.
     pub fn new(config: EncoderConfig) -> Result<Self> {
         let profile = sw_profile();
         let max_edge = profile.max_edge.min(OPENH264_HARD_MAX_EDGE);
-        let mut width = (config.width.min(max_edge) & !1).max(16);
-        let mut height = (config.height.min(max_edge) & !1).max(16);
-        if width.min(height) > OPENH264_HARD_MAX_MINOR {
-            if width <= height {
-                width = OPENH264_HARD_MAX_MINOR;
-            } else {
-                height = OPENH264_HARD_MAX_MINOR;
-            }
+        let width = (config.width & !1).max(16);
+        let height = (config.height & !1).max(16);
+        if width > max_edge
+            || height > max_edge
+            || width.min(height) > OPENH264_HARD_MAX_MINOR
+        {
+            return Err(MediaError::NeedsRebuild(format!(
+                "OpenH264 dimensions {}x{} exceed realizable limit (max_edge={max_edge}, max_minor={OPENH264_HARD_MAX_MINOR})",
+                config.width, config.height
+            )));
         }
         let fps = config.fps.clamp(1, profile.fps_for(width, height, 0));
         Self::new_with_limits(
@@ -664,25 +670,21 @@ pub fn sw_profile() -> SwEncodeProfile {
     probe_coordinator().get_or_probe_sync(|| run_bottom_up_probe(bench_rung_openh264))
 }
 
-/// Triggers an asynchronous re-probe at most once if the initial startup probe landed
-/// on Tier C/D and sustained idle headroom is later observed.
-pub fn maybe_reprobe_async() -> bool {
-    probe_coordinator().maybe_reprobe_async(|| run_bottom_up_probe(bench_rung_openh264))
-}
-
 /// Real bottom-up OpenH264 capability probe driven by [`sw_profile()`].
 pub fn probe_caps() -> Caps {
     let profile = sw_profile();
     let mut encode = Vec::new();
     // If at least one rung passed (or an explicit override was set), advertise H.264 4:2:0
-    // using `max_edge x max_edge` on the wire while host `Builder::build` enforces `max_pixels`.
+    // within OpenH264's realizable edge and minor-axis bounds while host `Builder::build`
+    // enforces `max_pixels`.
     if !profile.probed_rungs.is_empty() || profile.override_applied.is_some() {
         let max_edge = profile.max_edge.min(OPENH264_HARD_MAX_EDGE);
+        let max_h = max_edge.min(OPENH264_HARD_MAX_MINOR);
         encode.push(CodecCap {
             codec: Codec::H264 as i32,
             chroma: Chroma::Yuv420 as i32,
             max_w: max_edge,
-            max_h: max_edge,
+            max_h,
         });
     }
     let ltr = !encode.is_empty();
@@ -797,7 +799,24 @@ mod tests {
         assert_eq!(caps.encode[0].codec, Codec::H264 as i32);
         assert_eq!(caps.encode[0].chroma, Chroma::Yuv420 as i32);
         assert_eq!(caps.encode[0].max_w, profile.max_edge.min(OPENH264_HARD_MAX_EDGE));
-        assert_eq!(caps.encode[0].max_h, profile.max_edge.min(OPENH264_HARD_MAX_EDGE));
+        assert_eq!(
+            caps.encode[0].max_h,
+            profile.max_edge.min(OPENH264_HARD_MAX_EDGE).min(OPENH264_HARD_MAX_MINOR)
+        );
+        // Oversized minor edge (e.g. 2560x2304) must be rejected instead of silently cropped.
+        let oversized = EncoderConfig {
+            codec: Codec::H264,
+            chroma: Chroma::Yuv420,
+            mode: crate::Mode::Balanced,
+            width: 2560,
+            height: 2304,
+            fps: 30,
+            bitrate_bps: 8_000_000,
+        };
+        assert!(matches!(
+            OpenH264Encoder::new(oversized),
+            Err(MediaError::NeedsRebuild(_))
+        ));
         assert!(caps.ltr);
         assert_eq!(caps.max_fps, profile.caps_max_fps());
     }

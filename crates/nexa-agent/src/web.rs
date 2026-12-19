@@ -123,6 +123,14 @@ impl WebHost for AgentWeb {
         self.platform.sw_profile()
     }
 
+    fn hardware_encoder_active(&self) -> bool {
+        self.platform.hardware_encoder_active()
+    }
+
+    fn encode_budget(&self) -> Option<Arc<nexa_session::budget::EncodeBudget>> {
+        self.shared.upgrade().map(|s| s.env.budget.clone())
+    }
+
     fn supports_hevc(&self) -> bool {
         self.shared.upgrade().is_some_and(|s| {
             s.host
@@ -242,6 +250,7 @@ impl WebHost for AgentWeb {
     }
 
     fn event(&self, event: WebEvent) {
+        let is_session_ended = matches!(event, WebEvent::SessionEnded { .. });
         let event = match event {
             WebEvent::SessionStarted {
                 id,
@@ -286,6 +295,12 @@ impl WebHost for AgentWeb {
         self.ui.event(event);
         if let Some(s) = self.shared.upgrade() {
             s.report_code();
+            if is_session_ended && s.env.display_resize.can_restore_idle() {
+                let env = s.env.clone();
+                std::thread::spawn(move || {
+                    let _ = env.display_resize.restore_if_idle(&env.platform);
+                });
+            }
         }
     }
 }
