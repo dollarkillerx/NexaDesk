@@ -228,6 +228,8 @@ pub struct InputThreadConfig {
     pub view: Arc<Mutex<ViewGeometry>>,
     /// Per-stream view geometries for multi-monitor sessions (`stream_id -> ViewGeometry`).
     pub stream_views: Arc<Mutex<HashMap<u8, Arc<Mutex<ViewGeometry>>>>>,
+    /// Per-stream cursor states for multi-monitor sessions (`stream_id -> CursorState`).
+    pub stream_cursors: Arc<Mutex<HashMap<u8, Arc<Mutex<CursorState>>>>>,
     /// True when host & viewer negotiated `max_streams > 1` (wire `display` = `stream_id`).
     pub multi_stream: bool,
     pub events: EventTx,
@@ -481,7 +483,9 @@ impl InputState {
         }
         self.set_capture(active);
         if !active {
-            // §7.4: leaving capture releases everything on the remote side.
+            // §7.4: leaving capture releases everything on the remote side and clears
+            // any in-flight drag mask so later movement cannot remain unclamped.
+            self.pressed_buttons = 0;
             let outputs = self.cfg.rewriter.reset();
             self.emit(outputs, now);
         } else {
@@ -541,9 +545,21 @@ impl InputState {
     }
 
     fn on_cmd(&mut self, cmd: InputCmd, now: Instant) -> bool {
-        if matches!(cmd, InputCmd::Move(..) | InputCmd::MoveOn(..)) {
-            // A cursor the host hid (typing on a Mac) shows again once the pointer moves.
-            lock(&self.cfg.cursor).on_local_move();
+        match cmd {
+            InputCmd::Move(..) => {
+                // A cursor the host hid (typing on a Mac) shows again once the pointer moves.
+                lock(&self.cfg.cursor).on_local_move();
+            }
+            InputCmd::MoveOn(stream_id, ..) => {
+                if stream_id == 0 {
+                    lock(&self.cfg.cursor).on_local_move();
+                } else if let Some(cur) = lock(&self.cfg.stream_cursors).get(&stream_id).cloned() {
+                    lock(&cur).on_local_move();
+                } else {
+                    lock(&self.cfg.cursor).on_local_move();
+                }
+            }
+            _ => {}
         }
         match cmd {
             InputCmd::Stop => return false,

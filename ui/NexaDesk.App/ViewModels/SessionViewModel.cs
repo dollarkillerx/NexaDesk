@@ -539,7 +539,20 @@ public sealed partial class SessionViewModel : ObservableObject
                 _displayFromHost = false;
                 break;
             case StreamClosedEvent sc:
-                if (sc.StreamId > 0 && _secondaryStreams.Remove(sc.StreamId, out var closedSec))
+                if (sc.StreamId == 0)
+                {
+                    if (_secondaryStreams.Count == 0)
+                    {
+                        Finish(DisconnectReason.PipelineFailed, sc.Reason);
+                    }
+                    else
+                    {
+                        Warning = string.IsNullOrWhiteSpace(sc.Reason)
+                            ? "The primary display stream closed."
+                            : sc.Reason;
+                    }
+                }
+                else if (_secondaryStreams.Remove(sc.StreamId, out var closedSec))
                 {
                     _activeStreams.Remove(sc.StreamId);
                     UpdateCapture();
