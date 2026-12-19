@@ -300,9 +300,12 @@ impl LinuxCaptureHub {
             let _ = self.broker.apply_virtual_scale(0);
         }
         let init_size = (feed.info().width, feed.info().height);
+        let interval = Duration::from_secs_f64(1.0 / f64::from(config.fps.max(1)));
         Ok(Box::new(LinuxCapturer {
             feed,
             config,
+            interval,
+            next_at: Instant::now(),
             last_size: init_size,
             last_seq: 0,
             last_cursor_rect: None,
@@ -355,6 +358,9 @@ impl LinuxCaptureHub {
 pub struct LinuxCapturer {
     feed: Feed<PwSource>,
     config: CaptureConfig,
+    /// Target frame interval enforced on a fixed grid (updated in place by `set_fps`).
+    interval: Duration,
+    next_at: Instant,
     last_size: (u32, u32),
     /// Last delivered picture sequence number (`0` before the first frame).
     last_seq: u64,
@@ -433,6 +439,18 @@ fn compute_dirty_rects(
 
 impl Capturer for LinuxCapturer {
     fn next(&mut self, timeout: Duration) -> Result<CaptureEvent> {
+        // Respect target FPS cap (e.g. 30 fps on 1440p or in-place EncodeBudget throttles)
+        // on a fixed grid while letting the first frame after an idle gap pass immediately
+        // with zero sleep (`Fanout` always keeps the newest picture).
+        let now = Instant::now();
+        if let Some(wait) = self
+            .next_at
+            .checked_duration_since(now)
+            .and_then(|d| d.checked_sub(Duration::from_millis(1)))
+            && !wait.is_zero()
+        {
+            thread::sleep(wait.min(timeout));
+        }
         let pic = match self.feed.next(timeout, self.config.show_cursor) {
             Update::Idle => return Ok(CaptureEvent::Idle),
             Update::Lost => return Ok(CaptureEvent::AccessLost),
@@ -442,6 +460,12 @@ impl Capturer for LinuxCapturer {
                 None => return Ok(CaptureEvent::Idle),
             },
             Update::Picture(p) => p,
+        };
+        let wake = Instant::now();
+        self.next_at = if wake > self.next_at + self.interval {
+            wake + self.interval
+        } else {
+            self.next_at + self.interval
         };
         let sz = pic.surface.dimensions();
         if self.last_size != (0, 0) && sz != self.last_size {
@@ -501,6 +525,10 @@ impl Capturer for LinuxCapturer {
             captured_at: pic.captured_at,
             dirty,
         }))
+    }
+
+    fn set_fps(&mut self, fps: u32) {
+        self.interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
     }
 }
 

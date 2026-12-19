@@ -125,6 +125,7 @@ enum DesktopTex {
 struct Desktop {
     tex: DesktopTex,
     size: (u32, u32),
+    acquired_at: Instant,
 }
 
 // SAFETY: D3D11 resources are free-threaded. Streams either copy from `Target` through
@@ -224,7 +225,7 @@ impl Duplication {
     }
 
     /// Copies a new desktop out of the duplication, for the streams to read.
-    fn keep(&mut self, resource: IDXGIResource) -> Result<Desktop> {
+    fn keep(&mut self, resource: IDXGIResource, acquired_at: Instant) -> Result<Desktop> {
         let frame: ID3D11Texture2D = resource.cast().map_err(os("ID3D11Texture2D"))?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: a valid texture.
@@ -239,9 +240,10 @@ impl Duplication {
             return Ok(Desktop {
                 tex: DesktopTex::Staging(slot),
                 size,
+                acquired_at,
             });
         }
-        let latest = match self.latest.take() {
+        let mut latest = match self.latest.take() {
             Some(d) if d.size == size => d,
             // The first desktop, or one of a new size: the streams see a mode change in it.
             _ => Desktop {
@@ -253,8 +255,10 @@ impl Duplication {
                     Kind::Target,
                 )?),
                 size,
+                acquired_at,
             },
         };
+        latest.acquired_at = acquired_at;
         let DesktopTex::Target(ref dst) = latest.tex else {
             unreachable!("hw_encoder duplication only stores Target textures");
         };
@@ -328,10 +332,11 @@ impl Source for Duplication {
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => return Update::Lost,
             Err(e) => return Update::Failed(os("AcquireNextFrame")(e)),
         }
+        let acquired_at = Instant::now();
         let update = match resource {
-            Some(r) if info.LastPresentTime != 0 || !self.has_picture => {
-                self.keep(r).map_or_else(Update::Failed, Update::Picture)
-            }
+            Some(r) if info.LastPresentTime != 0 || !self.has_picture => self
+                .keep(r, acquired_at)
+                .map_or_else(Update::Failed, Update::Picture),
             // Only the pointer moved: the picture is the last one.
             _ => Update::Pointer,
         };
@@ -562,13 +567,13 @@ impl DxgiCapturer {
     }
 
     /// The last pixels, with the cursor if asked, as the stream's frame.
-    fn frame(&mut self) -> CaptureEvent {
+    fn frame(&mut self, captured_at: Instant) -> CaptureEvent {
         let sample = (self.show_cursor && self.gpu.is_some()).then(|| self.cursor.sample());
         if let Some(gpu) = self.gpu.as_mut() {
             return match gpu.convert(sample.as_ref(), self.origin) {
                 Ok(f) => CaptureEvent::Frame(CapturedFrame {
                     image: NativeImage::Texture(f),
-                    captured_at: Instant::now(),
+                    captured_at,
                     dirty: Vec::new(),
                 }),
                 // The capture is rebuilt, on the CPU path from then on.
@@ -581,7 +586,7 @@ impl DxgiCapturer {
         if let Some(frame) = self.direct_cpu.take() {
             return CaptureEvent::Frame(CapturedFrame {
                 image: NativeImage::Cpu(frame),
-                captured_at: Instant::now(),
+                captured_at,
                 dirty: Vec::new(),
             });
         }
@@ -598,7 +603,7 @@ impl DxgiCapturer {
         };
         CaptureEvent::Frame(CapturedFrame {
             image: NativeImage::Cpu(frame),
-            captured_at: Instant::now(),
+            captured_at,
             dirty: Vec::new(),
         })
     }
@@ -663,8 +668,9 @@ impl Capturer for DxgiCapturer {
             // needs a frame. (Streams that do not draw it are not woken for the pointer.)
             Update::Idle | Update::Pointer => {
                 return Ok(if self.show_cursor && self.have_frame {
-                    self.next_at = Instant::now() + self.interval;
-                    self.frame()
+                    let now = Instant::now();
+                    self.next_at = now + self.interval;
+                    self.frame(now)
                 } else {
                     CaptureEvent::Idle
                 });
@@ -673,6 +679,7 @@ impl Capturer for DxgiCapturer {
             Update::Failed(e) => return Err(e),
         };
         let wake = Instant::now();
+        let captured_at = desktop.acquired_at;
         let before = self.source;
         self.take(&desktop)?;
         if !self.have_frame && !self.got_desktop {
@@ -694,7 +701,7 @@ impl Capturer for DxgiCapturer {
         } else {
             self.next_at + self.interval
         };
-        Ok(self.frame())
+        Ok(self.frame(captured_at))
     }
 
     fn set_fps(&mut self, fps: u32) {

@@ -210,7 +210,13 @@ fn dispatch(
                 crate::typing::key_down(Instant::now());
             }
         }
-        InjectEvent::Input(InputBody::Button(b)) => state.button(&b, map, sink, now),
+        InjectEvent::Input(InputBody::Button(b)) => {
+            let down = b.down;
+            state.button(&b, map, sink, now);
+            if down {
+                crate::typing::key_down(Instant::now());
+            }
+        }
         InjectEvent::Input(InputBody::Text(TextInput { utf8 })) => sink.text(&utf8),
         InjectEvent::Input(InputBody::InputSource(s)) => sink.input_source(&s),
         InjectEvent::Input(InputBody::System(r)) => {

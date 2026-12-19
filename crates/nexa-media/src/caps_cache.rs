@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "caps.json";
 /// Bumped when the probe changes what it measures.
-pub const PROBE_VERSION: u32 = 5;
+pub const PROBE_VERSION: u32 = 6;
 const MAX_ENTRIES: usize = 4;
 const MAX_FILE: u64 = 256 * 1024;
 const MAX_DIMENSION: u32 = 16_384;

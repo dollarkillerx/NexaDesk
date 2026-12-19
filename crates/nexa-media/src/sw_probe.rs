@@ -111,6 +111,8 @@ pub struct SwEncodeProfile {
     pub probed: bool,
     pub probed_rungs: Vec<RungSample>,
     pub override_applied: Option<String>,
+    /// Explicit `@FPS` ceiling from an override (`None` when override specified resolution only).
+    pub override_fps: Option<u32>,
 }
 
 impl SwEncodeProfile {
@@ -121,12 +123,68 @@ impl SwEncodeProfile {
             max_pixels: 1920 * 1080,
             max_edge: 2560,
             max_fps: 30,
-            host_mpix_per_sec: 62,
+            host_mpix_per_sec: 78,
             max_bitrate_bps: 12_000_000,
             probed: false,
             probed_rungs: Vec::new(),
             override_applied: None,
+            override_fps: None,
         }
+    }
+
+    /// Maximum software frame rate admitted for a concrete stream resolution `(width, height)`.
+    ///
+    /// Uses the smallest probed rung covering `width * height` so a Tier B host whose
+    /// 1080p rung passed `<= ADMIT_60FPS_MS` (9 ms) still runs 60 fps at `<= 1080p`
+    /// while capping `1440p` at 30 fps. Locks to `<= 30 fps` when `degrade_rung > 0`
+    /// so an overloaded stream stepping down from 1440p to 1080p never jumps to 60 fps
+    /// and re-triggers overload.
+    pub fn fps_for(&self, width: u32, height: u32, degrade_rung: u8) -> u32 {
+        let base = if !self.probed_rungs.is_empty() {
+            let area = u64::from(width.max(2)) * u64::from(height.max(2));
+            let covering = self
+                .probed_rungs
+                .iter()
+                .filter(|r| u64::from(r.width) * u64::from(r.height) >= area)
+                .min_by_key(|r| u64::from(r.width) * u64::from(r.height))
+                .or_else(|| {
+                    self.probed_rungs
+                        .iter()
+                        .max_by_key(|r| u64::from(r.width) * u64::from(r.height))
+                });
+            match covering {
+                Some(r) if r.t_busy_ms <= ADMIT_60FPS_MS => 60,
+                Some(_) => 30,
+                None => self.max_fps,
+            }
+        } else {
+            self.max_fps
+        };
+        let capped = match self.override_fps {
+            Some(ov_fps) => ov_fps.max(1),
+            None => base.max(1),
+        };
+        if degrade_rung > 0 {
+            capped.min(30)
+        } else {
+            capped
+        }
+    }
+
+    /// Maximum FPS to advertise in `Caps.max_fps` across all admitted resolutions
+    /// (so wire negotiation does not clamp `1080p@60` on a Tier B host down to 30 fps).
+    pub fn caps_max_fps(&self) -> u32 {
+        if let Some(ov_fps) = self.override_fps {
+            return ov_fps.max(1);
+        }
+        let best_rung = self
+            .probed_rungs
+            .iter()
+            .filter(|r| u64::from(r.width) * u64::from(r.height) <= u64::from(self.max_pixels))
+            .map(|r| if r.t_busy_ms <= ADMIT_60FPS_MS { 60 } else { 30 })
+            .max()
+            .unwrap_or(self.max_fps);
+        best_rung.max(self.max_fps).max(1)
     }
 
     /// Concise human-readable diagnostic summary for startup logs and `nexa-agent doctor`.
@@ -259,8 +317,27 @@ pub fn apply_override(mut profile: SwEncodeProfile, ov: Option<SwResOverride>) -
     };
     profile.max_pixels = ov.max_pixels;
     profile.max_edge = ov.max_edge;
+    profile.override_fps = ov.max_fps;
     if let Some(fps) = ov.max_fps {
         profile.max_fps = fps;
+    } else if !profile.probed_rungs.is_empty() {
+        // Resolution-only override (e.g. `1440p` without `@FPS`): keep probed FPS for
+        // the overridden area rather than promoting a 30 fps host into Tier A 60 fps.
+        let area = u64::from(profile.max_pixels);
+        let covering = profile
+            .probed_rungs
+            .iter()
+            .filter(|r| u64::from(r.width) * u64::from(r.height) >= area)
+            .min_by_key(|r| u64::from(r.width) * u64::from(r.height))
+            .or_else(|| {
+                profile
+                    .probed_rungs
+                    .iter()
+                    .max_by_key(|r| u64::from(r.width) * u64::from(r.height))
+            });
+        if let Some(r) = covering {
+            profile.max_fps = if r.t_busy_ms <= ADMIT_60FPS_MS { 60 } else { 30 };
+        }
     }
     profile.tier = if profile.max_pixels >= 3840 * 2160 {
         SwEncodeTier::S
@@ -275,9 +352,16 @@ pub fn apply_override(mut profile: SwEncodeProfile, ov: Option<SwResOverride>) -
     } else {
         SwEncodeTier::D
     };
-    profile.host_mpix_per_sec = ((u64::from(profile.max_pixels) * u64::from(profile.max_fps))
-        / 1_000_000)
-        .max(28) as u32;
+    let peak_mpix_per_sec =
+        (u64::from(profile.max_pixels) * u64::from(profile.max_fps.max(1))) as f64 / 1_000_000.0;
+    let alt_1080_mpix = if profile.max_pixels >= 1920 * 1080 {
+        (1920.0 * 1080.0 * f64::from(profile.fps_for(1920, 1080, 0))) / 1_000_000.0
+    } else {
+        0.0
+    };
+    profile.host_mpix_per_sec = (peak_mpix_per_sec.max(alt_1080_mpix) * 1.25)
+        .ceil()
+        .max(36.0) as u32;
     profile.max_bitrate_bps = bitrate_cap_for_pixels(profile.max_pixels, profile.max_fps);
     profile.probed = true;
     profile.override_applied = Some(ov.raw);
@@ -401,22 +485,30 @@ pub fn classify_rungs(samples: Vec<RungSample>, cores: usize) -> SwEncodeProfile
     let t_1440 = find(2560, 1440);
     let t_1080 = find(1920, 1080);
 
+    // Host budgets include a 1.25x margin over `max(area * fps)` across all admitted
+    // operating points (e.g. Tier B covers both 1440p@30 = 110.6 MPix/s and 1080p@60 = 124.4 MPix/s)
+    // so EncodeBudget never throttles a single stream at a tier it just admitted.
     let (tier, max_pixels, max_edge, max_fps, host_mpix_per_sec) =
         if cores >= 8
             && t_2160.is_some_and(|t| t <= ADMIT_30FPS_MS)
             && t_1440.is_some_and(|t| t <= ADMIT_60FPS_MS)
         {
-            (SwEncodeTier::S, 3840 * 2160, 4096, 60, 250)
+            (SwEncodeTier::S, 3840 * 2160, 4096, 60, 315)
         } else if t_1440.is_some_and(|t| t <= ADMIT_60FPS_MS) {
-            (SwEncodeTier::A, 2560 * 1440, 4096, 60, 220)
+            (SwEncodeTier::A, 2560 * 1440, 4096, 60, 280)
         } else if t_1440.is_some_and(|t| t <= ADMIT_30FPS_MS) {
-            (SwEncodeTier::B, 2560 * 1440, 4096, 30, 110)
+            let b_budget = if t_1080.is_some_and(|t| t <= ADMIT_60FPS_MS) {
+                156
+            } else {
+                140
+            };
+            (SwEncodeTier::B, 2560 * 1440, 4096, 30, b_budget)
         } else if t_1080.is_some_and(|t| t <= ADMIT_60FPS_MS) {
-            (SwEncodeTier::C, 1920 * 1080, 2560, 60, 124)
+            (SwEncodeTier::C, 1920 * 1080, 2560, 60, 156)
         } else if t_1080.is_some_and(|t| t <= ADMIT_30FPS_MS) {
-            (SwEncodeTier::C, 1920 * 1080, 2560, 30, 62)
+            (SwEncodeTier::C, 1920 * 1080, 2560, 30, 78)
         } else {
-            (SwEncodeTier::D, 1280 * 720, 1920, 30, 28)
+            (SwEncodeTier::D, 1280 * 720, 1920, 30, 36)
         };
 
     SwEncodeProfile {
@@ -429,6 +521,7 @@ pub fn classify_rungs(samples: Vec<RungSample>, cores: usize) -> SwEncodeProfile
         probed: true,
         probed_rungs: samples,
         override_applied: None,
+        override_fps: None,
     }
 }
 
@@ -672,6 +765,23 @@ mod tests {
         assert_eq!(b.tier, SwEncodeTier::B);
         assert_eq!(b.max_pixels, 2560 * 1440);
         assert_eq!(b.max_fps, 30);
+        // Per-resolution FPS: Tier B with 1080p <= 9 ms admits 60 fps at <= 1080p and 30 fps at 1440p.
+        assert_eq!(b.fps_for(1920, 1080, 0), 60);
+        assert_eq!(b.fps_for(1280, 720, 0), 60);
+        assert_eq!(b.fps_for(2560, 1440, 0), 30);
+        assert_eq!(b.caps_max_fps(), 60);
+        assert!(b.host_mpix_per_sec >= 156);
+        // Degraded streams stay locked <= 30 fps so stepping down to 1080p never re-overloads at 60 fps.
+        assert_eq!(b.fps_for(1920, 1080, 1), 30);
+
+        // Explicit `@FPS` override caps globally; resolution-only override preserves probed FPS.
+        let b_res_ov = apply_override(b.clone(), Some(parse_sw_res_override("1440p").unwrap()));
+        assert_eq!(b_res_ov.tier, SwEncodeTier::B);
+        assert_eq!(b_res_ov.fps_for(2560, 1440, 0), 30);
+        assert_eq!(b_res_ov.fps_for(1920, 1080, 0), 60);
+        let b_fps_ov = apply_override(b, Some(parse_sw_res_override("1440p@30").unwrap()));
+        assert_eq!(b_fps_ov.fps_for(1920, 1080, 0), 30);
+        assert_eq!(b_fps_ov.caps_max_fps(), 30);
 
         // 1080p <= 9 ms, 1440p > 18 ms -> Tier C 1080p@60
         let c60 = classify_rungs(

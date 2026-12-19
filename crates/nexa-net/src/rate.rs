@@ -233,6 +233,13 @@ const PACE_CAPACITY_MAX_OF_TARGET: f64 = 4.0;
 /// the 250 µs feedback resolution.
 const CAPACITY_MIN_PACKETS: u32 = 8;
 const CAPACITY_MIN_SPAN_US: i64 = 1_000;
+/// Maximum packets emitted within one jitter window so QUIC's 128-packet duplicate
+/// filter never discards reordered shards on WAN paths.
+const REORDER_MAX_PACKETS_PER_JITTER: f64 = 96.0;
+const REORDER_PACKET_BITS: f64 = 1200.0 * 8.0;
+const REORDER_MIN_JITTER_S: f64 = 0.008;
+const JITTER_WINDOW: Duration = Duration::from_secs(5);
+const PACE_BOOST_MAX: f64 = 16.0;
 
 const TICK_US: i64 = 250;
 const HISTORY_MAX_AGE: Duration = Duration::from_secs(2);
@@ -406,6 +413,12 @@ pub struct EncoderThrottle {
 impl EncoderThrottle {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clears the last applied bitrate so a rebuilt encoder immediately receives the
+    /// current allocation instead of being skipped by the 5% / 100 ms hysteresis.
+    pub fn reset(&mut self) {
+        self.applied = None;
     }
 
     /// Returns the bitrate to program, or `None` to leave the encoder alone.
@@ -652,41 +665,83 @@ impl SendHistory {
 #[derive(Debug, Clone, Copy)]
 struct Group {
     group: FrameGroup,
+    first_sent: Instant,
     last_sent: Instant,
     first_arrival: i64,
     last_arrival: i64,
     bytes_after_first: u64,
     packets: u32,
-    /// The least one-way delay of its packets, on an offset clock (see [`QueueDelay`]).
+    /// Least and greatest one-way delay of its packets, on an offset clock.
     min_owd: i64,
+    max_owd: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TrainSample {
+    /// True bottleneck dispersion (`recv_span > send_span`): enters the capacity median.
+    Bottleneck(f64),
+    /// Pacer-limited (`recv_span ≈ send_span`) or sub-millisecond LAN burst: lower bound only.
+    LowerBound(f64),
 }
 
 impl Group {
     fn start(group: FrameGroup, rec: &SentRecord, arrival: i64, owd: i64) -> Self {
         Self {
             group,
+            first_sent: rec.sent_at,
             last_sent: rec.sent_at,
             first_arrival: arrival,
             last_arrival: arrival,
             bytes_after_first: 0,
             packets: 1,
             min_owd: owd,
+            max_owd: owd,
         }
     }
 
     fn extend(&mut self, rec: &SentRecord, arrival: i64, owd: i64) {
         self.min_owd = self.min_owd.min(owd);
+        self.max_owd = self.max_owd.max(owd);
+        self.first_sent = self.first_sent.min(rec.sent_at);
         self.last_sent = self.last_sent.max(rec.sent_at);
         self.last_arrival = self.last_arrival.max(arrival);
         self.bytes_after_first += u64::from(rec.bytes);
         self.packets += 1;
     }
 
-    /// Dispersion of the frame train at the receiver.
-    fn train_rate_bps(&self) -> Option<f64> {
-        let span = self.last_arrival - self.first_arrival;
-        (self.packets >= CAPACITY_MIN_PACKETS && span >= CAPACITY_MIN_SPAN_US)
-            .then(|| self.bytes_after_first as f64 * 8e6 / span as f64)
+    /// Intra-frame one-way delay spread (µs), used to bound burst rate against QUIC's
+    /// 128-packet reorder window.
+    fn jitter_us(&self) -> i64 {
+        self.max_owd.saturating_sub(self.min_owd).max(0)
+    }
+
+    /// Classifies a completed frame train as either true bottleneck dispersion or a
+    /// lower-bound observation (pacer-limited or sub-millisecond LAN burst).
+    fn train_sample(&self) -> Option<TrainSample> {
+        if self.packets < CAPACITY_MIN_PACKETS || self.bytes_after_first == 0 {
+            return None;
+        }
+        let recv_span = self.last_arrival - self.first_arrival;
+        if recv_span < CAPACITY_MIN_SPAN_US {
+            // Sub-millisecond LAN burst: link carried at least `bytes / 1 ms`.
+            return Some(TrainSample::LowerBound(
+                self.bytes_after_first as f64 * 8e6 / CAPACITY_MIN_SPAN_US as f64,
+            ));
+        }
+        let rate = self.bytes_after_first as f64 * 8e6 / recv_span as f64;
+        let send_span = self
+            .last_sent
+            .saturating_duration_since(self.first_sent)
+            .as_micros() as i64;
+        // If the receiver saw packets arrive no slower than our pacer spaced them out
+        // (within 20% / 500 µs feedback quantization), the link did not disperse the train.
+        if send_span >= CAPACITY_MIN_SPAN_US
+            && recv_span <= send_span + (send_span / 5).max(500)
+        {
+            Some(TrainSample::LowerBound(rate))
+        } else {
+            Some(TrainSample::Bottleneck(rate))
+        }
     }
 }
 
@@ -806,6 +861,14 @@ pub struct RateController {
     congestion_point: Option<f64>,
     /// Frames are waiting to be sent (see [`RateController::set_send_backlog`]).
     send_backlog: bool,
+    /// Observed lower bound on link rate from pacer-limited or sub-millisecond trains.
+    capacity_floor: Option<f64>,
+    /// Clean-link pacing multiplier (doubles on clean frames, snaps to 1.0 on any
+    /// queue >= 10 ms, loss, stall, congestion cut, or path switch).
+    pace_boost: f64,
+    /// Recent intra-frame OWD jitter samples `(sent_at, spread_us)` for the 96-packet
+    /// reorder-window burst bound.
+    jitter_samples: VecDeque<(Instant, i64)>,
 }
 
 impl RateController {
@@ -859,6 +922,9 @@ impl RateController {
             last_decrease: None,
             congestion_point: None,
             send_backlog: false,
+            capacity_floor: None,
+            pace_boost: 1.0,
+            jitter_samples: VecDeque::new(),
         }
     }
 
@@ -881,7 +947,7 @@ impl RateController {
     }
 
     pub fn link_capacity_bps(&self) -> Option<u64> {
-        self.capacity.map(|c| c as u64)
+        self.capacity.or(self.capacity_floor).map(|c| c as u64)
     }
 
     /// The bottleneck's queue as of the last frame, in ms (see [`QueueDelay`]).
@@ -891,6 +957,32 @@ impl RateController {
 
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
+    }
+
+    /// Updates the session's desired bitrate when resolution, frame rate, or stream
+    /// count changes (for example after a dynamic virtual-display resize from 720p to
+    /// 1440p). On a path that has never seen congestion, low loss, and clear queue,
+    /// raises `target` directly (same trust as session start); on a previously cut
+    /// path, sets `recover_to` so the guarded recovery probe tests whether the link
+    /// carries the higher rate.
+    pub fn set_wanted_bps(&mut self, wanted_bps: u64, now: Instant) {
+        let clamped = wanted_bps.clamp(self.cfg.min_bps, self.cfg.max_bps);
+        self.cfg.initial_bps = clamped;
+        let wanted = clamped as f64;
+        if wanted <= self.target {
+            return;
+        }
+        let clean = self.last_decrease.is_none()
+            && self.congestion_point.is_none()
+            && self.loss_ewma < 0.01
+            && self.queue.current < QUEUE_CONFIRM_US
+            && self.detector.state != DelayState::Overuse;
+        if clean {
+            self.target = wanted.min(self.cfg.max_bps as f64);
+            self.last_update = Some(now);
+        } else {
+            self.recover_to = Some(self.recover_to.map_or(wanted, |g| g.max(wanted)));
+        }
     }
 
     /// A new ceiling, as the viewer's quality choice sets it: the target drops under
@@ -1029,6 +1121,9 @@ impl RateController {
                 self.queue_seen_at = Some(now);
             }
         }
+        if lost > 0 {
+            self.reset_pace_boost();
+        }
         self.record_loss(now, received, lost);
         self.update_target(now);
     }
@@ -1045,6 +1140,9 @@ impl RateController {
         self.recv_meter.clear();
         self.loss_window.clear();
         self.capacity = None;
+        self.capacity_floor = None;
+        self.pace_boost = 1.0;
+        self.jitter_samples.clear();
         self.trains.clear();
         self.queue.clear();
         self.queue_read_at = None;
@@ -1107,18 +1205,67 @@ impl RateController {
         covers: Duration,
         now: Instant,
     ) -> Duration {
-        let rate = self
+        let base_rate = self
             .recovery_probe_bps(now)
             .map_or(self.target_bps(), |probe| {
                 (probe as u64).max(self.target_bps())
             });
+        // On a clean, uncongested path (queue < 10 ms, negligible loss, Normal delay),
+        // decouple pacing from a low app-limited target while respecting:
+        // 1. any true bottleneck capacity measured from dispersed trains, and
+        // 2. QUIC's 128-packet reorder window (<= 96 packets per jitter window).
+        if self.pace_boost > 1.0
+            && self.queue.current < QUEUE_CONFIRM_US
+            && self.loss_ewma < 0.005
+            && self.detector.state == DelayState::Normal
+        {
+            let jitter_s = (self.recent_jitter_us() as f64 / 1e6).max(REORDER_MIN_JITTER_S);
+            let reorder_cap_bps =
+                REORDER_MAX_PACKETS_PER_JITTER * REORDER_PACKET_BITS / jitter_s;
+            let mut clean_bps = (base_rate as f64 * PACE_TARGET_FACTOR * self.pace_boost)
+                .max(self.capacity_floor.unwrap_or(0.0))
+                .min(reorder_cap_bps);
+            if let Some(bottleneck) = self.capacity {
+                clean_bps = clean_bps.min(bottleneck * PACE_CAPACITY_FACTOR);
+            }
+            let effective_known = (base_rate as f64).max(clean_bps);
+            let ceiling = frame_interval
+                .mul_f64(PACE_MAX_FRAME_FRACTION)
+                .as_secs_f64();
+            let bits = frame_bytes as f64 * 8.0;
+            let interval = frame_interval.as_secs_f64();
+            let covers_s = covers
+                .as_secs_f64()
+                .clamp(interval, PACE_COVERS_MAX * interval);
+            let beyond = bits - effective_known * covers_s;
+            let window = if beyond > 0.0 {
+                (ceiling + beyond / (PACE_RUN_SHARE * effective_known))
+                    .min(PACE_MAX_WINDOW.as_secs_f64().max(ceiling))
+            } else {
+                (bits / effective_known).min(ceiling)
+            };
+            return Duration::from_secs_f64(window);
+        }
         pacing_window_over(
             frame_bytes,
             covers,
-            rate,
-            self.link_capacity_bps(),
+            base_rate,
+            self.capacity.map(|c| c as u64),
             frame_interval,
         )
+    }
+
+    fn reset_pace_boost(&mut self) {
+        self.pace_boost = 1.0;
+        self.capacity_floor = None;
+    }
+
+    fn recent_jitter_us(&self) -> i64 {
+        self.jitter_samples
+            .iter()
+            .map(|&(_, j)| j)
+            .max()
+            .unwrap_or(0)
     }
 
     fn micros(&self, now: Instant) -> i64 {
@@ -1159,6 +1306,7 @@ impl RateController {
             let packet_us = (f64::from(rec.bytes) * 8e6 / self.target.max(1.0)) as i64;
             if gap > STALL_GAP_US && gap - send_gap > STALL_EXCESS_US.max(3 * packet_us) {
                 self.stalls += 1;
+                self.reset_pace_boost();
                 self.detector.restart();
                 self.current_group = None;
                 self.previous_group = None;
@@ -1180,8 +1328,27 @@ impl RateController {
 
     fn finish_group(&mut self, group: Group) {
         self.queue.on_group(group.last_arrival, group.min_owd);
-        if let Some(rate) = group.train_rate_bps() {
-            self.add_train(rate, group.last_sent);
+        let jitter = group.jitter_us();
+        self.jitter_samples.push_back((group.last_sent, jitter));
+        while self
+            .jitter_samples
+            .front()
+            .is_some_and(|&(t, _)| group.last_sent.saturating_duration_since(t) > JITTER_WINDOW)
+        {
+            self.jitter_samples.pop_front();
+        }
+        if let Some(sample) = group.train_sample() {
+            match sample {
+                TrainSample::Bottleneck(rate) => {
+                    self.add_train(rate, group.last_sent);
+                    if let Some(cap) = self.capacity {
+                        self.capacity_floor = self.capacity_floor.map(|f| f.min(cap));
+                    }
+                }
+                TrainSample::LowerBound(rate) => {
+                    self.capacity_floor = Some(self.capacity_floor.map_or(rate, |f| f.max(rate)));
+                }
+            }
         }
         if let Some(prev) = self.previous_group.replace(group) {
             let arrival_delta = group.last_arrival - prev.last_arrival;
@@ -1197,6 +1364,14 @@ impl RateController {
                     group.last_arrival as f64 / 1e3,
                 );
             }
+        }
+        if self.queue.current >= QUEUE_CONFIRM_US || self.detector.state == DelayState::Overuse {
+            self.reset_pace_boost();
+        } else if group.packets >= CAPACITY_MIN_PACKETS
+            && self.loss_ewma < 0.005
+            && self.detector.state == DelayState::Normal
+        {
+            self.pace_boost = (self.pace_boost * 2.0).min(PACE_BOOST_MAX);
         }
     }
 
@@ -1439,6 +1614,7 @@ impl RateController {
     /// most every [`DECREASE_INTERVAL`] and to no less than `floor` × the target.
     fn cut(&mut self, recv: Option<f64>, now: Instant, floor: f64) -> f64 {
         self.probe_congested = true;
+        self.reset_pace_boost();
         let may_cut = self
             .last_decrease
             .is_none_or(|t| now.saturating_duration_since(t) >= DECREASE_INTERVAL);
@@ -3984,5 +4160,87 @@ mod tests {
                 frame_id: 1
             })
         );
+    }
+
+    #[test]
+    fn lan_click_burst_paces_fast_without_self_throttling_and_respects_jitter_cap() {
+        let t0 = Instant::now();
+        let mut c = RateController::new(
+            RateConfig {
+                initial_bps: 8_000_000,
+                min_bps: 300_000,
+                max_bps: 200_000_000,
+            },
+            Mode::Office,
+            t0,
+        );
+        // Feed 4 clean pacer-paced frames (recv_span == send_span, 0 queue, 0 loss).
+        let mut seq = 0u32;
+        for f in 0..5u32 {
+            let base_t = t0 + Duration::from_millis(u64::from(f) * 33);
+            for p in 0..10u32 {
+                c.on_packet_sent(
+                    SentPacket {
+                        tx_seq: seq,
+                        stream: 0,
+                        frame_id: Some(f),
+                        bytes: 1200,
+                    },
+                    base_t + Duration::from_micros(u64::from(p) * 1000),
+                );
+                seq += 1;
+            }
+            let mut statuses = vec![PacketStatus::Received { delta_ticks: 0 }];
+            statuses.extend(vec![PacketStatus::Received { delta_ticks: 4 }; 9]); // 1000 us spacing
+            c.on_feedback(
+                &TransportFeedback {
+                    fb_seq: f as u16,
+                    base_tx_seq: f * 10,
+                    base_arrival_us: 10_000 + f * 33_000,
+                    statuses,
+                },
+                base_t + Duration::from_millis(12),
+            );
+        }
+        // Pacer-limited trains must NOT lock bottleneck capacity to 9.6 Mbit/s.
+        assert!(c.capacity.is_none());
+        let now = t0 + Duration::from_millis(200);
+        // Back-to-back 100 KB animation frame at 30 fps & 60 fps must pace well under 20 ms!
+        let w30 = c.pacing_window(100_000, Duration::from_millis(33), Duration::from_millis(33), now);
+        let w60 = c.pacing_window(100_000, Duration::from_millis(16), Duration::from_millis(16), now);
+        assert!(w30 < Duration::from_millis(15), "LAN 30fps burst took {w30:?}");
+        assert!(w60 < Duration::from_millis(15), "LAN 60fps burst took {w60:?}");
+
+        // Now inject 40 ms intra-frame jitter -> burst rate must respect <= 96 pkts / 40 ms (~23 Mbit/s).
+        c.jitter_samples.push_back((now, 40_000));
+        let wan_w = c.pacing_window(150_000, Duration::from_millis(33), Duration::from_millis(33), now);
+        assert!(
+            wan_w >= Duration::from_millis(30),
+            "40 ms jitter WAN must not burst 150 KB in {wan_w:?}"
+        );
+    }
+
+    #[test]
+    fn set_wanted_bps_raises_target_on_clean_link_and_defers_after_cut() {
+        let t0 = Instant::now();
+        let mut c = RateController::new(
+            RateConfig {
+                initial_bps: 8_000_000,
+                min_bps: 300_000,
+                max_bps: 200_000_000,
+            },
+            Mode::Office,
+            t0,
+        );
+        // Clean link: resizing 720p -> 1440p raises target immediately.
+        c.set_wanted_bps(12_000_000, t0 + Duration::from_secs(1));
+        assert_eq!(c.target_bps(), 12_000_000);
+
+        // After a real congestion cut, set_wanted_bps must NOT blindly jump target; it sets recover_to.
+        c.cut(Some(6_000_000.0), t0 + Duration::from_secs(2), 0.0);
+        c.target = 5_100_000.0;
+        c.set_wanted_bps(16_000_000, t0 + Duration::from_secs(3));
+        assert_eq!(c.target_bps(), 5_100_000);
+        assert_eq!(c.recover_to, Some(16_000_000.0));
     }
 }
