@@ -208,6 +208,308 @@ pub fn bgra_to_nv12_into(
     }
 }
 
+/// Converts `src` (BGRA rows of `stride` bytes, `sw` × `sh`) directly into planar I420
+/// (`y_out`, `u_out`, `v_out`) at `dw` × `dh` (both even), reusing existing allocations.
+///
+/// Uses the single-pass AVX2 fast path on 1:1 x86_64 frames (avoiding NV12 scratch copies
+/// and UV deinterleaving) and area-averaging downscale when `(sw, sh) != (dw, dh)`.
+#[allow(clippy::too_many_arguments)]
+pub fn bgra_to_i420_into(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    stride: usize,
+    dw: u32,
+    dh: u32,
+    y_out: &mut Vec<u8>,
+    u_out: &mut Vec<u8>,
+    v_out: &mut Vec<u8>,
+) {
+    let (dw, dh) = (dw.max(2) & !1, dh.max(2) & !1);
+    let (sw, sh) = (sw.max(1) as usize, sh.max(1) as usize);
+    let (w, h) = (dw as usize, dh as usize);
+    let cw = w / 2;
+    let ch = h / 2;
+    y_out.resize(w * h, 0);
+    u_out.resize(cw * ch, 0);
+    v_out.resize(cw * ch, 0);
+
+    if (sw, sh) == (w, h) && stride >= w * 4 && h >= 2 && src.len() >= (h - 1) * stride + w * 4 {
+        let pairs = h / 2;
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            for p in 0..pairs {
+                let row0 = p * 2;
+                let s0 = &src[row0 * stride..row0 * stride + w * 4];
+                let s1 = &src[(row0 + 1) * stride..(row0 + 1) * stride + w * 4];
+                let (y0, y1) = y_out[(p * 2) * w..(p * 2 + 2) * w].split_at_mut(w);
+                let ur = &mut u_out[p * cw..(p + 1) * cw];
+                let vr = &mut v_out[p * cw..(p + 1) * cw];
+                // SAFETY: runtime checked AVX2 above; slice lengths are w*4, w, w, w/2, w/2.
+                unsafe { convert_pair_i420_avx2(s0, s1, y0, y1, ur, vr, w) };
+            }
+            return;
+        }
+        let band_pairs = pairs.div_ceil(workers(pairs));
+        std::thread::scope(|scope| {
+            for (band_idx, ((y_chunk, u_chunk), v_chunk)) in y_out
+                .chunks_mut(band_pairs * 2 * w)
+                .zip(u_out.chunks_mut(band_pairs * cw))
+                .zip(v_out.chunks_mut(band_pairs * cw))
+                .enumerate()
+            {
+                let start_pair = band_idx * band_pairs;
+                scope.spawn(move || {
+                    let count = u_chunk.len() / cw;
+                    for p in 0..count {
+                        let row0 = (start_pair + p) * 2;
+                        let s0 = &src[row0 * stride..row0 * stride + w * 4];
+                        let s1 = &src[(row0 + 1) * stride..(row0 + 1) * stride + w * 4];
+                        let (y0, y1) = y_chunk[(p * 2) * w..(p * 2 + 2) * w].split_at_mut(w);
+                        let ur = &mut u_chunk[p * cw..(p + 1) * cw];
+                        let vr = &mut v_chunk[p * cw..(p + 1) * cw];
+                        convert_pair_i420_scalar(s0, s1, y0, y1, ur, vr, 0, w);
+                    }
+                });
+            }
+        });
+        return;
+    }
+
+    let scaled = ((sw, sh) != (w, h)).then(|| resample(src, sw, sh, stride, w, h));
+    let px = |x: usize, y: usize| -> (i32, i32, i32) {
+        if let Some(rgb) = &scaled {
+            let p = rgb[y * w + x];
+            return (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
+        }
+        let i = y * stride + x * 4;
+        match src.get(i..i + 3) {
+            Some(p) => (i32::from(p[2]), i32::from(p[1]), i32::from(p[0])),
+            None => (0, 0, 0),
+        }
+    };
+    for dy in 0..h {
+        let row = &mut y_out[dy * w..(dy + 1) * w];
+        for (dx, dst) in row.iter_mut().enumerate() {
+            let (r, g, b) = px(dx, dy);
+            *dst = luma(r, g, b);
+        }
+    }
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let (mut r, mut g, mut b) = (0, 0, 0);
+            for (ox, oy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let (pr, pg, pb) = px(cx * 2 + ox, cy * 2 + oy);
+                r += pr;
+                g += pg;
+                b += pb;
+            }
+            let (u, v) = chroma(r / 4, g / 4, b / 4);
+            u_out[cy * cw + cx] = u;
+            v_out[cy * cw + cx] = v;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_pair_i420_scalar(
+    s0: &[u8],
+    s1: &[u8],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    ur: &mut [u8],
+    vr: &mut [u8],
+    start_x: usize,
+    w: usize,
+) {
+    for cx in (start_x / 2)..(w / 2) {
+        let x0 = cx * 2;
+        let o0 = x0 * 4;
+        let (b00, g00, r00) = (
+            i32::from(s0[o0]),
+            i32::from(s0[o0 + 1]),
+            i32::from(s0[o0 + 2]),
+        );
+        let (b01, g01, r01) = (
+            i32::from(s0[o0 + 4]),
+            i32::from(s0[o0 + 5]),
+            i32::from(s0[o0 + 6]),
+        );
+        let (b10, g10, r10) = (
+            i32::from(s1[o0]),
+            i32::from(s1[o0 + 1]),
+            i32::from(s1[o0 + 2]),
+        );
+        let (b11, g11, r11) = (
+            i32::from(s1[o0 + 4]),
+            i32::from(s1[o0 + 5]),
+            i32::from(s1[o0 + 6]),
+        );
+        y0[x0] = luma(r00, g00, b00);
+        y0[x0 + 1] = luma(r01, g01, b01);
+        y1[x0] = luma(r10, g10, b10);
+        y1[x0 + 1] = luma(r11, g11, b11);
+        let (u, v) = chroma(
+            (r00 + r01 + r10 + r11) / 4,
+            (g00 + g01 + g10 + g11) / 4,
+            (b00 + b01 + b10 + b11) / 4,
+        );
+        ur[cx] = u;
+        vr[cx] = v;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn convert_pair_i420_avx2(
+    s0: &[u8],
+    s1: &[u8],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    ur: &mut [u8],
+    vr: &mut [u8],
+    w: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let mask_00ff = _mm256_set1_epi32(0x00ff_00ff);
+    let mask_ff = _mm256_set1_epi32(0x0000_00ff);
+    let mask_ffff = _mm256_set1_epi32(0x0000_ffff);
+    let c_ybr = _mm256_set1_epi32((47 << 16) | 16);
+    let c_yg = _mm256_set1_epi32(157);
+    let c_128 = _mm256_set1_epi32(128);
+    let c_16 = _mm256_set1_epi32(16);
+    let c_235 = _mm256_set1_epi32(235);
+    let zero256 = _mm256_setzero_si256();
+
+    let c_ur = _mm_set1_epi32(-26);
+    let c_ug = _mm_set1_epi32(-87);
+    let c_ub = _mm_set1_epi32(112);
+    let c_vr = _mm_set1_epi32(112);
+    let c_vg = _mm_set1_epi32(-102);
+    let c_vb = _mm_set1_epi32(-10);
+    let c128_128 = _mm_set1_epi32(128);
+    let c16_128 = _mm_set1_epi32(16);
+    let c240_128 = _mm_set1_epi32(240);
+    let zero128 = _mm_setzero_si128();
+
+    let mut x = 0usize;
+    while x + 8 <= w {
+        // SAFETY: x + 8 <= w guarantees 32 bytes in s0/s1, 8 bytes in y0/y1, and 4 bytes in ur/vr.
+        unsafe {
+            let p0 = _mm256_loadu_si256(s0.as_ptr().add(x * 4).cast());
+            let p1 = _mm256_loadu_si256(s1.as_ptr().add(x * 4).cast());
+
+            let br0 = _mm256_and_si256(p0, mask_00ff);
+            let g0 = _mm256_and_si256(_mm256_srli_epi32(p0, 8), mask_ff);
+
+            let br1 = _mm256_and_si256(p1, mask_00ff);
+            let g1 = _mm256_and_si256(_mm256_srli_epi32(p1, 8), mask_ff);
+
+            let l0 = _mm256_add_epi32(
+                _mm256_srai_epi32(
+                    _mm256_add_epi32(
+                        _mm256_add_epi32(
+                            _mm256_madd_epi16(br0, c_ybr),
+                            _mm256_madd_epi16(g0, c_yg),
+                        ),
+                        c_128,
+                    ),
+                    8,
+                ),
+                c_16,
+            );
+            let l0 = _mm256_min_epi32(_mm256_max_epi32(l0, c_16), c_235);
+
+            let l1 = _mm256_add_epi32(
+                _mm256_srai_epi32(
+                    _mm256_add_epi32(
+                        _mm256_add_epi32(
+                            _mm256_madd_epi16(br1, c_ybr),
+                            _mm256_madd_epi16(g1, c_yg),
+                        ),
+                        c_128,
+                    ),
+                    8,
+                ),
+                c_16,
+            );
+            let l1 = _mm256_min_epi32(_mm256_max_epi32(l1, c_16), c_235);
+
+            let p16_0 = _mm256_permute4x64_epi64(_mm256_packus_epi32(l0, zero256), 0b11_01_10_00);
+            let p8_0 = _mm_packus_epi16(_mm256_castsi256_si128(p16_0), zero128);
+            std::ptr::write_unaligned(
+                y0.as_mut_ptr().add(x).cast::<i64>(),
+                _mm_cvtsi128_si64(p8_0),
+            );
+
+            let p16_1 = _mm256_permute4x64_epi64(_mm256_packus_epi32(l1, zero256), 0b11_01_10_00);
+            let p8_1 = _mm_packus_epi16(_mm256_castsi256_si128(p16_1), zero128);
+            std::ptr::write_unaligned(
+                y1.as_mut_ptr().add(x).cast::<i64>(),
+                _mm_cvtsi128_si64(p8_1),
+            );
+
+            let brs = _mm256_add_epi16(br0, br1);
+            let gs = _mm256_add_epi32(g0, g1);
+
+            let bs = _mm256_and_si256(brs, mask_ffff);
+            let rs = _mm256_srli_epi32(brs, 16);
+
+            let rh = _mm256_permute4x64_epi64(_mm256_hadd_epi32(rs, rs), 0b11_01_10_00);
+            let gh = _mm256_permute4x64_epi64(_mm256_hadd_epi32(gs, gs), 0b11_01_10_00);
+            let bh = _mm256_permute4x64_epi64(_mm256_hadd_epi32(bs, bs), 0b11_01_10_00);
+
+            let ra = _mm_srli_epi32(_mm256_castsi256_si128(rh), 2);
+            let ga = _mm_srli_epi32(_mm256_castsi256_si128(gh), 2);
+            let ba = _mm_srli_epi32(_mm256_castsi256_si128(bh), 2);
+
+            let u = _mm_add_epi32(
+                _mm_srai_epi32(
+                    _mm_add_epi32(
+                        _mm_add_epi32(_mm_mullo_epi32(c_ur, ra), _mm_mullo_epi32(c_ug, ga)),
+                        _mm_add_epi32(_mm_mullo_epi32(c_ub, ba), c128_128),
+                    ),
+                    8,
+                ),
+                c128_128,
+            );
+            let u = _mm_min_epi32(_mm_max_epi32(u, c16_128), c240_128);
+
+            let v = _mm_add_epi32(
+                _mm_srai_epi32(
+                    _mm_add_epi32(
+                        _mm_add_epi32(_mm_mullo_epi32(c_vr, ra), _mm_mullo_epi32(c_vg, ga)),
+                        _mm_add_epi32(_mm_mullo_epi32(c_vb, ba), c128_128),
+                    ),
+                    8,
+                ),
+                c128_128,
+            );
+            let v = _mm_min_epi32(_mm_max_epi32(v, c16_128), c240_128);
+
+            let u16 = _mm_packus_epi32(u, zero128);
+            let u8 = _mm_packus_epi16(u16, zero128);
+            std::ptr::write_unaligned(
+                ur.as_mut_ptr().add(x / 2).cast::<i32>(),
+                _mm_cvtsi128_si32(u8),
+            );
+
+            let v16 = _mm_packus_epi32(v, zero128);
+            let v8 = _mm_packus_epi16(v16, zero128);
+            std::ptr::write_unaligned(
+                vr.as_mut_ptr().add(x / 2).cast::<i32>(),
+                _mm_cvtsi128_si32(v8),
+            );
+        }
+        x += 8;
+    }
+    if x < w {
+        convert_pair_i420_scalar(s0, s1, y0, y1, ur, vr, x, w);
+    }
+}
+
 fn convert_pair_scalar(
     s0: &[u8],
     s1: &[u8],
@@ -564,5 +866,28 @@ mod tests {
         assert_eq!(reused.uv.as_ptr(), uv_ptr);
         assert_eq!(reused.y, ref_y);
         assert_eq!(reused.uv, ref_uv);
+
+        // Planar I420 fast path must match NV12 bit-for-bit without reallocating buffers.
+        let mut y_i420 = vec![0u8; w * h];
+        let mut u_i420 = vec![0u8; (w / 2) * (h / 2)];
+        let mut v_i420 = vec![0u8; (w / 2) * (h / 2)];
+        let (yp, up, vp) = (y_i420.as_ptr(), u_i420.as_ptr(), v_i420.as_ptr());
+        bgra_to_i420_into(
+            &src,
+            w as u32,
+            h as u32,
+            stride,
+            w as u32,
+            h as u32,
+            &mut y_i420,
+            &mut u_i420,
+            &mut v_i420,
+        );
+        assert_eq!((y_i420.as_ptr(), u_i420.as_ptr(), v_i420.as_ptr()), (yp, up, vp));
+        assert_eq!(y_i420, ref_y);
+        let expected_u: Vec<u8> = ref_uv.iter().step_by(2).copied().collect();
+        let expected_v: Vec<u8> = ref_uv.iter().skip(1).step_by(2).copied().collect();
+        assert_eq!(u_i420, expected_u);
+        assert_eq!(v_i420, expected_v);
     }
 }

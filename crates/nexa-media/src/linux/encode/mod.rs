@@ -487,6 +487,16 @@ pub fn create_encoder(config: EncoderConfig) -> Result<Box<dyn Encoder>> {
         return Ok(Box::new(VaapiEncoder::new(config)?));
     }
 
+    // If startup probing already confirmed this host has no usable hardware encoder, go
+    // straight to OpenH264 instead of re-probing NVENC/VA-API on every stream rebuild.
+    if forced.is_none()
+        && probe_report().primary == EncoderKind::OpenH264
+        && config.codec == Codec::H264
+        && config.chroma == Chroma::Yuv420
+    {
+        return Ok(Box::new(OpenH264Encoder::new(config)?));
+    }
+
     // 1. Hardware NVENC
     if NvencEncoder::available() {
         match NvencEncoder::new(config) {

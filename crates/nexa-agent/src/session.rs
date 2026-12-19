@@ -1096,8 +1096,19 @@ async fn maybe_resize_display(
         if !env_c.platform.hardware_encoder_active()
             && let Some(sw) = env_c.platform.sw_profile()
         {
-            max_w = max_w.min(sw.max_edge);
-            max_h = max_h.min(sw.max_edge);
+            // Keep virtual-display resize within the software encoder's pixel-area ceiling
+            // (preserving aspect ratio) so the host never renders a larger desktop only to
+            // downscale it in software and trigger double-scaling blur on the viewer.
+            let (fit_w, fit_h) = negotiate::fit_area(
+                req_w.max(640),
+                req_h.max(480),
+                sw.max_pixels,
+                sw.max_edge,
+                max_w,
+                max_h,
+            );
+            max_w = max_w.min(fit_w.max(640));
+            max_h = max_h.min(fit_h.max(480));
         }
         let can_touch = |uid: u64| -> bool {
             all.iter()
